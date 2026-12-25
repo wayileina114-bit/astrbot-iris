@@ -7,6 +7,12 @@ const coreRoot = path.resolve(__dirname, '..');
 const args = new Set(process.argv.slice(2));
 const CHECK_MODE = args.has('--check');
 const SKIP_SITE = args.has('--skip-site');
+const SITE_ONLY = args.has('--site-only');
+
+if (SKIP_SITE && SITE_ONLY) {
+  console.error('[design] Cannot combine --skip-site and --site-only.');
+  process.exit(1);
+}
 
 const tokens = JSON.parse(fs.readFileSync(path.join(__dirname, 'tokens.json'), 'utf8'));
 const d = tokens.dark;
@@ -437,14 +443,22 @@ function processDualMarkerFile(filePath, darkBlock, lightBlock, requiredInCheck)
 }
 
 // 1-3: Core required targets
-processFullFile(path.join(coreRoot, 'dashboard', 'src', 'theme', 'DarkTheme.ts'), darkThemeTs);
-processFullFile(path.join(coreRoot, 'dashboard', 'src', 'theme', 'LightTheme.ts'), lightThemeTs);
-processSingleMarkerFile(
-  path.join(coreRoot, 'companion-ui', 'src', 'shared', 'tokens.css'),
-  TOKEN_START,
-  TOKEN_END,
-  companionTokenBlock
-);
+if (SITE_ONLY) {
+  skipped.push(
+    'dashboard/src/theme/DarkTheme.ts (--site-only)',
+    'dashboard/src/theme/LightTheme.ts (--site-only)',
+    'companion-ui/src/shared/tokens.css (--site-only)'
+  );
+} else {
+  processFullFile(path.join(coreRoot, 'dashboard', 'src', 'theme', 'DarkTheme.ts'), darkThemeTs);
+  processFullFile(path.join(coreRoot, 'dashboard', 'src', 'theme', 'LightTheme.ts'), lightThemeTs);
+  processSingleMarkerFile(
+    path.join(coreRoot, 'companion-ui', 'src', 'shared', 'tokens.css'),
+    TOKEN_START,
+    TOKEN_END,
+    companionTokenBlock
+  );
+}
 
 // 4: site/styles.css (required in --check; marker-gated on write)
 processDualMarkerFile(
@@ -454,12 +468,12 @@ processDualMarkerFile(
   true
 );
 
-// 5: site/optics.css (optional marker-gated in both modes)
+// 5: site/optics.css (required in --check; marker-gated on write)
 processDualMarkerFile(
   path.join(coreRoot, 'site', 'optics.css'),
   buildSiteOpticsBlock(d, DARK_START, DARK_END),
   buildSiteOpticsBlock(l, LIGHT_START, LIGHT_END),
-  false
+  true
 );
 
 if (driftErrors.length > 0) {
@@ -468,7 +482,8 @@ if (driftErrors.length > 0) {
     console.error(`  - ${err}`);
   }
   if (CHECK_MODE) {
-    console.error('[design] Run `node design/sync-tokens.mjs` to regenerate targets.');
+    const fixCmd = SITE_ONLY ? 'node design/sync-tokens.mjs --site-only' : 'node design/sync-tokens.mjs';
+    console.error(`[design] Run \`${fixCmd}\` to regenerate targets.`);
   }
   process.exit(1);
 }
