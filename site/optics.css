@@ -1,0 +1,351 @@
+/* AstrBot-Iris Optical Material & Motion Engine Styles
+ * Derived directly from design/tokens.json v4.0.0 ("Titanium & Obsidian")
+ * Zero external URLs, explicit transition properties only, full dual-theme & reduced-motion support.
+ */
+
+:root,
+html[data-theme="dark"] {
+  --optics-indigo: #8B96FF;
+  --optics-gold: #F0BD6E;
+  --optics-cyan: #63E6F0;
+  --optics-ok: #3DD68C;
+  --optics-warn: #F5A524;
+  --optics-err: #FF7A59;
+  --optics-violet: #B392FF;
+  --optics-rose: #F472B6;
+
+  --optics-ink: #0D0F16;
+  --optics-spec-core: rgba(255, 255, 255, 0.068);
+  --optics-spec-mid: rgba(139, 150, 255, 0.036);
+  --optics-spec-blend: screen;
+  --optics-spec-edge: rgba(139, 150, 255, 0.44);
+  --optics-spec-warm: rgba(240, 189, 110, 0.28);
+  --optics-spec-cyan: rgba(99, 230, 240, 0.22);
+  --optics-rim-top: rgba(255, 255, 255, 0.14);
+  --optics-btn-glow: rgba(255, 255, 255, 0.22);
+  --optics-progress-bg: linear-gradient(90deg, #8B96FF 0%, #63E6F0 46%, #F0BD6E 100%);
+  --optics-progress-shadow: 0 0 12px rgba(139, 150, 255, 0.45), 0 0 4px rgba(240, 189, 110, 0.35);
+  --optics-reveal-blur: 6px;
+}
+
+html[data-theme="light"] {
+  --optics-indigo: #3F4BD8;
+  --optics-gold: #9A5B14;
+  --optics-cyan: #0A8AA3;
+  --optics-ok: #0F8241;
+  --optics-warn: #9A5B14;
+  --optics-err: #C03A20;
+  --optics-violet: #6D28D9;
+  --optics-rose: #BE185D;
+
+  --optics-ink: #ECEAE6;
+  --optics-spec-core: rgba(255, 255, 255, 0.42);
+  --optics-spec-mid: rgba(63, 75, 216, 0.032);
+  --optics-spec-blend: soft-light;
+  --optics-spec-edge: rgba(63, 75, 216, 0.42);
+  --optics-spec-warm: rgba(178, 114, 34, 0.26);
+  --optics-spec-cyan: rgba(10, 138, 163, 0.22);
+  --optics-rim-top: rgba(255, 255, 255, 0.96);
+  --optics-btn-glow: rgba(255, 255, 255, 0.42);
+  --optics-progress-bg: linear-gradient(90deg, #3F4BD8 0%, #0A8AA3 48%, #9A5B14 100%);
+  --optics-progress-shadow: 0 1px 8px rgba(63, 75, 216, 0.22);
+  --optics-reveal-blur: 6px;
+}
+
+/* ---------------- 1. Prism Reading Progress Bar ---------------- */
+
+.optics-progress-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 120;
+  pointer-events: none;
+  background: var(--optics-progress-bg);
+  box-shadow: var(--optics-progress-shadow);
+  transform-origin: 0% 50%;
+  transform: scaleX(var(--optics-scroll, 0));
+  opacity: 0;
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.optics-progress-bar.is-active {
+  opacity: 0.92;
+}
+
+/* ---------------- 2. Pointer-Tracking Specular Glass ---------------- */
+
+:where([data-specular]) {
+  position: relative;
+  isolation: isolate;
+}
+
+/* Masked 1px hairline prismatic rim reacting to pointer position.
+ * Uses ::after so components like .console-shell keep ::before for border beam.
+ */
+[data-specular]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: radial-gradient(
+    360px circle at var(--mx, 50%) var(--my, -20%),
+    var(--optics-spec-edge) 0%,
+    var(--optics-spec-warm) 32%,
+    var(--optics-spec-cyan) 54%,
+    transparent 74%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: var(--specular-opacity, 0);
+  transition: opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.optics-specular-sheen {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    460px circle at var(--mx, 50%) var(--my, 0%),
+    var(--optics-spec-core) 0%,
+    var(--optics-spec-mid) 36%,
+    transparent 68%
+  );
+  mix-blend-mode: var(--optics-spec-blend, screen);
+  opacity: var(--specular-opacity, 0);
+  transition: opacity 300ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Keep foreground content inside specular surfaces crisp & above sheen */
+:where([data-specular] > :not(.optics-specular-sheen):not([aria-hidden="true"])) {
+  position: relative;
+}
+
+/* ---------------- 3. Restrained 3D Optical Tilt ---------------- */
+
+[data-tilt] {
+  transform-origin: 50% 50%;
+}
+
+[data-tilt].is-tilting {
+  will-change: transform;
+}
+
+/* ---------------- 4. Magnetic Luminous Buttons ---------------- */
+
+:where([data-magnetic]) {
+  position: relative;
+  overflow: hidden;
+}
+
+[data-magnetic]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    140px circle at var(--bx, 50%) var(--by, 50%),
+    var(--optics-btn-glow) 0%,
+    transparent 72%
+  );
+  opacity: var(--btn-glow-o, 0);
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+  z-index: 1;
+}
+
+[data-magnetic].is-magnetic-active {
+  will-change: transform;
+}
+
+[data-magnetic]:not(:disabled):active {
+  scale: 0.96;
+  transition-property: scale, background-color, border-color, color;
+  transition-duration: 150ms;
+  transition-timing-function: ease-out;
+}
+
+@media (hover: none) {
+  [data-specular]::after,
+  .optics-specular-sheen,
+  [data-magnetic]::after {
+    opacity: 0 !important;
+  }
+}
+
+/* ---------------- 5. Staggered Optical Entrance ---------------- */
+
+html.optics-ready [data-reveal] {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0) scale(0.992);
+  filter: blur(var(--optics-reveal-blur));
+  transition-property: opacity, transform, filter;
+  transition-duration: 560ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-delay: var(--optics-reveal-delay, 0ms);
+}
+
+html.optics-ready [data-reveal].is-reveal-pending {
+  will-change: opacity, transform, filter;
+}
+
+html.optics-ready [data-reveal].is-revealed {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  filter: blur(0px);
+}
+
+/* Subtle horizontal / zoom variants via attribute value */
+html.optics-ready [data-reveal="scale"] {
+  transform: translate3d(0, 10px, 0) scale(0.978);
+}
+
+html.optics-ready [data-reveal="left"] {
+  transform: translate3d(-14px, 0, 0);
+}
+
+html.optics-ready [data-reveal="right"] {
+  transform: translate3d(14px, 0, 0);
+}
+
+html.optics-ready [data-reveal="soft"] {
+  transform: translate3d(0, 8px, 0);
+  filter: blur(calc(var(--optics-reveal-blur) * 0.65));
+}
+
+html.optics-ready [data-reveal].is-revealed[data-reveal] {
+  transform: translate3d(0, 0, 0) scale(1);
+  filter: blur(0px);
+}
+
+html.optics-ready [data-reveal].is-reveal-settled[data-reveal] {
+  transform: none;
+  filter: none;
+  will-change: auto;
+}
+
+/* ---------------- 6. Theme Wave View Transitions ---------------- */
+
+html.optics-no-transitions *,
+html.optics-no-transitions *::before,
+html.optics-no-transitions *::after {
+  transition-duration: 0ms !important;
+  transition-delay: 0ms !important;
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 2;
+}
+
+/* ---------------- 7. Sliding Number Micro-Transition ---------------- */
+
+.optics-num-rolling {
+  display: inline-block;
+  font-variant-numeric: tabular-nums;
+}
+
+.optics-num-ghost {
+  position: fixed;
+  pointer-events: none;
+  z-index: 9990;
+  margin: 0;
+  padding: 0;
+  white-space: nowrap;
+  user-select: none;
+  transform-origin: 50% 50%;
+}
+
+/* ---------------- 8. Micro-Sparkle Particle Overlay ---------------- */
+
+.optics-sparkle-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9998;
+  overflow: hidden;
+}
+
+.optics-sparkle {
+  position: fixed;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+  clip-path: polygon(
+    50% 0%,
+    61% 39%,
+    100% 50%,
+    61% 61%,
+    50% 100%,
+    39% 61%,
+    0% 50%,
+    39% 39%
+  );
+  will-change: transform, opacity;
+}
+
+.optics-sparkle.is-dust {
+  clip-path: none;
+  border-radius: 50%;
+}
+
+/* ---------------- Accessibility & Low-Transparency Guards ---------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .optics-progress-bar {
+    transition-duration: 1ms;
+  }
+
+  html.optics-ready [data-reveal] {
+    opacity: 1 !important;
+    transform: none !important;
+    filter: none !important;
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
+  }
+
+  [data-specular]::after,
+  .optics-specular-sheen,
+  [data-magnetic]::after {
+    display: none;
+  }
+
+  [data-tilt],
+  [data-magnetic] {
+    transform: none !important;
+    will-change: auto !important;
+  }
+
+  .optics-sparkle-layer,
+  .optics-num-ghost {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .optics-specular-sheen {
+    display: none;
+  }
+  [data-specular]::after {
+    opacity: 0 !important;
+  }
+}
