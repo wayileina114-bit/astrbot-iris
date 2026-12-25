@@ -1,0 +1,144 @@
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import aclosing, nullcontext
+from typing import cast
+
+from astrbot.core import logger
+from astrbot.core.log import log_context
+from astrbot.core.platform import AstrMessageEvent
+from astrbot.core.platform.astr_message_event import event_context
+from astrbot.core.platform.sources.webchat.webchat_event import WebChatMessageEvent
+from astrbot.core.platform.sources.wecom_ai_bot.wecomai_event import (
+    WecomAIBotMessageEvent,
+)
+from astrbot.core.utils.trace import trace_execution
+
+from .bootstrap import ensure_builtin_stages_registered
+from .context import PipelineContext
+from .stage import Stage, registered_stages
+from .stage_order import STAGES_ORDER
+
+
+class PipelineScheduler:
+    """管道调度器，负责调度各个阶段的执行"""
+
+    def __init__(self, context: PipelineContext) -> None:
+        ensure_builtin_stages_registered()
+        registered_stages.sort(
+            key=lambda x: STAGES_ORDER.index(x.__name__),
+        )  # 按照顺序排序
+        self.ctx = context  # 上下文对象
+        self.stages: list[Stage] = []  # 存储阶段实例
+
+    async def initialize(self) -> None:
+        """初始化管道调度器时, 初始化所有阶段"""
+        for stage_cls in registered_stages:
+            stage_instance = stage_cls()  # 创建实例
+            await stage_instance.initialize(self.ctx)
+            self.stages.append(stage_instance)
+
+    async def _process_stages(self, event: AstrMessageEvent, from_stage=0) -> None:
+        """依次执行各个阶段
+
+        Args:
+            event (AstrMessageEvent): 事件对象
+            from_stage (int): 从第几个阶段开始执行, 默认从0开始
+
+        """
+        for i in range(from_stage, len(self.stages)):
+            stage = self.stages[i]  # 获取当前要执行的阶段
+            # logger.debug(f"执行阶段 {stage.__class__.__name__}")
+            coroutine = stage.process(
+                event,
+            )  # 调用阶段的process方法, 返回协程或者异步生成器
+
+            if isinstance(coroutine, AsyncGenerator):
+                # 如果返回的是异步生成器, 实现洋葱模型的核心
+                agen = cast(AsyncGenerator[None], coroutine)
+                # Close suspended stages before a downstream failure leaves this task.
+                async with aclosing(agen):
+                    async for _ in agen:
+                        # 此处是前置处理完成后的暂停点(yield), 下面开始执行后续阶段
+                        if event.is_stopped():
+                            logger.debug(
+                                f"Stage {stage.__class__.__name__} stopped event propagation.",
+                            )
+                            break
+
+                        # 递归调用, 处理所有后续阶段
+                        await self._process_stages(event, i + 1)
+
+                        # 此处是后续所有阶段处理完毕后返回的点, 执行后置处理
+                        if event.is_stopped():
+                            logger.debug(
+                                f"Stage {stage.__class__.__name__} stopped event propagation.",
+                            )
+                            break
+            else:
+                # 如果返回的是普通协程(不含yield的async函数), 则不进入下一层(基线条件)
+                # 简单地等待它执行完成, 然后继续执行下一个阶段
+                await coroutine
+
+                if event.is_stopped():
+                    logger.debug(
+                        f"Stage {stage.__class__.__name__} stopped event propagation."
+                    )
+                    break
+
+    async def execute(self, event: AstrMessageEvent) -> None:
+        """执行 pipeline
+
+        Args:
+            event (AstrMessageEvent): 事件对象
+
+        """
+        completion = event.get_extra("_host_execution_completion")
+        # A generated reply may be suppressed, interrupted or fail in transport.
+        # Share feedback waits outside the write transaction for this boundary.
+        delivery_done = asyncio.get_running_loop().create_future()
+        event.set_extra("_host_delivery_done", delivery_done)
+        event.set_extra("_host_conversation_reply_accepted", False)
+        outcome = "failed"
+        try:
+            with (
+                log_context(event.get_platform_id(), event.get_platform_name()),
+                event_context(event),
+                trace_execution(event.trace),
+            ):
+                host = getattr(
+                    getattr(getattr(self, "ctx", None), "plugin_manager", None),
+                    "context",
+                    None,
+                )
+                sources = getattr(host, "sources", None)
+                origins = event.get_extra("_source_origin_refs") or ()
+                binding = (
+                    sources.bind(event, origin_refs=origins)
+                    if sources is not None and origins
+                    else sources.bind(event)
+                    if sources is not None
+                    else nullcontext()
+                )
+                async with binding:
+                    await self._process_stages(event)
+
+                    # Keep the QQ source receipt active for the post-reply image.
+                    finish_drawing = event.get_extra("_companion_finish_reply_drawing")
+                    if callable(finish_drawing):
+                        event.set_extra("_companion_finish_reply_drawing", None)
+                        await finish_drawing()
+
+                # Send the closing frame before the event is marked complete.
+                if isinstance(event, WebChatMessageEvent | WecomAIBotMessageEvent):
+                    await event.send(None)
+
+                outcome = "completed"
+                logger.debug("pipeline execution completed.")
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            if not delivery_done.done():
+                delivery_done.set_result(outcome == "completed")
+            if isinstance(completion, asyncio.Future) and not completion.done():
+                completion.set_result({"state": outcome})

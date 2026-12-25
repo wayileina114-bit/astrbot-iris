@@ -1,0 +1,141 @@
+from ..message import Message
+
+
+class ContextTruncator:
+    """Context truncator."""
+
+    def _has_tool_calls(self, message: Message) -> bool:
+        """Check if a message contains tool calls."""
+        return (
+            message.role == "assistant"
+            and message.tool_calls is not None
+            and len(message.tool_calls) > 0
+        )
+
+    @staticmethod
+    def _turn_starts(messages: list[Message]) -> list[int]:
+        """Locate the same user boundaries as split_into_rounds without copying messages."""
+        return [
+            index for index, message in enumerate(messages) if message.role == "user"
+        ]
+
+    def _drop_turns(
+        self, messages: list[Message], starts: list[int], count: int
+    ) -> list[Message]:
+        """Keep the system prefix and at least the newest complete user turn.
+
+        Args:
+            messages: The original conversation, possibly ending in a tool chain.
+            starts: Indices of the user messages in this conversation.
+            count: Number of oldest turns to remove.
+
+        Returns:
+            A suffix beginning at a user boundary, with the leading system
+            instructions and the original request for each tool result.
+        """
+        if count <= 0 or not starts:
+            return messages
+        cut = starts[min(count, len(starts) - 1)]
+        prefix = next(
+            i for i, message in enumerate(messages) if message.role != "system"
+        )
+        if prefix == cut:
+            return messages
+        return self.fix_messages(messages[:prefix] + messages[cut:])
+
+    def fix_messages(self, messages: list[Message]) -> list[Message]:
+        """Fix the message list to ensure the validity of tool call and tool response pairing.
+
+        This method ensures that:
+        1. Each `tool` message is preceded by an `assistant` message containing `tool_calls`.
+        2. Each `assistant` message containing `tool_calls` is followed by corresponding `
+
+        This is a requirement of the OpenAI Chat Completions API specification (Gemini enforces this strictly).
+        """
+        if not messages:
+            return messages
+
+        fixed_messages: list[Message] = []
+        pending_assistant: Message | None = None
+        pending_tools: list[Message] = []
+
+        def flush_pending_if_valid() -> None:
+            nonlocal pending_assistant, pending_tools
+            if pending_assistant is not None and pending_tools:
+                fixed_messages.append(pending_assistant)
+                fixed_messages.extend(pending_tools)
+            pending_assistant = None
+            pending_tools = []
+
+        for msg in messages:
+            if msg.role == "tool":
+                # Only record tool responses when there is a pending assistant(tool_calls)
+                if pending_assistant is not None:
+                    pending_tools.append(msg)
+                # Isolated tool messages without a preceding assistant(tool_calls) are ignored
+                continue
+
+            if self._has_tool_calls(msg):
+                # When encountering a new assistant(tool_calls), first process the old pending chain
+                flush_pending_if_valid()
+                pending_assistant = msg
+                continue
+
+            # Non-tool messages that do not contain tool_calls will break the pending chain.
+            # Flush any pending chain first, then append the current message normally.
+            flush_pending_if_valid()
+            fixed_messages.append(msg)
+
+        # Flush the last pending chain at the end,
+        # ensuring that any remaining valid assistant(tool_calls) and its tools are included in the final list.
+        flush_pending_if_valid()
+
+        return fixed_messages
+
+    def truncate_by_turns(
+        self,
+        messages: list[Message],
+        keep_most_recent_turns: int,
+        drop_turns: int = 1,
+    ) -> list[Message]:
+        """
+        Turn-based truncation strategy, which drops the oldest turns while keeping the most recent N turns.
+        A turn starts with a user message and includes its entire tool chain.
+        This method ensures that the truncated context list conforms to OpenAI's context format.
+
+        Args:
+            messages: The original list of messages in the context.
+            keep_most_recent_turns: The number of most recent turns to keep. If set to -1, it means keeping all turns (no truncation).
+            drop_turns: The number of turns to drop from the beginning.
+
+        Returns:
+            The truncated list of messages.
+        """
+        if keep_most_recent_turns == -1:
+            return messages
+
+        starts = self._turn_starts(messages)
+        if len(starts) <= keep_most_recent_turns:
+            return messages
+        num_to_keep = max(1, keep_most_recent_turns - max(drop_turns, 1) + 1)
+        return self._drop_turns(messages, starts, len(starts) - num_to_keep)
+
+    def truncate_by_dropping_oldest_turns(
+        self,
+        messages: list[Message],
+        drop_turns: int = 1,
+    ) -> list[Message]:
+        """Drop the oldest N turns while preserving the active request."""
+        if drop_turns <= 0:
+            return messages
+        return self._drop_turns(messages, self._turn_starts(messages), drop_turns)
+
+    def truncate_by_halving(
+        self,
+        messages: list[Message],
+    ) -> list[Message]:
+        """Drop the oldest half of the user turns, rounding in favor of retention."""
+        if len(messages) <= 2:
+            return messages
+        starts = self._turn_starts(messages)
+        return self._drop_turns(messages, starts, len(starts) // 2)

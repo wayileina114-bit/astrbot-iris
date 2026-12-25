@@ -1,0 +1,104 @@
+{
+  "capabilities": [
+    {
+      "namespace": "drawing",
+      "plugin": "astrbot_plugin_omnidraw",
+      "source_file": "data/config/astrbot_plugin_omnidraw_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "expression",
+      "plugin": "astrbot_plugin_meme_manager",
+      "source_file": "data/config/meme_manager_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "group_signin",
+      "plugin": "astrbot_plugin_group_signin",
+      "source_file": "data/config/astrbot_plugin_group_signin_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "identity",
+      "plugin": "astrbot_plugin_identity_context",
+      "source_file": "data/config/astrbot_plugin_identity_context_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "likes",
+      "plugin": "astrbot_plugin_zanwo",
+      "source_file": "data/config/astrbot_plugin_zanwo_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "memory",
+      "plugin": "astrbot_plugin_memory_companion",
+      "source_file": "data/config/astrbot_plugin_memory_companion_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "parser",
+      "plugin": "astrbot_plugin_parser",
+      "source_file": "data/config/astrbot_plugin_parser_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "pixiv",
+      "plugin": "astrbot_plugin_get_px",
+      "source_file": "data/config/astrbot_plugin_get_px_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": [
+        "pixiv_source.p_coin_cost"
+      ]
+    },
+    {
+      "namespace": "poke",
+      "plugin": "astrbot_plugin_pokepro",
+      "source_file": "data/config/astrbot_plugin_pokepro_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "presentation",
+      "plugin": "astrbot_plugin_answer_card",
+      "source_file": "data/config/astrbot_plugin_answer_card_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "qzone",
+      "plugin": "astrbot_plugin_qzone_ultra",
+      "source_file": "data/config/astrbot_plugin_qzone_ultra_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "search",
+      "plugin": "astrbot_plugin_anysearch",
+      "source_file": "data/config/astrbot_plugin_anysearch_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "video",
+      "plugin": "astrbot_plugin_video_reference_vision",
+      "source_file": "data/config/astrbot_plugin_video_reference_vision_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    },
+    {
+      "namespace": "voice",
+      "plugin": "astrbot_plugin_voice_reply",
+      "source_file": "data/config/astrbot_plugin_voice_reply_config.json",
+      "discarded_runtime_fields": [],
+      "removed_configuration_paths": []
+    }
+  ]
+}

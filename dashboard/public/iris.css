@@ -1,0 +1,1626 @@
+/* AstrBot · Round 4 Fusion: Titanium Daylight × Blue-Ink Obsidian Dark
+ * Co-designed by Opus 5.5 (#25/#30) & Gemini 4 Neon (#27/#29).
+ * Three materials: flat machined Paper/Surface (zero resting drop shadow),
+ * recessed Instrument Well, and floating Overlay/Composer (shadow exclusively here).
+ * Single shared dual-temperature light field; ZERO dot-grid, ZERO grain, ZERO --v-theme-* overrides.
+ */
+
+/* ==========================================================================
+   1. Neutral Scrollbar Override (beats scss/components/_VScrollbar.scss!)
+   ========================================================================== */
+html:root {
+  --astrbot-scrollbar-track: transparent;
+  --astrbot-scrollbar-thumb: rgb(20 22 28 / 0.32);
+  --astrbot-scrollbar-thumb-hover: rgb(20 22 28 / 0.52);
+  --astrbot-scrollbar-thumb-border: transparent;
+  --astrbot-scrollbar-thumb-shadow: transparent;
+}
+html:root:has(.v-application.v-theme--PurpleThemeDark) {
+  --astrbot-scrollbar-thumb: rgb(200 210 255 / 0.36);
+  --astrbot-scrollbar-thumb-hover: rgb(200 210 255 / 0.54);
+}
+html ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+html ::-webkit-scrollbar-track {
+  background: transparent !important;
+}
+html ::-webkit-scrollbar-thumb {
+  background-color: var(--astrbot-scrollbar-thumb) !important;
+  border: 2px solid transparent !important;
+  background-clip: padding-box !important;
+  border-radius: 999px !important;
+  box-shadow: none !important;
+}
+html ::-webkit-scrollbar-thumb:hover {
+  background-color: var(--astrbot-scrollbar-thumb-hover) !important;
+}
+html .leftSidebar ::-webkit-scrollbar-thumb {
+  background-color: transparent !important;
+}
+html .leftSidebar:hover ::-webkit-scrollbar-thumb {
+  background-color: var(--astrbot-scrollbar-thumb) !important;
+}
+
+/* ==========================================================================
+   2. Natural Titanium Daylight Tokens (.v-theme--PurpleTheme)
+   ========================================================================== */
+:is(.v-application, .v-overlay).v-theme--PurpleTheme {
+  --obs-canvas: #ECEAE6;
+  --obs-rail: #E2E0DB;
+  --obs-surface: #FAF9F7;
+  --obs-raised: #FFFFFF;
+  --obs-well: #E5E3DE;
+  --obs-hover: rgba(20, 22, 28, 0.048);
+  --obs-ink: #15171C;
+  --obs-ink-2: #4D525E;
+  --obs-muted: #555B68;
+  --obs-edge: rgba(20, 22, 28, 0.095);
+  --obs-edge-strong: rgba(20, 22, 28, 0.18);
+  --obs-indigo: var(--obs-custom-indigo-light, #3F4BD8);
+  --obs-indigo-soft: color-mix(in srgb, var(--obs-indigo) 10%, transparent);
+  --obs-gold: #9A5B14;
+  --obs-gold-soft: rgba(154, 91, 20, 0.11);
+  --obs-cyan: #0A8AA3;
+  --obs-ok: #0F8241;
+  --obs-warn: #9A5B14;
+  --obs-warn-soft: rgba(154, 91, 20, 0.11);
+  --obs-err: #C03A20;
+  --lamp-a: 0.10;
+  --sky-a: 0.06;
+  --obs-bevel: linear-gradient(90deg, rgba(63, 75, 216, 0.35), rgba(10, 138, 163, 0.26) 50%, rgba(176, 108, 30, 0.35));
+  --obs-specular: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --obs-contact: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 1px 2px rgb(20 22 28 / 0.045);
+  --obs-keycap-bg: #FFFFFF;
+  --obs-keycap-border: rgba(20, 22, 28, 0.14);
+  --obs-keycap-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 1px 2px rgba(20, 22, 28, 0.08), 0 3px 6px -3px rgba(20, 22, 28, 0.08);
+  --obs-float: 0 0 0 1px rgba(20, 22, 28, 0.11), 0 18px 40px -14px rgba(20, 22, 28, 0.22);
+  --obs-sans: "Segoe UI Variable Text", "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --obs-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+  --obs-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  --obs-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --astrbot-chrome-bg: #E2E0DB;
+}
+
+/* ==========================================================================
+   3. Blue-Ink Obsidian Dark Tokens (.v-theme--PurpleThemeDark)
+   ========================================================================== */
+:is(.v-application, .v-overlay).v-theme--PurpleThemeDark {
+  --obs-canvas: #0D0F16;
+  --obs-rail: #08090D;
+  --obs-surface: #151826;
+  --obs-raised: #1D2132;
+  --obs-well: #0A0C12;
+  --obs-hover: rgba(200, 210, 255, 0.055);
+  --obs-ink: #E8EBF4;
+  --obs-ink-2: #A3A9BC;
+  --obs-muted: #8D94A8;
+  --obs-edge: rgba(200, 210, 255, 0.09);
+  --obs-edge-strong: rgba(200, 210, 255, 0.17);
+  --obs-indigo: var(--obs-custom-indigo-dark, #8B96FF);
+  --obs-indigo-soft: color-mix(in srgb, var(--obs-indigo) 15%, transparent);
+  --obs-gold: #F0BD6E;
+  --obs-gold-soft: rgba(240, 189, 110, 0.13);
+  --obs-cyan: #63E6F0;
+  --obs-ok: #3DD68C;
+  --obs-warn: #F5A524;
+  --obs-warn-soft: rgba(245, 165, 36, 0.15);
+  --obs-err: #FF7A59;
+  --lamp-a: 0.14;
+  --sky-a: 0.11;
+  --obs-bevel: linear-gradient(90deg, rgba(139, 150, 255, 0.35), rgba(255, 255, 255, 0.28) 50%, rgba(240, 189, 110, 0.35));
+  --obs-specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --obs-contact: inset 0 1px 0 rgb(200 210 255 / 0.08);
+  --obs-keycap-bg: #1D2132;
+  --obs-keycap-border: rgba(200, 210, 255, 0.16);
+  --obs-keycap-shadow: inset 0 1px 0 rgba(215, 224, 255, 0.14), 0 2px 6px -2px rgba(0, 0, 0, 0.55);
+  --obs-float: 0 0 0 1px rgba(200, 210, 255, 0.12), 0 18px 42px -14px rgba(0, 0, 0, 0.78);
+  --obs-sans: "Segoe UI Variable Text", "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --obs-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", ui-monospace, Menlo, Consolas, monospace;
+  --obs-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  --obs-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --astrbot-chrome-bg: #08090D;
+}
+
+/* ==========================================================================
+   4. Global Shell, Unbroken Rail & Shared Dual-Temperature Light Field
+   ========================================================================== */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) {
+  color: var(--obs-ink);
+  background-color: var(--obs-rail) !important;
+  font-family: var(--obs-sans) !important;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-main {
+  background-color: var(--obs-rail) !important;
+}
+
+/* Shared warm-hearth + cool-sapphire light field (ZERO dot-grid, ZERO noise smear!) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-wrapper {
+  background:
+    radial-gradient(900px 600px at 94% -10%, rgb(240 189 110 / var(--lamp-a)), transparent 60%),
+    radial-gradient(760px 520px at -8% -6%, rgb(139 150 255 / var(--sky-a)), transparent 60%),
+    var(--obs-canvas) !important;
+  border-color: var(--obs-edge) !important;
+  border-radius: 14px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-wrapper:has(.plugin-view-page) {
+  padding: 0 !important;
+  background: var(--obs-canvas) !important;
+  border-radius: 14px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.plugin-view-page, .plugin-view-frame) {
+  background: var(--obs-canvas) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-app-bar {
+  background: color-mix(in srgb, var(--obs-rail) 86%, transparent) !important;
+  backdrop-filter: saturate(145%) blur(12px) !important;
+  -webkit-backdrop-filter: saturate(145%) blur(12px) !important;
+  color: var(--obs-ink) !important;
+  border-bottom: 0 !important;
+  box-shadow: none !important;
+}
+
+/* Bug 1 FIX: Seamless unbroken rail top-to-bottom (kills white .v-list leak!) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar,
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .chat-sidebar {
+  background: var(--obs-rail) !important;
+  color: var(--obs-ink) !important;
+  border-right: 1px solid var(--obs-edge) !important;
+  box-shadow: none !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.leftSidebar, .chat-sidebar) :is(.v-navigation-drawer__content, .sidebar-container, .sidebar-top, .scrollnavbar, .dashboard-sidebar-list, .sidebar-rail-body, .rail-upper-zone, .rail-plugin-dock, .v-list, .v-list-group__items, .sidebar-footer) {
+  background: transparent !important;
+}
+
+/* Hide duplicate ChatUI wordmark when host rail is compacted */
+html body .v-application.mini-sidebar:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .chat-sidebar-brand-copy {
+  display: none !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .dashboard-sidebar-brand-name {
+  font-family: var(--obs-sans) !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.02em !important;
+  color: var(--obs-ink) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .sidebar-group-header {
+  font-family: var(--obs-mono) !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  color: var(--obs-muted) !important;
+  letter-spacing: 0.14em !important;
+  text-transform: uppercase;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item {
+  border-radius: 9px !important;
+  color: var(--obs-ink-2) !important;
+  margin-block: 1px !important;
+  border: 1px solid transparent !important;
+  box-shadow: none !important;
+  transition: background-color 250ms cubic-bezier(.28, .52, .24, 1), color 250ms cubic-bezier(.28, .52, .24, 1), border-color 250ms cubic-bezier(.28, .52, .24, 1), box-shadow 250ms cubic-bezier(.28, .52, .24, 1) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item:hover:not(.v-list-item--active, [aria-current="page"]),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item.v-list-group__header:hover {
+  background: var(--obs-hover) !important;
+  color: var(--obs-ink) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .dashboard-nav-item:not(.v-list-group__header):is(.v-list-item--active, [aria-current="page"]),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .sidebar-footer-btn:is(.v-btn--active, [aria-current="page"]) {
+  position: relative !important;
+  background: var(--obs-keycap-bg) !important;
+  color: var(--obs-ink) !important;
+  border: 1px solid var(--obs-keycap-border) !important;
+  box-shadow: var(--obs-keycap-shadow) !important;
+  font-weight: 600 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .dashboard-nav-item:not(.v-list-group__header):is(.v-list-item--active, [aria-current="page"])::before,
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .sidebar-footer-btn:is(.v-btn--active, [aria-current="page"])::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--obs-indigo);
+  pointer-events: none;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .dashboard-nav-item.v-list-group__header.v-list-item--active {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  color: var(--obs-ink-2) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .dashboard-nav-item.v-list-group__header.v-list-item--active > .v-list-item__overlay {
+  opacity: 0 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .sidebar-footer-btn {
+  color: var(--obs-ink-2) !important;
+  border: 1px solid transparent !important;
+  transition: background-color 180ms var(--obs-ease), color 180ms var(--obs-ease), border-color 180ms var(--obs-ease), box-shadow 180ms var(--obs-ease) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .sidebar-footer-btn:hover:not(.v-btn--active, [aria-current="page"]) {
+  background: var(--obs-hover) !important;
+  color: var(--obs-ink) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .sidebar-footer-btn.v-btn--active > .v-btn__overlay {
+  opacity: 0 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .sidebar-footer-divider {
+  background: var(--obs-edge) !important;
+}
+
+/* Collapsed 56px rail mode: 38x38 machined tactile keycap + 3x18px indigo indicator bar */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar.v-navigation-drawer--rail .rail-nav-btn {
+  color: var(--obs-ink-2) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar.v-navigation-drawer--rail .rail-nav-btn:hover:not(.is-active) {
+  background: var(--obs-hover) !important;
+  color: var(--obs-ink) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar.v-navigation-drawer--rail .rail-nav-btn.is-active {
+  background: var(--obs-keycap-bg) !important;
+  border-color: var(--obs-keycap-border) !important;
+  box-shadow: var(--obs-keycap-shadow) !important;
+  color: var(--obs-indigo) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar.v-navigation-drawer--rail .rail-nav-slot.is-active::before {
+  background: var(--obs-indigo) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar.v-navigation-drawer--rail .rail-divider {
+  background: var(--obs-edge-strong) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item:not(.v-list-group__header):is(.v-list-item--active, [aria-current="page"]) .v-list-item-title {
+  color: var(--obs-ink) !important;
+  opacity: 1 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item:not(.v-list-group__header):is(.v-list-item--active, [aria-current="page"]) :is(.sidebar-lucide-icon, .v-icon),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .sidebar-footer-btn:is(.v-btn--active, [aria-current="page"]) .sidebar-footer-lucide-icon {
+  color: var(--obs-indigo) !important;
+  opacity: 1 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .dashboard-nav-item:not(.v-list-group__header).v-list-item--active > .v-list-item__overlay {
+  opacity: 0 !important;
+}
+
+/* ==========================================================================
+   5. Machined Card Surfaces (specular top lip + gentle tactile hover lift)
+   ========================================================================== */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.welcome-card, .extension-card, .plugin-card, .persona-card, .stat-card, .kb-card) {
+  border-radius: 14px !important;
+  border: 1px solid var(--obs-edge) !important;
+  background: var(--obs-surface) !important;
+  color: var(--obs-ink) !important;
+  box-shadow: var(--obs-contact), 0 1px 2px rgb(15 23 42 / 0.05), 0 10px 24px -18px rgb(15 23 42 / 0.16) !important;
+  transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 260ms cubic-bezier(0.16, 1, 0.3, 1), transform 240ms cubic-bezier(0.2, 0, 0, 1) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .plugin-card, .persona-card, .stat-card, .kb-card):is(:hover, :focus-within) {
+  border-color: color-mix(in srgb, var(--obs-indigo) 38%, var(--obs-edge-strong)) !important;
+  background: var(--obs-raised) !important;
+  transform: translateY(-2.5px) !important;
+  box-shadow: var(--obs-contact), 0 16px 34px -18px rgb(15 23 42 / 0.24), 0 0 0 1px color-mix(in srgb, var(--obs-indigo) 16%, transparent) !important;
+}
+html body .v-application.v-theme--PurpleThemeDark .page-content :is(.extension-card, .plugin-card, .persona-card, .stat-card, .kb-card):is(:hover, :focus-within) {
+  box-shadow: var(--obs-contact), 0 18px 38px -18px rgb(0 0 0 / 0.72), 0 0 0 1px color-mix(in srgb, var(--obs-indigo) 26%, transparent) !important;
+}
+
+/* Unified Host button tactile physics (single authoritative rule) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn:not(.v-btn--disabled, .v-list-item) {
+  transition: transform 170ms cubic-bezier(0.2, 0, 0, 1), background-color 150ms var(--obs-ease), border-color 150ms var(--obs-ease), box-shadow 200ms var(--obs-ease), filter 150ms ease !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn:not(.v-btn--disabled, .v-list-item):active {
+  transform: scale(0.96);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn:is(.v-btn--variant-elevated, .v-btn--variant-flat):not(.v-btn--disabled, .v-btn--icon):hover {
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 8px 20px -10px rgb(20 22 28 / 0.35) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn:is(.v-btn--variant-elevated, .v-btn--variant-flat):not(.v-btn--disabled, .v-btn--icon):active {
+  transform: translateY(0) scale(0.96);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn.bg-primary:not(.v-btn--disabled) {
+  overflow: hidden;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.28), 0 6px 18px -8px color-mix(in srgb, var(--obs-indigo) 62%, transparent) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn.bg-primary:not(.v-btn--disabled):hover {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.34), 0 10px 24px -8px color-mix(in srgb, var(--obs-indigo) 72%, transparent) !important;
+}
+/* Tactile icon spring micro-scale on sidebar hover */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item:hover :is(.sidebar-lucide-icon, .v-icon) {
+  transform: scale(1.06);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item :is(.sidebar-lucide-icon, .v-icon) {
+  transition: transform 240ms cubic-bezier(0.2, 0, 0, 1) !important;
+}
+/* Clean optical surface on Host shell (no fractalNoise film grain speckle) */
+
+/* Round 7+9: Global Host Luxury Materiality & Motion (All Routes, Zero Plugin-Only Bias) */
+@keyframes obs-page-enter {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes obs-dialog-pop {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes obs-msg-enter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Single dual-temperature light field is painted directly on .page-wrapper and
+   .login-page-container to avoid duplicate fixed ::before compositing behind opaque .v-main. */
+
+/* Solid machined sidebar rail (zero per-frame blur thrash during auto-compact resize!) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar {
+  background: var(--obs-rail) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  contain: layout style;
+  transition: width 210ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-main {
+  transition: padding-left 210ms cubic-bezier(0.22, 1, 0.36, 1), padding-inline-start 210ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .chat-sidebar {
+  background: color-mix(in srgb, var(--obs-rail) 90%, transparent) !important;
+  backdrop-filter: saturate(155%) blur(16px) !important;
+  -webkit-backdrop-filter: saturate(155%) blur(16px) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .chat-sidebar.v-navigation-drawer--temporary {
+  background: color-mix(in srgb, var(--obs-rail) 97%, transparent) !important;
+  border-right: 1px solid var(--obs-edge-strong) !important;
+  box-shadow: var(--obs-float) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-navigation-drawer__scrim {
+  z-index: 1006 !important;
+  backdrop-filter: blur(2px);
+}
+
+/* Smooth page enter choreography across non-fixed Host routes (NEVER wrap .chat-ui or fixed drawers!) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-wrapper:not(.chat-mode-container) .page-content > *:not(.plugin-view-page):not(:has(.chat-ui)) {
+  animation: obs-page-enter 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Tactile focus glow & smooth hover across ALL Host form fields */
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field:is(.v-field--variant-outlined, .v-field--variant-filled, .v-field--variant-solo) {
+  border-radius: 10px !important;
+  transition: box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1), background-color 160ms ease, border-color 160ms ease !important;
+}
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field--focused:is(.v-field--variant-outlined, .v-field--variant-filled, .v-field--variant-solo) {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--obs-indigo) 16%, transparent) !important;
+}
+
+/* Unified frosted glass pop-in for ALL Host dialogs, menus & snackbars */
+html body .v-overlay.v-dialog:not(.v-dialog--fullscreen) > .v-overlay__content > .v-card {
+  backdrop-filter: saturate(150%) blur(16px) !important;
+  -webkit-backdrop-filter: saturate(150%) blur(16px) !important;
+  animation: obs-dialog-pop 240ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+html body .v-overlay.v-menu > .v-overlay__content > .v-list {
+  backdrop-filter: saturate(155%) blur(14px) !important;
+  -webkit-backdrop-filter: saturate(155%) blur(14px) !important;
+}
+html body .v-overlay.v-snackbar > .v-overlay__content {
+  border-radius: 12px !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  box-shadow: var(--obs-float) !important;
+  backdrop-filter: saturate(150%) blur(12px) !important;
+  -webkit-backdrop-filter: saturate(150%) blur(12px) !important;
+}
+
+/* Unified table row sheen & tabular numerals across Data / Logs / KB / Tasks / Commands */
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.v-table, .v-data-table) tbody tr {
+  transition: background-color 120ms ease !important;
+}
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.v-table, .v-data-table) tbody tr:hover {
+  background-color: var(--obs-hover) !important;
+}
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.v-table, .v-data-table) td {
+  font-variant-numeric: tabular-nums;
+}
+
+/* FAB hover/press physics consolidated in section 7 (.fab-button stack) */
+
+/* Smooth spring switch toggles across ALL Host settings */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-switch .v-switch__thumb {
+  transition: transform 200ms cubic-bezier(0.2, 0, 0, 1), background-color 160ms ease !important;
+}
+
+/* Host Chat message entrance & composer focus glow */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .message-row {
+  animation: obs-msg-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-card:not(.v-card--tile, .v-card .v-card, .welcome-card, .extension-card, .plugin-card, .persona-card, .stat-card, .kb-card, .config-panel, .config-section, .task-surface) {
+  border-radius: 14px !important;
+  border: 1px solid var(--obs-edge) !important;
+  background: var(--obs-surface) !important;
+  color: var(--obs-ink) !important;
+  box-shadow: var(--obs-specular) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-card .v-card:not(.config-panel .v-card) {
+  background: transparent !important;
+  border: 1px solid var(--obs-edge) !important;
+  box-shadow: none !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn:not(.v-btn--icon, .v-btn--density-compact, .v-tab):not(.v-btn-group .v-btn) {
+  text-transform: none !important;
+  letter-spacing: 0.005em !important;
+  border-radius: 9px !important;
+  font-weight: 560 !important;
+}
+
+/* Crisp subtle focus-visible rings (avoid sticky heavy rings on click) */
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(a, button, .v-btn, .v-list-item, .v-tab):focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--obs-indigo) 72%, transparent) !important;
+  outline-offset: 2px !important;
+}
+
+/* Outlined fields — full crisp border opacity, transparent fill on notched labels (zero seam clash!) */
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field--variant-outlined {
+  border-radius: 10px !important;
+  background: var(--obs-well) !important;
+  color: var(--obs-ink) !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field--variant-outlined:has(.v-field__outline__notch .v-label) {
+  background: transparent !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field--variant-outlined:not(.v-field--focused, .v-field--error) .v-field__outline {
+  --v-field-border-opacity: 1 !important;
+  color: var(--obs-edge-strong) !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field--focused {
+  background: var(--obs-raised) !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field--focused .v-field__outline {
+  --v-field-border-opacity: 1 !important;
+  color: var(--obs-indigo) !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field input::placeholder,
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field textarea::placeholder {
+  color: var(--obs-muted) !important;
+  opacity: 1 !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) input:-webkit-autofill {
+  -webkit-text-fill-color: var(--obs-ink) !important;
+  caret-color: var(--obs-ink) !important;
+  box-shadow: 0 0 0 1000px var(--obs-well) inset !important;
+  transition: background-color 9999s ease-in-out 0s;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-table {
+  --v-table-header-height: 42px;
+  background: var(--obs-surface) !important;
+  color: var(--obs-ink) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-table thead th {
+  background-color: var(--obs-well) !important;
+  color: var(--obs-muted) !important;
+  font-family: var(--obs-mono) !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap !important;
+  border-bottom: 1px solid var(--obs-edge-strong) !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-tabs .v-tab--selected {
+  color: var(--obs-indigo) !important;
+  font-weight: 620 !important;
+}
+
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-divider {
+  border-color: var(--obs-edge) !important;
+  opacity: 1 !important;
+}
+
+/* Floating plane #1: Teleported Vuetify 3 Overlays (dialogs, menus & tooltips) */
+html body .v-overlay.v-menu > .v-overlay__content {
+  border-radius: 12px !important;
+  overflow: hidden !important;
+  box-shadow: var(--obs-float) !important;
+}
+html body .v-overlay.v-menu > .v-overlay__content > .v-list {
+  border-radius: 12px !important;
+  padding: 5px !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  background: var(--obs-raised) !important;
+  color: var(--obs-ink) !important;
+  box-shadow: none !important;
+}
+html body .v-overlay.v-menu > .v-overlay__content > .v-list .v-list-item {
+  border-radius: 8px !important;
+  margin-block: 1px !important;
+}
+html body .v-overlay.v-menu > .v-overlay__content > .v-card,
+html body .v-overlay.v-dialog:not(.v-dialog--fullscreen) > .v-overlay__content > .v-card {
+  border-radius: 16px !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  background: var(--obs-raised) !important;
+  color: var(--obs-ink) !important;
+  box-shadow: var(--obs-float) !important;
+}
+
+html body .v-overlay.v-tooltip > .v-overlay__content:not(.plugin-page-hover-card) {
+  background: var(--obs-ink) !important;
+  color: var(--obs-raised) !important;
+  font-size: 12px !important;
+  font-weight: 500 !important;
+  border-radius: 8px !important;
+  padding: 5px 10px !important;
+  box-shadow: var(--obs-float) !important;
+}
+
+html body .v-overlay.v-tooltip > .v-overlay__content.plugin-page-hover-card {
+  background: var(--obs-raised) !important;
+  color: var(--obs-ink) !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  border-radius: 12px !important;
+  padding: 10px 14px !important;
+  box-shadow: var(--obs-float) !important;
+}
+
+/* ==========================================================================
+   6. Chat — Cat's Soul in Serif, Floating Optical Composer with Chromatic Bevel
+   ========================================================================== */
+html body .v-application.v-theme--PurpleTheme :is(.message-row.from-user .message-bubble, .message-bubble.user) {
+  background: var(--obs-indigo) !important;
+  color: #FFFFFF !important;
+  border: 1px solid rgba(255, 255, 255, 0.2) !important;
+  border-radius: 16px 16px 4px 16px !important;
+}
+
+html body .v-application.v-theme--PurpleThemeDark :is(.message-row.from-user .message-bubble, .message-bubble.user) {
+  background: var(--obs-raised) !important;
+  color: var(--obs-ink) !important;
+  border: 1px solid rgba(139, 150, 255, 0.34) !important;
+  border-radius: 16px 16px 4px 16px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.message-row.from-user .message-bubble, .message-bubble.user) a {
+  color: inherit !important;
+  text-decoration: underline !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.message-row.from-bot .message-bubble, .message-bubble.bot) {
+  background: transparent !important;
+  border: 0 !important;
+  border-left: 1.5px solid color-mix(in srgb, var(--obs-gold) 48%, transparent) !important;
+  border-radius: 0 !important;
+  padding: 4px 0 4px 12px !important;
+  box-shadow: none !important;
+  color: var(--obs-ink) !important;
+  max-width: 68ch;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.message-row.from-bot .message-bubble, .message-bubble.bot) :is(p, li, blockquote) {
+  font-family: var(--obs-serif) !important;
+  font-size: 15.5px !important;
+  line-height: 1.8 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .bot-avatar {
+  background: var(--obs-surface) !important;
+  box-shadow: 0 0 0 1px var(--obs-edge-strong) !important;
+}
+
+@keyframes obs-running-breath {
+  0%, 100% {
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+/* Floating plane #2: Chat Composer slab + chromatic focus bevel + calm GPU-composited running hairline */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .input-area .input-container {
+  position: relative;
+  overflow: visible;
+  isolation: isolate;
+  background: var(--obs-raised) !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  border-radius: 20px !important;
+  box-shadow: var(--obs-float) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .input-area .input-container:focus-within {
+  border-color: var(--obs-indigo) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--obs-indigo) 12%, transparent), var(--obs-float) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .input-area .input-container.is-running::after {
+  content: "";
+  position: absolute;
+  inset: 0 24px auto;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--obs-bevel);
+  pointer-events: none;
+  z-index: 3;
+  animation: obs-running-breath 2.6s ease-in-out infinite;
+}
+
+/* Display moment #1: Chat Empty-State Serif Greeting + Gold Lamp Halo */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-state .welcome-title {
+  font-family: var(--obs-serif) !important;
+  font-size: clamp(26px, 3vw, 38px) !important;
+  font-weight: 400 !important;
+  color: var(--obs-ink) !important;
+  letter-spacing: -0.02em !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-state .welcome-whisper {
+  position: relative;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-state:has(.welcome-whisper)::before {
+  content: "";
+  display: block;
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 14px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(240, 189, 110, 0.82) 0%, rgba(240, 189, 110, 0.2) 48%, transparent 72%);
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-state:has(.welcome-whisper) .welcome-title::before {
+  display: none !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-state .welcome-title::before {
+  content: "";
+  display: block;
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 14px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(240, 189, 110, 0.85) 0%, rgba(240, 189, 110, 0.22) 48%, transparent 72%);
+}
+
+@media (max-height: 760px), (max-width: 600px) {
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-state .welcome-title::before,
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-state:has(.welcome-whisper)::before {
+    display: none !important;
+  }
+}
+
+/* ==========================================================================
+   7. Config (FAB fix + inset-grouped), Providers (crisp active pill), Console, Cron, Welcome & Login
+   ========================================================================== */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-page-shell {
+  max-width: 1160px !important;
+  margin-inline: auto !important;
+  width: 100% !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel {
+  width: 100% !important;
+  max-width: 1160px !important;
+  margin-inline: auto !important;
+  padding-inline: 18px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-toolbar {
+  max-width: none !important;
+  width: 100% !important;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  padding: 10px 16px !important;
+  background: var(--obs-surface) !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  border-radius: 12px !important;
+  box-shadow: var(--obs-specular) !important;
+}
+
+/* Bug 1 FIX: Never pad .config-panel bottom (it clips inside overflow:hidden!). Pad the inner scroller instead. */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  padding-bottom: 0 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel .config-workspace {
+  grid-template-columns: 168px minmax(0, 1fr) !important;
+  gap: 28px !important;
+  width: 100% !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel .config-workspace__main {
+  max-width: none !important;
+  width: 100% !important;
+  padding-right: 12px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel .config-workspace__main::after {
+  content: "";
+  display: block;
+  height: 88px;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel > .v-card,
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel .v-window-item > .v-card {
+  background: var(--obs-surface) !important;
+  border: 1px solid var(--obs-edge) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--obs-specular) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.config-section, .config-panel .v-card .v-card) {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-section + .config-section {
+  border-top: 1px solid var(--obs-edge) !important;
+}
+
+/* Bug 3 FIX: Compact sleek right-edge FAB stack (single authoritative block) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-btn--size-x-large[style*="position: fixed"],
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.fab-button, .update-all-fab, .kb-fab, .skills-fab, .mcp-fab) {
+  width: 44px !important;
+  height: 44px !important;
+  min-width: 44px !important;
+  border-radius: 14px !important;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.28), var(--obs-float) !important;
+  transition: transform 200ms cubic-bezier(0.2, 0, 0, 1), box-shadow 220ms var(--obs-ease), filter 160ms ease !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.fab-button, .update-all-fab, .kb-fab, .skills-fab, .mcp-fab):hover {
+  transform: translateY(-2px) scale(1.04) !important;
+  filter: brightness(1.06);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.34), var(--obs-float) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.fab-button, .update-all-fab, .kb-fab, .skills-fab, .mcp-fab):active {
+  transform: scale(0.96) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-btn--size-x-large[style*="position: fixed"],
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.fab-button, .update-all-fab) {
+  right: 18px !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .fab-button {
+  bottom: calc(var(--astrbot-pulse-height, 24px) + 16px) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .update-all-fab {
+  bottom: calc(var(--astrbot-pulse-height, 24px) + 68px) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-page, .extension-list, .kb-list-page, .kb-grid-wrap, .plugin-section-page) {
+  padding-bottom: calc(var(--astrbot-pulse-height, 24px) + 88px) !important;
+  margin-inline: auto !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn[style*="bottom: 52px"] { bottom: calc(var(--astrbot-pulse-height, 24px) + 16px) !important; }
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn[style*="bottom: 124px"] { bottom: calc(var(--astrbot-pulse-height, 24px) + 68px) !important; }
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn[style*="bottom: 196px"] { bottom: calc(var(--astrbot-pulse-height, 24px) + 120px) !important; }
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.kb-fab-stack, .skills-fab-stack, .mcp-fab-stack) {
+  right: 18px !important;
+  bottom: calc(var(--astrbot-pulse-height, 24px) + 16px) !important;
+  gap: 10px !important;
+}
+
+/* Round 7: Calm neutral disabled buttons across Host (kills pale washed-out purple + prevents pill squish) */
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn.v-btn--disabled:not(.v-btn--variant-text, .v-btn--variant-plain) {
+  background: var(--obs-well) !important;
+  color: var(--obs-muted) !important;
+  border-color: var(--obs-edge) !important;
+  box-shadow: none !important;
+  opacity: 1 !important;
+}
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-btn.v-btn--disabled:not(.v-btn--icon, .v-btn--variant-text, .v-btn--variant-plain, .v-tab) {
+  min-width: max-content !important;
+  width: auto !important;
+  padding-inline: 14px !important;
+  white-space: nowrap !important;
+}
+
+/* Round 7: Calm muted empty-state icons (kills harsh stark-black icons) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.empty-state, .v-data-table__td) > .v-icon[style*="font-size"],
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .empty-state > .v-icon,
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-card-text :is(.text-center > .v-icon, .empty-state > .v-icon) {
+  color: var(--obs-muted) !important;
+  opacity: 0.55 !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .subagent-page .v-card .v-icon {
+  color: var(--obs-muted);
+}
+
+/* Round 7: Plugin card calm neutral action row + neutral metadata chips (Opus #38 P1) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .extension-actions .v-btn--variant-tonal {
+  color: var(--obs-ink-2) !important;
+  background: var(--obs-well) !important;
+  border-radius: 8px !important;
+  width: 30px !important;
+  height: 30px !important;
+  min-width: 30px !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .extension-actions .v-btn--variant-tonal .v-btn__underlay {
+  opacity: 0 !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .extension-actions .v-btn--variant-tonal:hover {
+  background: var(--obs-hover) !important;
+  color: var(--obs-ink) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .extension-actions .extension-pin-btn.text-primary {
+  color: var(--obs-indigo) !important;
+  background: var(--obs-indigo-soft) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .extension-chip-group .v-chip:not(.text-error, .bg-error, .text-warning, .bg-warning) {
+  border-color: var(--obs-edge-strong) !important;
+  color: var(--obs-ink-2) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-btn.bg-secondary.v-btn--variant-tonal,
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-card-actions .v-btn.text-secondary:not(.v-btn--icon) {
+  background: var(--obs-well) !important;
+  color: var(--obs-ink-2) !important;
+  border: 1px solid var(--obs-edge) !important;
+}
+
+/* Round 7: Sleek segmented v-btn-toggle (管理行为 指令/函数工具) + crisp floating label contrast */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-btn-group.v-btn-toggle {
+  background: var(--obs-well) !important;
+  border: 1px solid var(--obs-edge) !important;
+  border-radius: 11px !important;
+  padding: 3px !important;
+  height: auto !important;
+  gap: 2px;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-btn-group.v-btn-toggle .v-btn {
+  border: 0 !important;
+  border-radius: 8px !important;
+  color: var(--obs-ink-2) !important;
+  height: 32px !important;
+  padding-inline: 14px !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-btn-group.v-btn-toggle .v-btn--active {
+  background: var(--obs-raised) !important;
+  color: var(--obs-ink) !important;
+  font-weight: 600 !important;
+  box-shadow: 0 0 0 1px var(--obs-edge-strong), var(--obs-specular) !important;
+}
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field .v-label {
+  color: var(--obs-ink-2) !important;
+  opacity: 0.9 !important;
+}
+
+/* Round 7 (Opus #38 P0): CommandSuggestion, Config nested tree & borders, legacy alkaid, T2I & Readme */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.command-suggestion-panel, .command-tooltip) {
+  background: var(--obs-raised) !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  box-shadow: var(--obs-float) !important;
+  color: var(--obs-ink) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .command-suggestion-item:is(:hover, .active) {
+  background: var(--obs-indigo-soft) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .command-suggestion-hint {
+  border-top: 1px solid var(--obs-edge) !important;
+  color: var(--obs-muted) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .nested-container {
+  border: 0 !important;
+  border-left: 2px solid var(--obs-edge-strong) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 2px 0 2px 14px !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-workspace {
+  --config-border: var(--obs-edge-strong);
+  --config-divider: var(--obs-edge);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.ai-config-panel__section--common, .ai-disabled-state, .runner-option-list) {
+  border-color: var(--obs-edge) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content [style*="#eee"] {
+  border-color: var(--obs-edge) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.plugin-handler-item, .t2i-template-editor .preview-container) {
+  background-color: var(--obs-well) !important;
+  color: var(--obs-ink) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .extension-page .plugin-handler-item {
+  border: 1px solid var(--obs-edge) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .platform-workbench .v-divider {
+  margin-inline: 0 !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .setting-card {
+  background: var(--obs-surface) !important;
+  border-color: var(--obs-edge) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .filter-panel .type-option {
+  background: var(--obs-well) !important;
+  border: 1px solid var(--obs-edge) !important;
+  color: var(--obs-ink-2) !important;
+  border-radius: 9px !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .filter-panel .type-option--selected {
+  background: var(--obs-indigo-soft) !important;
+  border-color: color-mix(in srgb, var(--obs-indigo) 42%, transparent) !important;
+  color: var(--obs-indigo) !important;
+  font-weight: 600 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .unsaved-changes-pill {
+  background: var(--obs-warn-soft) !important;
+  color: var(--obs-warn) !important;
+  border: 1px solid color-mix(in srgb, var(--obs-warn) 38%, transparent) !important;
+  font-family: var(--obs-mono) !important;
+}
+
+/* Bug 6a FIX: Elevated crisp Providers active tab pill */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .provider-workbench {
+  background: var(--obs-surface) !important;
+  border: 1px solid var(--obs-edge) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--obs-contact) !important;
+}
+/* Unified machined segmented tabs across Providers / Data / AI Config / Commands */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.data-tabs, .provider-tabs, .ai-config-tabs) {
+  background: var(--obs-well) !important;
+  border: 1px solid var(--obs-edge) !important;
+  border-radius: 11px !important;
+  padding: 3px !important;
+  gap: 2px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.data-tab, .provider-tab, .ai-config-tabs__item) {
+  color: var(--obs-ink-2) !important;
+  border: 0 !important;
+  border-radius: 8px !important;
+  transition: background-color 160ms cubic-bezier(0.16, 1, 0.3, 1), color 150ms ease, box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1), transform 150ms cubic-bezier(0.2, 0, 0, 1) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.data-tab, .provider-tab, .ai-config-tabs__item):hover:not(.data-tab--active, .provider-tab--active, .ai-config-tabs__item--active) {
+  background: var(--obs-hover) !important;
+  color: var(--obs-ink) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.data-tab, .provider-tab, .ai-config-tabs__item):active {
+  transform: scale(0.96) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.data-tab--active, .provider-tab--active, .ai-config-tabs__item--active) {
+  background: var(--obs-raised) !important;
+  color: var(--obs-ink) !important;
+  font-weight: 600 !important;
+  box-shadow: 0 0 0 1px var(--obs-edge-strong), var(--obs-specular), 0 3px 8px -3px rgb(15 23 42 / 0.14) !important;
+}
+
+/* Shared tab/route enter-only rise transition across Host (no out-in stall, no vertical overlap) */
+.obs-swap-enter-active {
+  transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), transform 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.obs-swap-leave-active {
+  display: none !important;
+}
+.obs-swap-enter-from {
+  opacity: 0;
+  transform: translateY(8px);
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .provider-section-head {
+  font-family: var(--obs-mono) !important;
+  font-size: 11px !important;
+  letter-spacing: 0.12em !important;
+  text-transform: uppercase;
+  color: var(--obs-muted) !important;
+}
+
+/* Console — Calm dark recessed log bay aligned to Obsidian well token (ZERO scanlines) */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .console-displayer-wrapper--workspace {
+  background: var(--obs-surface) !important;
+  border: 1px solid var(--obs-edge) !important;
+  border-radius: 14px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .console-term {
+  background-color: #0A0C12 !important;
+  background-image: none !important;
+  color: #D8DCE6 !important;
+  font-family: var(--obs-mono) !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  border-radius: 12px !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .console-filter-panel {
+  background: var(--obs-surface) !important;
+  border: 1px solid var(--obs-edge) !important;
+  border-radius: 12px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .log-level-chip {
+  font-family: var(--obs-mono) !important;
+  font-size: 11px !important;
+  border-radius: 999px !important;
+}
+
+/* Cron & Platforms */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .cron-shell {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .task-surface {
+  background: var(--obs-surface) !important;
+  border: 1px solid var(--obs-edge) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--obs-specular) !important;
+}
+
+/* Fix double mismatched border (rounded-lg 8px outer vs 14px inner card) across Cron / KB / Skills / MCP */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .outlined-action-list-item,
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .outlined-action-list-item.rounded-lg {
+  border-radius: 14px !important;
+  border: 1px solid var(--obs-edge) !important;
+  background: var(--obs-surface) !important;
+  box-shadow: var(--obs-contact) !important;
+  overflow: hidden !important;
+  transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1), transform 220ms cubic-bezier(0.2, 0, 0, 1) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .outlined-action-list-item::before,
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .outlined-action-list-item > .v-card__underlay {
+  display: none !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .outlined-action-list-item:is(:hover, :focus-within) {
+  border-color: color-mix(in srgb, var(--obs-indigo) 36%, var(--obs-edge-strong)) !important;
+  background: var(--obs-raised) !important;
+  transform: translateY(-2px) !important;
+  box-shadow: var(--obs-contact), 0 12px 26px -16px rgb(15 23 42 / 0.22) !important;
+}
+html body .v-application.v-theme--PurpleThemeDark .page-content .outlined-action-list-item:is(:hover, :focus-within) {
+  box-shadow: var(--obs-contact), 0 14px 30px -16px rgb(0 0 0 / 0.68) !important;
+}
+
+/* Match Vuetify outlined input corner segments to 10px (kills sharp square-inside-pill outline) */
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field--variant-outlined .v-field__outline__start {
+  border-start-start-radius: 10px !important;
+  border-end-start-radius: 10px !important;
+  flex: 0 0 12px !important;
+}
+html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-field--variant-outlined .v-field__outline__end {
+  border-start-end-radius: 10px !important;
+  border-end-end-radius: 10px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .platform-list-item {
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--obs-edge) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+/* Display moment #2: Welcome Page — Clean Frameless Greeting + Balanced Horizontal Guide */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-page {
+  max-width: 1280px !important;
+  margin-inline: auto !important;
+  padding: 12px !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-page h1.text-h1 {
+  font-family: var(--obs-serif) !important;
+  font-size: clamp(26px, 2.8vw, 38px) !important;
+  font-weight: 600 !important;
+  line-height: 1.2 !important;
+  color: var(--obs-ink) !important;
+  letter-spacing: -0.02em !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-timeline {
+  font-family: var(--obs-sans) !important;
+}
+
+/* Display moment #3: Login Page — Floating Slab with Chromatic Bevel & Polarity Fidelity */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-page-container {
+  background:
+    radial-gradient(900px 600px at 94% -10%, rgb(240 189 110 / var(--lamp-a)), transparent 60%),
+    radial-gradient(760px 520px at -8% -6%, rgb(139 150 255 / var(--sky-a)), transparent 60%),
+    var(--obs-canvas) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-page-container .login-card {
+  position: relative;
+  overflow: hidden;
+  background: var(--obs-raised) !important;
+  color: var(--obs-ink) !important;
+  border: 1px solid var(--obs-edge-strong) !important;
+  border-radius: 20px !important;
+  box-shadow: var(--obs-float) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-card::before {
+  content: "";
+  display: block;
+  position: absolute;
+  pointer-events: none;
+  inset: 0 0 auto;
+  height: 1.5px;
+  background: var(--obs-bevel);
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-card .v-field--variant-outlined {
+  background: var(--obs-well) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-card .v-field input {
+  color: var(--obs-ink) !important;
+  -webkit-text-fill-color: var(--obs-ink) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-card .v-field :is(.v-label, .v-field__prepend-inner, .v-field__append-inner, .v-icon) {
+  color: var(--obs-ink-2) !important;
+  opacity: 1 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-card .login-version-info {
+  color: var(--obs-muted) !important;
+  opacity: 1 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-card :is(.theme-toggle-btn, .v-btn--variant-text) .v-icon {
+  color: var(--obs-ink-2) !important;
+  opacity: 1 !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-card :is(.theme-toggle-btn, .v-btn--variant-text):is(:hover, :focus-visible) .v-icon {
+  color: var(--obs-indigo) !important;
+}
+
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-card .v-divider--vertical {
+  border-color: var(--obs-edge-strong) !important;
+}
+
+@media (max-height: 900px) {
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar:not(.v-navigation-drawer--rail) .dashboard-nav-item {
+    min-height: 34px !important;
+    height: 34px !important;
+    margin-block: 0 !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .sidebar-group-header {
+    padding-block: 4px 2px !important;
+  }
+}
+
+/* Responsive — aligned with FullLayout.vue 959.98px full-bleed breakpoint */
+@media (max-width: 959.98px) {
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-wrapper {
+    border-radius: 0 !important;
+    border: 0 !important;
+    padding: 0 !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content:not(.page-content--locked) {
+    padding: 12px !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-table > .v-table__wrapper {
+    overflow-x: auto !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-data-table :is(th, td):last-child {
+    position: sticky;
+    right: 0;
+    z-index: 1;
+    background: var(--obs-surface);
+    box-shadow: -1px 0 0 var(--obs-edge);
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-data-table thead th:last-child {
+    background: var(--obs-well);
+    z-index: 2;
+  }
+}
+
+@media (max-width: 780px) {
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content:not(.page-content--locked) {
+    padding: 10px !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel .config-workspace {
+    grid-template-columns: 1fr !important;
+    gap: 12px !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .config-panel .config-workspace__main {
+    padding-right: 0 !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-btn--size-x-large[style*="position: fixed"],
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.fab-button, .update-all-fab, .kb-fab, .skills-fab, .mcp-fab) {
+    width: 40px !important;
+    height: 40px !important;
+    min-width: 40px !important;
+    border-radius: 12px !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.fab-button, .update-all-fab, .kb-fab-stack, .skills-fab-stack, .mcp-fab-stack) {
+    right: 12px !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content [style*="min-width: 450px"] {
+    min-width: 0 !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .update-all-fab {
+    bottom: calc(var(--astrbot-pulse-height, 24px) + 62px) !important;
+  }
+}
+
+@media (max-width: 600px) {
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content:not(.page-content--locked) {
+    padding: 8px !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .welcome-page {
+    padding: 4px !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.config-toolbar, .config-toolbar-controls, .config-toolbar-actions) {
+    flex-wrap: wrap !important;
+    row-gap: 8px !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .login-page-container .login-card {
+    border-radius: 16px !important;
+    margin-inline: 10px !important;
+  }
+}
+
+/* Motion discipline: graceful staggered reveal anchored cleanly in place */
+@keyframes obs-stagger-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.988); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Staggered card reveal choreography across Plugins / Cron / KB / Skills / MCP / Welcome / Personas / Stats
+ * Targets both direct sibling cards and Vuetify grid <v-col> wrappers. */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .kb-card, .outlined-action-list-item, .welcome-card, .persona-card, .stat-card) {
+  animation: obs-stagger-in 340ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .kb-card, .outlined-action-list-item, .welcome-card, .persona-card, .stat-card):nth-child(2),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-row > :is(.v-col, div):nth-child(2) :is(.extension-card, .welcome-card) { animation-delay: 35ms; }
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .kb-card, .outlined-action-list-item, .welcome-card, .persona-card, .stat-card):nth-child(3),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-row > :is(.v-col, div):nth-child(3) :is(.extension-card, .welcome-card) { animation-delay: 70ms; }
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .kb-card, .outlined-action-list-item, .welcome-card, .persona-card, .stat-card):nth-child(4),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-row > :is(.v-col, div):nth-child(4) :is(.extension-card, .welcome-card) { animation-delay: 105ms; }
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .kb-card, .outlined-action-list-item, .welcome-card, .persona-card, .stat-card):nth-child(5),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-row > :is(.v-col, div):nth-child(5) :is(.extension-card, .welcome-card) { animation-delay: 140ms; }
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .kb-card, .outlined-action-list-item, .welcome-card, .persona-card, .stat-card):nth-child(6),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-row > :is(.v-col, div):nth-child(6) :is(.extension-card, .welcome-card) { animation-delay: 175ms; }
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .kb-card, .outlined-action-list-item, .welcome-card, .persona-card, .stat-card):nth-child(n+7),
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-row > :is(.v-col, div):nth-child(n+7) :is(.extension-card, .welcome-card) { animation-delay: 210ms; }
+
+/* Crisp avatar micro-zoom on card hover */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .persona-card) .v-img img {
+  transition: transform 240ms cubic-bezier(0.2, 0, 0, 1) !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content :is(.extension-card, .persona-card):hover .v-img img {
+  transform: scale(1.06) !important;
+}
+
+/* Tactile micro-lift on chips & tags across Host */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-chip {
+  transition: transform 160ms cubic-bezier(0.2, 0, 0, 1), border-color 140ms ease, background-color 140ms ease !important;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-chip:hover {
+  transform: translateY(-1px);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .page-content .v-chip:active {
+  transform: scale(0.96);
+}
+
+/* Duplicate .v-btn tactile block consolidated in section 5 */
+
+:root {
+  --ease-out: cubic-bezier(.2,0,0,1);
+  --spring-smooth: cubic-bezier(.16,1,.3,1);
+  --spring-snappy: cubic-bezier(.34,1.38,.64,1);
+  --dur-instant:90ms; --dur-fast:150ms; --dur-normal:220ms; --dur-slow:280ms;
+}
+[data-slide] { position:relative; isolation:isolate }
+[data-slide]::before {
+  content:""; position:absolute; pointer-events:none; left:0; top:0; z-index:-1;
+  width:var(--slide-w); height:var(--slide-h); border-radius:10px;
+  transform:translate3d(var(--slide-x),var(--slide-y),0);
+  background:var(--obs-raised); box-shadow:0 0 0 1px var(--obs-edge-strong), var(--obs-contact);
+}
+[data-slide][data-slide-ready="1"]::before {
+  transition:transform var(--dur-normal) var(--spring-smooth),width var(--dur-normal) var(--spring-smooth),height var(--dur-normal) var(--spring-smooth)
+}
+[data-slide=rail]::before { background:var(--obs-indigo, rgb(var(--v-theme-primary))); border-radius:4px; z-index:1 }
+.range-switch[data-slide=pill]::before { border-radius: 999px; }
+.plugin-header-slot__tabs[data-slide=pill]::before { border-radius: 5px; }
+html body #app [data-slide=pill] > :is(.is-active,.active,.data-tab--active,.provider-tab--active,.ai-config-tabs__item--active,.plugin-tab--active,.plugin-header-tab--active,.alkaid-tab--active,.settings-nav__item--active) {background:transparent!important;border-color:transparent!important;box-shadow:none!important}
+[data-slide] > :is(.config-workspace__nav-item--active, .settings-nav__item--active)::before {display:none}
+[data-slide=rail] > .rk-item.is-active {box-shadow:var(--obs-contact)}
+@keyframes motion-check { from {opacity:0; transform:scale(.64)} to {opacity:1;transform:none} }
+.motion-check {animation:motion-check var(--dur-normal) var(--spring-snappy)}
+.motion-ok {color:var(--obs-ok, #0F8241)}
+.motion-fade-enter-active,.motion-fade-leave-active {transition:opacity var(--dur-fast) var(--ease-out)}
+.motion-fade-enter-from,.motion-fade-leave-to {opacity:0}
+.motion-settle-enter-active {transition:opacity var(--dur-normal) var(--spring-smooth),transform 260ms var(--spring-smooth)}
+.motion-settle-leave-active {display:none!important}
+.motion-settle-enter-from {opacity:0;transform:translateY(6px)}
+
+/* Delayed non-layout-shifting 2px hairline progress indicator (only rendered >200ms) */
+.iris-load-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 20;
+  animation: iris-load-bar-in var(--dur-fast) var(--ease-out) both;
+}
+.iris-load-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 36%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--obs-indigo, rgb(var(--v-theme-primary))), transparent);
+  animation: iris-load-sweep 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+@keyframes iris-load-bar-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes iris-load-sweep {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(380%); }
+}
+::view-transition-old(root),::view-transition-new(root) {animation-duration:280ms;animation-timing-function:var(--ease-out)}
+html.theme-switching *, html.theme-switching *::before, html.theme-switching *::after {transition:none!important}
+
+html body .v-application :is(.v-checkbox,.v-switch,.v-radio) .v-selection-control__input {transition:transform var(--dur-fast) var(--spring-snappy)}
+html body .v-application :is(.v-checkbox,.v-switch,.v-radio) .v-selection-control__input:active {transform:scale(.9)}
+.v-overlay:is(.v-dialog,.v-menu,.v-snackbar) .v-overlay__content:is(.dialog-transition-enter-active,.dialog-transition-leave-active,.scale-transition-enter-active,.scale-transition-leave-active) {transition-duration:var(--dur-normal);transition-timing-function:var(--spring-smooth)}
+.provider-menu-pop-enter-active {
+  transform-origin: top left;
+  transition:
+    opacity 190ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 230ms cubic-bezier(0.34, 1.24, 0.64, 1);
+}
+.provider-menu-pop-leave-active {
+  transform-origin: top left;
+  transition:
+    opacity 125ms cubic-bezier(0.4, 0, 1, 1),
+    transform 125ms cubic-bezier(0.4, 0, 1, 1);
+}
+.provider-menu-pop-enter-from {
+  opacity: 0;
+  transform: translateY(-7px) scale(0.965);
+}
+.provider-menu-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.985);
+}
+.card-value {font-variant-numeric:tabular-nums}
+
+/* Pause hidden Vuetify indeterminate loaders while keeping active ones animating smoothly. */
+html body .v-progress-linear:not(.v-progress-linear--active) .v-progress-linear__indeterminate {animation:none!important}
+
+/* Consolidated reduced-motion policy */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item,
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .dashboard-nav-item :is(.sidebar-lucide-icon, .v-icon, .sidebar-plugin-logo),
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar :is(.rail-nav-btn, .rail-nav-slot::before, .rail-lucide-icon, .rail-plugin-squircle),
+  html body .v-overlay :is(.sidebar-more-item),
+  html body .v-application :is(.v-checkbox, .v-switch, .v-radio) .v-selection-control__input {
+    transition-duration: 0.01ms !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .input-area .input-container.is-running::after {
+    animation: none !important;
+    opacity: 0.85;
+  }
+  .iris-load-bar::after {
+    animation: none !important;
+    width: 100%;
+    transform: none;
+    opacity: 0.45;
+    background: var(--obs-indigo, rgb(var(--v-theme-primary)));
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  *, *::before, *::after, ::backdrop,
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.v-app-bar, .chat-sidebar, .v-navigation-drawer__scrim, .pulse-drawer, .pulse-console-drawer, .cmd-backdrop, .config-diff-bar),
+  html body .v-overlay.v-dialog:not(.v-dialog--fullscreen) > .v-overlay__content > .v-card,
+  html body .v-overlay.v-menu > .v-overlay__content > .v-list,
+  html body .v-overlay.v-snackbar > .v-overlay__content {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .v-app-bar,
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .chat-sidebar {
+    background: var(--obs-rail) !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(.pulse-drawer, .pulse-console-drawer, .config-diff-bar) {
+    background: var(--obs-surface) !important;
+  }
+  html body .v-overlay.v-menu > .v-overlay__content.sidebar-more-popover .sidebar-more-menu {
+    background: var(--obs-raised) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .cmd-backdrop {
+    background: rgba(15, 17, 24, 0.72) !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :is(.v-application, .v-overlay).v-theme--PurpleTheme {
+    --obs-edge: rgba(20, 22, 28, 0.28);
+    --obs-edge-strong: rgba(20, 22, 28, 0.48);
+    --obs-keycap-border: rgba(20, 22, 28, 0.48);
+    --obs-ink-2: #2B303B;
+    --obs-muted: #3A404D;
+  }
+  :is(.v-application, .v-overlay).v-theme--PurpleThemeDark {
+    --obs-edge: rgba(218, 226, 255, 0.28);
+    --obs-edge-strong: rgba(230, 236, 255, 0.48);
+    --obs-keycap-border: rgba(230, 236, 255, 0.48);
+    --obs-ink-2: #CBD1E3;
+    --obs-muted: #B6BED6;
+  }
+  html body :is(.v-application, .v-overlay):is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) :is(a, button, .v-btn, .v-list-item, .v-tab):focus-visible {
+    outline: 2px solid var(--obs-indigo) !important;
+    outline-offset: 2px !important;
+  }
+}
+
+/* Keep the settings pane usable alongside wrapped category labels. */
+@media (max-width: 720px) {
+  .page-content .settings-page .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: fit-content(max(86px, 35%)) minmax(0, 1fr);
+    gap: 14px;
+  }
+  .page-content .settings-page .settings-nav {
+    min-height: 0;
+    overflow: auto;
+    padding: 3px;
+    display: flex;
+    flex-wrap: wrap;
+    align-content: start;
+  }
+  .page-content .settings-page .settings-nav__item {
+    margin: 0;
+    flex: 1 0 auto;
+    max-width: 100%;
+    width: auto;
+    min-width: 0;
+    justify-content: center;
+    padding: 6px;
+    gap: 4px;
+    overflow-wrap: anywhere;
+  }
+  .page-content .settings-page .settings-nav__item--divider::after { display: none; }
+}
+@media (max-height: 520px) and (max-width: 720px) {
+  .page-content .settings-page { padding-block: 12px 6px; }
+  .page-content .settings-page .settings-page__header { margin-bottom: 10px; }
+}
+
+/* ==========================================================================
+   8. Phase 1 Composable Shell: Plugin Header Slot, Pulse Bar, Console Drawer & ⌘K
+   ========================================================================== */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .sidebar-group-header {
+  padding-top: 14px;
+  padding-bottom: 6px;
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .leftSidebar .sidebar-group-header:first-child {
+  padding-top: 4px;
+}
+
+/* Single-layer plugin header slot inside top app bar */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .plugin-header-slot {
+  color: var(--obs-ink);
+  font-family: var(--obs-sans);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .plugin-header-tab {
+  border-radius: 6px;
+  color: var(--obs-ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 150ms var(--obs-ease), color 150ms var(--obs-ease), box-shadow 180ms var(--obs-ease);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .plugin-header-tab:hover:not(.plugin-header-tab--active) {
+  background: var(--obs-hover);
+  color: var(--obs-ink);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .plugin-header-slot__tabs:not([data-slide="pill"]) > .plugin-header-tab--active {
+  background: var(--obs-raised);
+  color: var(--obs-ink);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--obs-edge-strong), var(--obs-contact);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .plugin-header-tab--active {
+  color: var(--obs-ink);
+  font-weight: 600;
+}
+
+/* 24px global Pulse Bar (resting hairline, zero drop shadow) */
+html body .v-application.v-theme--PurpleTheme .pulse-bar {
+  background: #F2F0EC;
+  border-top: 1px solid var(--obs-edge);
+  color: var(--obs-ink-2);
+  font-family: var(--obs-mono);
+  font-variant-numeric: tabular-nums;
+}
+html body .v-application.v-theme--PurpleThemeDark .pulse-bar {
+  background: #0B0D14;
+  border-top: 1px solid var(--obs-edge);
+  color: var(--obs-ink-2);
+  font-family: var(--obs-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Floating plane #3: Slide-up Live Console Drawer & Global ⌘K Command Palette */
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .pulse-drawer {
+  background: color-mix(in srgb, var(--obs-surface) 95%, transparent);
+  backdrop-filter: saturate(145%) blur(14px);
+  -webkit-backdrop-filter: saturate(145%) blur(14px);
+  border-top: 1px solid var(--obs-edge-strong);
+  box-shadow: var(--obs-float);
+  color: var(--obs-ink);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .cmd-backdrop .cmd-panel {
+  position: relative;
+  overflow: hidden;
+  background: var(--obs-raised);
+  color: var(--obs-ink);
+  border: 1px solid var(--obs-edge-strong);
+  border-radius: 16px;
+  box-shadow: var(--obs-float);
+}
+html body .v-application:is(.v-theme--PurpleTheme, .v-theme--PurpleThemeDark) .cmd-backdrop .cmd-panel::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1.5px;
+  background: var(--obs-bevel);
+  pointer-events: none;
+  z-index: 2;
+}
