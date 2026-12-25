@@ -30,7 +30,7 @@ const PALETTES = {
     cyan: [7, 110, 132],
     ok: [12, 110, 54],
     warn: [138, 79, 16],
-    err: [192, 58, 32],
+    err: [176, 50, 25],
     violet: [109, 40, 217],
     rose: [190, 24, 93],
     star: [58, 66, 88],
@@ -104,6 +104,8 @@ const state = {
   scrollLastTime: 0,
   scrollCurrent: 0,
   scrollTarget: 0,
+  maxScroll: 0,
+  maxScrollDirty: true,
 
   pointerX: -9999,
   pointerY: -9999,
@@ -118,6 +120,7 @@ const state = {
 
   revealObserver: null,
   revealTimers: new WeakMap(),
+  pauseObserver: null,
 
   numStates: new WeakMap(), // el -> { anims: Animation[], target: string, cleanupTimer: number }
   activeSparkleLayers: new Set(),
@@ -128,7 +131,7 @@ function updateProgressBarFrame(now) {
   state.scrollRaf = 0;
   if (!state.progressBar) return;
 
-  const dt = state.scrollLastTime ? Math.min((now - state.scrollLastTime) / 1000, 0.05) : 0.016;
+  const dt = state.scrollLastTime ? Math.min(Math.max(0, (now - state.scrollLastTime) / 1000), 0.05) : 0.016;
   state.scrollLastTime = now;
 
   const diff = state.scrollTarget - state.scrollCurrent;
@@ -144,9 +147,16 @@ function updateProgressBarFrame(now) {
   state.progressBar.classList.toggle('is-active', state.scrollCurrent > 0.002);
 }
 
+function measureMaxScroll() {
+  state.maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  state.maxScrollDirty = false;
+}
+
 function scheduleScrollUpdate() {
-  const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-  state.scrollTarget = maxScroll > 0 ? clamp(window.scrollY / maxScroll, 0, 1) : 0;
+  if (state.maxScrollDirty) {
+    measureMaxScroll();
+  }
+  state.scrollTarget = state.maxScroll > 0 ? clamp(window.scrollY / state.maxScroll, 0, 1) : 0;
   if (!state.scrollRaf) {
     state.scrollLastTime = 0;
     state.scrollRaf = window.requestAnimationFrame(updateProgressBarFrame);
@@ -155,7 +165,7 @@ function scheduleScrollUpdate() {
 
 function runMagneticLoop(now) {
   state.magRaf = 0;
-  const dt = state.magLastTime ? Math.min((now - state.magLastTime) / 1000, 0.05) : 0.016;
+  const dt = state.magLastTime ? Math.min(Math.max(0, (now - state.magLastTime) / 1000), 0.05) : 0.016;
   state.magLastTime = now;
   let keepGoing = false;
   const allow = allowSpatialMotion();
@@ -461,7 +471,29 @@ export function refreshOptics(root = document) {
   });
 
   if (root === document) {
+    state.maxScrollDirty = true;
     scheduleScrollUpdate();
+  }
+  ensurePauseObserver(root);
+}
+
+function ensurePauseObserver(root = document) {
+  if (typeof IntersectionObserver === 'undefined') return;
+  if (!state.pauseObserver) {
+    state.pauseObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          entry.target.toggleAttribute('data-optics-paused', !entry.isIntersecting);
+        }
+      },
+      { threshold: 0, rootMargin: '120px 0px' }
+    );
+  }
+  const targets = collectMatches(root, '[data-optics-pause-scope]');
+  for (const el of targets) {
+    if (el.dataset.opticsPauseBound === '1') continue;
+    el.dataset.opticsPauseBound = '1';
+    state.pauseObserver.observe(el);
   }
 }
 
@@ -487,7 +519,16 @@ export function initOptics() {
     }
 
     window.addEventListener('scroll', scheduleScrollUpdate, { passive: true });
-    window.addEventListener('resize', scheduleScrollUpdate, { passive: true });
+    window.addEventListener('resize', () => {
+      state.maxScrollDirty = true;
+      scheduleScrollUpdate();
+    }, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => {
+        state.maxScrollDirty = true;
+      });
+      ro.observe(document.documentElement);
+    }
     document.addEventListener('pointermove', handlePointerMove, { passive: true });
     document.addEventListener('pointerleave', handlePointerLeave, { passive: true });
     window.addEventListener('blur', handlePointerLeave, { passive: true });
@@ -567,6 +608,10 @@ export function animateThemeTransition(originEl, applyThemeFn) {
     return;
   }
 
+  const safetyTimer = window.setTimeout(() => {
+    releaseTransitionsIfCurrent(myToken);
+  }, 900);
+
   vt.ready
     .then(() => {
       if (state.themeTransitionToken !== myToken) return;
@@ -589,6 +634,7 @@ export function animateThemeTransition(originEl, applyThemeFn) {
   vt.finished
     .catch(() => {})
     .finally(() => {
+      window.clearTimeout(safetyTimer);
       releaseTransitionsIfCurrent(myToken);
     });
 }
@@ -683,8 +729,8 @@ export function animateNumber(el, nextText) {
   state.numStates.set(el, { anims, target, token, cleanupTimer });
 
   inAnim.finished
-    .catch(() => {})
-    .finally(() => settleNumberSlot(el, target, token));
+    ?.catch(() => {})
+    ?.finally(() => settleNumberSlot(el, target, token));
 }
 
 // ---------------- Exported API: emitSparkles ----------------
@@ -1343,7 +1389,7 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       return;
     }
 
-    const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0.016;
+    const dt = lastTime ? Math.min(Math.max(0, (now - lastTime) / 1000), 0.05) : 0.016;
     lastTime = now;
     lastDrawTime = now;
     simTime += dt;
@@ -1494,6 +1540,22 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       unwatchReduced();
       ripples.length = 0;
       canvasRect = null;
+      cachedBgGrad = null;
+      cachedFeatherGrad = null;
+      const releaseCanvas = (c) => {
+        if (c && typeof c.width === 'number') {
+          c.width = 0;
+          c.height = 0;
+        }
+      };
+      releaseCanvas(baseGlow);
+      releaseCanvas(rippleCrestSprite);
+      for (const map of [glows.dark, glows.light, nodeHalos.dark, nodeHalos.light]) {
+        for (const key of Object.keys(map)) {
+          releaseCanvas(map[key]);
+          map[key] = null;
+        }
+      }
     },
   };
 }

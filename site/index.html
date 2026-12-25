@@ -3,28 +3,35 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <meta name="theme-color" content="#0D0F16">
   <script src="./boot.js"></script>
   <title>AstrBot-Iris | 具备长期记忆与自主心绪的定制版 AstrBot</title>
   <meta name="description" content="基于 AstrBot (AGPL-3.0) 深度定制的个人向 AI 伴侣核心，内置记忆权威溯源、增量快照压缩、共享书桌、潜意识 MRI、模型分工面板与预编译自动发布。">
-  <meta name="theme-color" content="#0D0F16">
-  <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
   <link rel="canonical" href="https://wayileina114-bit.github.io/astrbot-iris/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="AstrBot-Iris">
   <meta property="og:title" content="AstrBot-Iris | 具备长期记忆与自主心绪的定制版 AstrBot">
   <meta property="og:description" content="基于 AstrBot (AGPL-3.0) 深度定制的个人向 AI 伴侣核心，内置记忆权威溯源、增量快照压缩、共享书桌、潜意识 MRI、模型分工面板与预编译自动发布。">
   <meta property="og:url" content="https://wayileina114-bit.github.io/astrbot-iris/">
-  <meta property="og:image" content="https://wayileina114-bit.github.io/astrbot-iris/assets/og-cover.png">
+  <meta property="og:image" content="https://wayileina114-bit.github.io/astrbot-iris/assets/og-cover.jpg">
+  <meta property="og:image:type" content="image/jpeg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="AstrBot-Iris 封面图：长期记忆溯源、共享书桌、潜意识 MRI 与多模型分工，配 Iris Observatory 星轨插图">
   <meta property="og:locale" content="zh_CN">
   <meta property="og:locale:alternate" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="AstrBot-Iris | 具备长期记忆与自主心绪的定制版 AstrBot">
   <meta name="twitter:description" content="基于 AstrBot (AGPL-3.0) 深度定制的个人向 AI 伴侣核心，内置记忆权威溯源、增量快照压缩、共享书桌、潜意识 MRI、模型分工面板与预编译自动发布。">
-  <meta name="twitter:image" content="https://wayileina114-bit.github.io/astrbot-iris/assets/og-cover.png">
+  <meta name="twitter:image" content="https://wayileina114-bit.github.io/astrbot-iris/assets/og-cover.jpg">
+  <meta name="twitter:image:alt" content="AstrBot-Iris 封面图：长期记忆溯源、共享书桌、潜意识 MRI 与多模型分工，配 Iris Observatory 星轨插图">
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="modulepreload" href="./i18n.js">
+  <link rel="modulepreload" href="./optics.js">
+  <link rel="modulepreload" href="./app.js">
   <link rel="stylesheet" href="./optics.css">
   <link rel="stylesheet" href="./styles.css">
 </head>
@@ -34,7 +41,7 @@
 
   <header class="site-header" id="site-header">
     <div class="progressive-blur" aria-hidden="true">
-      <div style="--blur: 10px; --start: 0%; --end: 100%;"></div>
+      <div></div>
     </div>
     <div class="nav-shell">
       <div class="nav-inner">
@@ -96,7 +103,7 @@
 
   <main id="main-content">
     <!-- Live Iris Observatory Hero Stage -->
-    <section class="hero" id="hero">
+    <section class="hero" id="hero" data-optics-pause-scope>
       <div class="hero-observatory-wrap" aria-hidden="true">
         <canvas id="hero-observatory" class="hero-observatory-canvas"></canvas>
         <div class="hero-observatory-fade"></div>
@@ -117,17 +124,17 @@
         </div>
 
         <div class="hero-actions">
-          <a class="btn btn-primary" href="#install" data-magnetic data-specular data-i18n="hero.primaryCta">安装与一键更新</a>
-          <a class="btn btn-secondary" href="#console" data-magnetic data-specular data-i18n="hero.secondaryCta">体验交互控制台</a>
+          <a class="btn btn-primary" href="#install" data-magnetic data-specular><span data-i18n="hero.primaryCta">安装与一键更新</span></a>
+          <a class="btn btn-secondary" href="#console" data-magnetic data-specular><span data-i18n="hero.secondaryCta">体验交互控制台</span></a>
         </div>
 
-        <!-- Floating Glass Live Telemetry Dock -->
-        <div class="telemetry-dock" data-specular data-i18n-aria="aria.telemetryDock" aria-label="实时内核遥测星盘">
+        <!-- Floating Glass Interactive Preview Dock -->
+        <div class="telemetry-dock" data-specular data-i18n-aria="aria.telemetryDock" aria-label="交互预览星盘">
           <div class="dock-prism" aria-hidden="true"></div>
           <div class="dock-head">
             <span class="dock-brand">
               <span class="dock-star" aria-hidden="true"></span>
-              <span class="mono" data-i18n="hero.dockTitle">IRIS OBSERVATORY · 实时内核星盘</span>
+              <span class="mono" data-i18n="hero.dockTitle">IRIS OBSERVATORY · 交互预览星盘</span>
             </span>
             <span class="dock-meta mono tabular" data-i18n="hero.dockMeta">Core v4.29.4 · 3 内置插件 · data/ 零覆盖</span>
           </div>
@@ -150,7 +157,7 @@
         </div>
 
         <div class="console-aura" data-reveal data-reveal-delay="80">
-          <div class="console-shell" data-specular>
+          <div class="console-shell" data-specular data-optics-pause-scope>
             <div class="console-prism" aria-hidden="true"></div>
             <div class="console-topbar">
               <div class="console-win-meta">
@@ -219,7 +226,7 @@
 
                 <div class="memory-grid">
                   <div class="memory-list" id="memory-list"></div>
-                  <aside class="inspector-box" id="memory-inspector" aria-live="polite"></aside>
+                  <aside class="inspector-box" id="memory-inspector" data-i18n-aria="aria.memoryInspector" aria-label="记忆溯源详情检视" aria-live="polite"></aside>
                 </div>
               </div>
 
@@ -258,11 +265,12 @@
                   </div>
                 </div>
                 <div class="mri-layout">
-                  <div class="mri-bay">
+                  <div class="mri-bay" data-optics-pause-scope>
                     <svg class="mri-svg" id="mri-svg" viewBox="0 0 600 320" role="group" data-i18n-aria="aria.mriSvg" aria-label="潜意识 MRI 关联星图"></svg>
+                    <div class="mri-chip-bar" id="mri-chip-bar" role="group" data-i18n-aria="aria.mriChipBar" aria-label="潜意识 MRI 节点快速切换"></div>
                     <div class="mri-note-bar" id="mri-lens-note"></div>
                   </div>
-                  <aside class="inspector-box" id="mri-inspector" aria-live="polite"></aside>
+                  <aside class="inspector-box" id="mri-inspector" data-i18n-aria="aria.mriInspector" aria-label="MRI 节点遥测详情" aria-live="polite"></aside>
                 </div>
               </div>
 
@@ -283,7 +291,7 @@
                 </div>
 
                 <!-- Live Signal Pipeline Visualization -->
-                <div class="pipeline-bay" id="pipeline-bay">
+                <div class="pipeline-bay" id="pipeline-bay" data-optics-pause-scope>
                   <div class="pipeline-head">
                     <span class="pipeline-title" data-i18n="console.routing.pipelineTitle">实时信号路由管线</span>
                     <div class="pipeline-telemetry">
@@ -291,7 +299,7 @@
                         <span data-i18n="console.routing.latencyLabel">模拟延迟</span>
                         <strong class="mono tabular" id="pipeline-latency">320 ms</strong>
                       </span>
-                      <span class="cooldown-badge" id="pipeline-cooldown-badge" aria-live="polite">
+                      <span class="cooldown-badge" id="pipeline-cooldown-badge">
                         <svg class="cooldown-ring" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
                           <circle class="cooldown-track" cx="12" cy="12" r="9" fill="none" stroke-width="2.4"></circle>
                           <circle class="cooldown-arc" id="cooldown-arc" cx="12" cy="12" r="9" fill="none" stroke-width="2.4" stroke-dasharray="56.55" stroke-dashoffset="0"></circle>
@@ -300,7 +308,9 @@
                       </span>
                     </div>
                   </div>
-                  <svg class="pipeline-svg" id="pipeline-svg" viewBox="0 0 760 212" role="img" data-i18n-aria="aria.pipelineSvg" aria-label="模型路由实时信号管线"></svg>
+                  <div class="pipeline-svg-wrap">
+                    <svg class="pipeline-svg" id="pipeline-svg" viewBox="0 0 760 212" role="img" data-i18n-aria="aria.pipelineSvg" aria-label="模型路由实时信号管线"></svg>
+                  </div>
                 </div>
 
                 <div class="routing-list" id="routing-list"></div>
@@ -331,9 +341,11 @@
             </button>
           </div>
           <div class="arch-canvas">
-            <img class="arch-img" id="arch-img" src="./assets/architecture-dark.svg" alt="AstrBot-Iris 全景系统架构图" width="1200" height="784" loading="lazy">
+            <img class="arch-img" id="arch-img" hidden alt="AstrBot-Iris 全景系统架构图" width="1200" height="784" loading="lazy">
+            <noscript><img class="arch-img" src="./assets/architecture-dark.svg" alt="AstrBot-Iris 全景系统架构图" width="1200" height="784"></noscript>
             <div class="arch-layer-highlight" id="arch-layer-highlight" aria-hidden="true"></div>
           </div>
+          <p class="arch-mobile-hint" data-i18n="arch.mobileZoomHint">移动端建议点击右上角「放大查看原图」，可 1.6x 拖拽浏览全部标签。</p>
         </div>
 
         <div class="layer-probes" id="layer-probes" role="group" data-i18n-aria="aria.archLayers" aria-label="系统架构分层探针"></div>
@@ -393,8 +405,8 @@
         </div>
 
         <noscript>
-          <div class="install-card" style="margin-bottom: 18px; padding: 20px;">
-            <p><strong>Release quick install (JavaScript disabled):</strong></p>
+          <div class="install-card noscript-card">
+            <p><strong>Release 快速安装（已禁用 JavaScript） / Quick install (JS disabled):</strong></p>
             <pre><code>git clone -b release --single-branch https://github.com/wayileina114-bit/astrbot-iris.git astrbot-iris
 cd astrbot-iris
 # Windows (PowerShell):
@@ -417,7 +429,7 @@ bash ./update.sh</code></pre>
 
             <div class="install-body">
               <div id="ipanel-release" role="tabpanel" aria-labelledby="itab-release">
-                <p class="install-intro" data-i18n="install.releaseIntro"></p>
+                <p class="install-intro" data-i18n="install.releaseIntro">克隆已预编译好 astrbot/dashboard/dist/ 的 release 分支。若使用 AstrBot Launcher，将实例 core 目录替换为克隆结果并保留原有 data/ 目录。</p>
                 <div class="code-block">
                   <div class="code-head">
                     <span class="mono">release branch · git</span>
@@ -428,11 +440,11 @@ bash ./update.sh</code></pre>
                   <pre><code id="code-release"></code></pre>
                   <p class="copy-fallback-hint" hidden></p>
                 </div>
-                <p class="install-tip" data-i18n="install.releaseTip"></p>
+                <p class="install-tip" data-i18n="install.releaseTip">提示：首次启动前建议执行一次更新（Windows 可直接双击 更新Iris.bat，或运行 update.ps1 / update.sh），确保预编译前端同步至 data/dist/。</p>
               </div>
 
               <div id="ipanel-update" role="tabpanel" aria-labelledby="itab-update" hidden>
-                <p class="install-intro" data-i18n="install.updateIntro"></p>
+                <p class="install-intro" data-i18n="install.updateIntro">更新前请先在 AstrBot Launcher 中停止服务。Windows 端可直接双击根目录 更新Iris.bat（底层调用 update.ps1），脚本会拉取最新代码与内置插件，并将预编译前端原子同步到 data/dist/。</p>
                 <div class="filter-pills os-switch" role="group" data-i18n-aria="aria.osSwitch" aria-label="操作系统选择">
                   <button class="filter-pill" type="button" data-os="win" aria-pressed="true" data-i18n="install.osWin">Windows (PowerShell)</button>
                   <button class="filter-pill" type="button" data-os="unix" aria-pressed="false" data-i18n="install.osUnix">Linux / macOS</button>
@@ -447,11 +459,11 @@ bash ./update.sh</code></pre>
                   <pre><code id="code-update"></code></pre>
                   <p class="copy-fallback-hint" hidden></p>
                 </div>
-                <p class="install-tip" data-i18n="install.updateTip"></p>
+                <p class="install-tip" data-i18n="install.updateTip">安全保护：若检测到未提交的本地跟踪文件改动，脚本会自动中止并提示；Windows 支持 -Force / -Rollback，Linux/macOS 支持 --force / --rollback。</p>
               </div>
 
               <div id="ipanel-source" role="tabpanel" aria-labelledby="itab-source" hidden>
-                <p class="install-intro" data-i18n="install.sourceIntro"></p>
+                <p class="install-intro" data-i18n="install.sourceIntro">需要自行修改 dashboard/ 或 companion-ui/ 源码时，请拉取 main 分支（要求 Node.js 24+ 与 pnpm 10+）。</p>
                 <div class="code-block">
                   <div class="code-head">
                     <span class="mono">main branch · Node.js 24+ / pnpm 10+</span>
@@ -462,12 +474,12 @@ bash ./update.sh</code></pre>
                   <pre><code id="code-source"></code></pre>
                   <p class="copy-fallback-hint" hidden></p>
                 </div>
-                <p class="install-tip" data-i18n="install.sourceTip"></p>
+                <p class="install-tip" data-i18n="install.sourceTip">CI 同步：每次推送 main 分支，GitHub Actions (.github/workflows/release-dist.yml) 会自动重建前端并更新 latest Release。</p>
               </div>
             </div>
           </div>
 
-          <aside class="whitelist-card" data-specular>
+          <aside class="whitelist-card" data-specular data-i18n-aria="aria.whitelistCard" aria-label="个人数据保护白名单">
             <div class="whitelist-head">
               <div class="whitelist-icon" aria-hidden="true">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
@@ -477,9 +489,14 @@ bash ./update.sh</code></pre>
               </div>
               <h3 data-i18n="install.whitelistTitle">绝不触碰的个人数据白名单</h3>
             </div>
-            <p class="whitelist-desc" data-i18n="install.whitelistDesc"></p>
+            <p class="whitelist-desc" data-i18n="install.whitelistDesc">运行 更新Iris.bat、update.ps1 或 update.sh 执行日常更新时，以下用户运行数据会被严格隔离与保留：</p>
             <ul class="whitelist-list" id="whitelist-list"></ul>
           </aside>
+        </div>
+
+        <div class="install-faq" id="install-faq" hidden data-reveal data-reveal-delay="100">
+          <h3 class="install-faq-title" data-i18n="install.faqTitle">常见排障与回滚 FAQ</h3>
+          <div class="install-faq-list" id="install-faq-list"></div>
         </div>
       </div>
     </section>
@@ -493,24 +510,29 @@ bash ./update.sh</code></pre>
             <img src="./assets/favicon.svg" alt="" width="24" height="24">
             <span>AstrBot-Iris</span>
           </div>
-          <p class="footer-text" data-i18n="footer.tagline"></p>
+          <p class="footer-text" data-i18n="footer.tagline">基于 AstrBot 深度定制的开源 AI 伴侣核心，聚焦可溯源记忆、克制美学与安心更新。</p>
+          <p class="footer-privacy" data-i18n="footer.metricsNote">匿名基础统计可在环境变量中设置 ASTRBOT_DISABLE_METRICS=1 关闭，绝不上传对话内容或私密信息（详见 EULA.md）。</p>
         </div>
 
         <div class="footer-col">
-          <h3 data-i18n="footer.linksTitle">项目链接</h3>
+          <h2 class="footer-heading" data-i18n="footer.linksTitle">项目链接</h2>
           <ul class="footer-links">
             <li><a href="https://github.com/wayileina114-bit/astrbot-iris" target="_blank" rel="noopener noreferrer" data-i18n="footer.repo">GitHub 仓库</a></li>
             <li><a href="https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest" target="_blank" rel="noopener noreferrer" data-i18n="footer.releases">最新 Release</a></li>
+            <li><a href="https://github.com/wayileina114-bit/astrbot-iris/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.changelog">更新日志 CHANGELOG</a></li>
             <li><a href="https://github.com/wayileina114-bit/astrbot-iris/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="footer.license">AGPL-3.0 协议</a></li>
+            <li><a href="https://github.com/wayileina114-bit/astrbot-iris/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.thirdParty">第三方声明</a></li>
+            <li><a href="https://github.com/wayileina114-bit/astrbot-iris/blob/main/EULA.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.eula">用户协议 EULA</a></li>
           </ul>
         </div>
 
         <div class="footer-col">
-          <h3 data-i18n="footer.creditsTitle">上游致谢</h3>
-          <p class="footer-text" data-i18n="footer.creditsText" style="margin-bottom: 10px;"></p>
+          <h2 class="footer-heading" data-i18n="footer.creditsTitle">上游致谢</h2>
+          <p class="footer-text footer-credits-desc" data-i18n="footer.creditsText">本项目遵循 GNU Affero General Public License v3.0 (AGPL-3.0)，感谢以下上游开源项目与社区贡献者：</p>
           <ul class="footer-links">
             <li><a href="https://github.com/AstrBotDevs/AstrBot" target="_blank" rel="noopener noreferrer">AstrBotDevs/AstrBot (AGPL-3.0)</a></li>
             <li><a href="https://github.com/kawayiYokami/astrbot_plugin_angel_eye" target="_blank" rel="noopener noreferrer">kawayiYokami/astrbot_plugin_angel_eye (AGPL-3.0)</a></li>
+            <li><span class="footer-static-credit" data-i18n="footer.creditsTemplate">CodedThemes Vue Admin Template (MIT · dashboard/LICENSE)</span></li>
           </ul>
         </div>
       </div>
@@ -533,7 +555,7 @@ bash ./update.sh</code></pre>
         </div>
       </div>
       <div class="lightbox-viewport">
-        <img class="lightbox-img" id="arch-lightbox-img" src="./assets/architecture-dark.svg" alt="" width="1200" height="784">
+        <img class="lightbox-img" id="arch-lightbox-img" alt="" width="1200" height="784">
       </div>
     </div>
   </dialog>
