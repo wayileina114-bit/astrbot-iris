@@ -1,22 +1,30 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const coreRoot = path.resolve(__dirname, '..');
 const dashboardModules = path.resolve(coreRoot, 'dashboard', 'node_modules');
-const require = createRequire(import.meta.url);
+const requireFromDashboard = createRequire(path.join(coreRoot, 'dashboard', 'package.json'));
+
+function resolvePackageEntry(specifier, fallbackRelativePath) {
+  try {
+    return requireFromDashboard.resolve(specifier);
+  } catch {
+    return path.join(dashboardModules, fallbackRelativePath);
+  }
+}
 
 // Reuse the host dashboard's installed Vite + Vue toolchain with zero duplicate installs.
-const { build } = await import(
-  'file://' + path.join(dashboardModules, 'vite', 'dist', 'node', 'index.js').replace(/\\/g, '/')
+const viteEntry = resolvePackageEntry('vite', path.join('vite', 'dist', 'node', 'index.js'));
+const vuePluginEntry = resolvePackageEntry(
+  '@vitejs/plugin-vue',
+  path.join('@vitejs', 'plugin-vue', 'dist', 'index.mjs'),
 );
-const vuePlugin = (
-  await import(
-    'file://' + path.join(dashboardModules, '@vitejs', 'plugin-vue', 'dist', 'index.mjs').replace(/\\/g, '/')
-  )
-).default;
+
+const { build } = await import(pathToFileURL(viteEntry).href);
+const vuePlugin = (await import(pathToFileURL(vuePluginEntry).href)).default;
 
 const pluginRoot = path.join(coreRoot, 'data', 'plugins', 'astrbot_plugin_cat_companion');
 const targets = [
@@ -46,8 +54,14 @@ if (!selected.length) {
 
 const sharedAlias = {
   '@shared': path.join(__dirname, 'src', 'shared'),
-  vue: path.join(dashboardModules, 'vue', 'dist', 'vue.runtime.esm-bundler.js'),
-  '@lucide/vue': path.join(dashboardModules, '@lucide', 'vue', 'dist', 'esm', 'lucide-vue.mjs'),
+  vue: resolvePackageEntry(
+    'vue/dist/vue.runtime.esm-bundler.js',
+    path.join('vue', 'dist', 'vue.runtime.esm-bundler.js'),
+  ),
+  '@lucide/vue': resolvePackageEntry(
+    '@lucide/vue',
+    path.join('@lucide', 'vue', 'dist', 'esm', 'lucide-vue.mjs'),
+  ),
 };
 
 for (const target of selected) {
@@ -69,7 +83,7 @@ for (const target of selected) {
     build: {
       outDir: outStage,
       emptyOutDir: true,
-      target: 'es2022',
+      target: 'es2020',
       assetsInlineLimit: 4096,
       cssCodeSplit: false,
       rollupOptions: {
@@ -107,10 +121,9 @@ for (const target of selected) {
       }
       if (pruned > 0) console.log(`[companion-ui] Pruned ${pruned} stale asset(s) from ${targetAssetsDir}`);
     }
-    console.log(`[companion-ui] Deployed "${target.name}" -> ${target.outDir}`);
+    fs.rmSync(outStage, { recursive: true, force: true });
+    console.log(`[companion-ui] Deployed "${target.name}" -> ${target.outDir} (cleaned staging)`);
   } else {
     console.log(`[companion-ui] Staged "${target.name}" at ${outStage}`);
   }
 }
-
-void require;

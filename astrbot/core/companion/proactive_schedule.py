@@ -29,6 +29,10 @@ from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
+from astrbot.core.provider.rate_limit_registry import (
+    get_rate_limit_registry,
+    is_rate_limit_exception,
+)
 
 from .contact_history import private_outbox
 from .diary import _domain_scope, _sources_valid
@@ -127,6 +131,60 @@ def _planning_failure_category(exc: BaseException) -> str:
     if isinstance(exc, TimeoutError):
         return "timeout"
     return type(exc).__name__
+
+
+def _is_auth_error(exc: BaseException | None) -> bool:
+    """Detect HTTP 401/403 or permission failures across exception chains."""
+    if exc is None:
+        return False
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, PermissionError):
+            return True
+        if isinstance(cur, LifeProviderError) and cur.reason in {
+            "auth_denied",
+            "permission_denied",
+            "unauthorized",
+            "forbidden",
+        }:
+            return True
+        if getattr(cur, "category", None) in {"auth_denied", "permission_denied"}:
+            return True
+        for attr in ("status_code", "status"):
+            code = getattr(cur, attr, None)
+            if code in (401, 403) and not isinstance(code, bool):
+                return True
+        resp = getattr(cur, "response", None)
+        if resp is not None:
+            for attr in ("status_code", "status"):
+                code = getattr(resp, attr, None)
+                if code in (401, 403) and not isinstance(code, bool):
+                    return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
+def _order_plan_routes(candidate_provider_ids: list[str | None]) -> list[tuple[int, str | None]]:
+    """Prefer non-cooling providers while preserving original route indices."""
+    indexed = list(enumerate(candidate_provider_ids))
+    if len(indexed) <= 1:
+        return indexed
+    registry = get_rate_limit_registry()
+    now = time.monotonic()
+    ready = []
+    cooled = []
+    for orig_idx, pid in indexed:
+        until = registry.cooldown_until(pid, now=now) if pid else 0.0
+        if until > now:
+            cooled.append((until, orig_idx, pid))
+        else:
+            ready.append((orig_idx, pid))
+    if not cooled:
+        return indexed
+    cooled_sorted = [(item[1], item[2]) for item in sorted(cooled, key=lambda x: (x[0], x[1]))]
+    return [*ready, *cooled_sorted] if ready else cooled_sorted
 _LEGACY_THINKING_PROMPT = (
     "这是你自己的一次定时静想。读回 recent_plans 里你自己的念头，想想你现在在意什么、"
     "想继续琢磨什么，或者为什么想安静一会儿。用第一人称写在 thought 里，即使不打算开口也可以留下新想法。"
@@ -1447,21 +1505,23 @@ class HostProactiveSchedule:
             last_error = None
             invalid_json_retried = False
             plain_routes = set()
-            plan_budget = config["provider_timeout_seconds"]
+            registry = get_rate_limit_registry()
+            plan_budget = float(config["provider_timeout_seconds"])
             plan_started = time.monotonic()
-            idx = 0
-            while idx < len(candidate_provider_ids):
-                active_provider_id = candidate_provider_ids[idx]
+            ordered_routes = _order_plan_routes(candidate_provider_ids)
+            pos = 0
+            while pos < len(ordered_routes):
+                idx, active_provider_id = ordered_routes[pos]
                 attempt_started = time.monotonic()
                 response = None
-                attempt_timeout = config["provider_timeout_seconds"]
-                if invalid_json_retried or idx in plain_routes:
-                    remaining_budget = plan_budget - (time.monotonic() - plan_started)
-                    if remaining_budget <= 0:
-                        if last_error is not None:
-                            raise last_error
-                        raise LifeProviderError("invalid_json")
-                    attempt_timeout = min(attempt_timeout, remaining_budget)
+                remaining_budget = plan_budget - (attempt_started - plan_started)
+                if remaining_budget <= 0:
+                    if last_error is not None:
+                        raise last_error
+                    raise TimeoutError("Proactive plan total budget exhausted")
+                attempt_timeout = min(
+                    float(config["provider_timeout_seconds"]), remaining_budget
+                )
 
                 async def guard_plan(provider, route=active_provider_id, position=idx):
                     if private and not await private_current():
@@ -1563,6 +1623,7 @@ class HostProactiveSchedule:
                         and getattr(response, "tools_call_name", None)
                         and getattr(response, "role", None) != "err"
                     ):
+                        registry.clear(active_provider_id)
                         from .owner_share_choice import _dedupe_tool_calls
 
                         calls = _dedupe_tool_calls(response)
@@ -1583,12 +1644,24 @@ class HostProactiveSchedule:
                         allowed_actions=allowed_actions,
                         require_action=True,
                     )
+                    registry.clear(active_provider_id)
                     break
                 except (asyncio.CancelledError, _PrivatePlanUnavailable):
                     raise
                 except Exception as exc:
                     last_error = exc
                     elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
+                    if _is_auth_error(exc):
+                        logger.warning(
+                            "Proactive planning aborted on auth error "
+                            "(category=%s, candidate_index=%d, elapsed_ms=%d)",
+                            _planning_failure_category(exc),
+                            idx,
+                            elapsed_ms,
+                        )
+                        raise
+                    if active_provider_id and is_rate_limit_exception(exc):
+                        registry.mark_rate_limited(active_provider_id, exc=exc)
                     if plan_tools and is_structured_tool_incompatibility(exc):
                         plain_routes.add(idx)
                         logger.info(
@@ -1598,14 +1671,15 @@ class HostProactiveSchedule:
                     category = _planning_failure_category(exc)
                     length_bucket = _response_length_bucket(response)
                     finish_reason = _response_finish_reason(response)
-                    has_next = idx + 1 < len(candidate_provider_ids)
+                    budget_left = plan_budget - (time.monotonic() - plan_started)
+                    has_next = pos + 1 < len(ordered_routes) and budget_left > 0
                     can_retry_invalid_json = (
                         not has_next
                         and isinstance(exc, LifeProviderError)
                         and exc.reason == "invalid_json"
                         and not invalid_json_retried
                         and not self._closed
-                        and (time.monotonic() - plan_started) < plan_budget
+                        and budget_left > 0
                     )
                     if has_next:
                         logger.warning(
@@ -1618,7 +1692,7 @@ class HostProactiveSchedule:
                             elapsed_ms,
                             finish_reason,
                         )
-                        idx += 1
+                        pos += 1
                         continue
                     if can_retry_invalid_json:
                         invalid_json_retried = True
@@ -1927,7 +2001,11 @@ class HostProactiveSchedule:
                 )
             )
             last_error = None
-            for idx, active_provider_id in enumerate(candidate_provider_ids):
+            registry = get_rate_limit_registry()
+            react_budget = float(config["provider_timeout_seconds"])
+            react_started = time.monotonic()
+            ordered_react_routes = _order_plan_routes(candidate_provider_ids)
+            for pos, (idx, active_provider_id) in enumerate(ordered_react_routes):
 
                 async def guard_reaction(
                     provider, route=active_provider_id, position=idx
@@ -1939,6 +2017,14 @@ class HostProactiveSchedule:
                 if not await guard_reaction(None):
                     raise ValueError("Reaction context changed")
                 attempt_started = time.monotonic()
+                remaining_budget = react_budget - (attempt_started - react_started)
+                if remaining_budget <= 0:
+                    if last_error is not None:
+                        raise last_error
+                    raise TimeoutError("Proactive reaction total budget exhausted")
+                attempt_timeout = min(
+                    float(config["provider_timeout_seconds"]), remaining_budget
+                )
                 response = None
                 try:
                     response = await asyncio.wait_for(
@@ -1950,19 +2036,32 @@ class HostProactiveSchedule:
                             prompt=prompt,
                             **({"image_urls": image_urls} if image_urls else {}),
                         ),
-                        timeout=config["provider_timeout_seconds"],
+                        timeout=attempt_timeout,
                     )
                     parse_life_decision(response)
+                    registry.clear(active_provider_id)
                     return response
                 except (asyncio.CancelledError, _PrivatePlanUnavailable):
                     raise
                 except Exception as exc:
                     last_error = exc
                     elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
+                    if _is_auth_error(exc):
+                        logger.warning(
+                            "Proactive reaction aborted on auth error "
+                            "(category=%s, candidate_index=%d, elapsed_ms=%d)",
+                            _planning_failure_category(exc),
+                            idx,
+                            elapsed_ms,
+                        )
+                        raise
+                    if active_provider_id and is_rate_limit_exception(exc):
+                        registry.mark_rate_limited(active_provider_id, exc=exc)
                     category = _planning_failure_category(exc)
                     length_bucket = _response_length_bucket(response)
                     finish_reason = _response_finish_reason(response)
-                    if idx + 1 < len(candidate_provider_ids):
+                    budget_left = react_budget - (time.monotonic() - react_started)
+                    if pos + 1 < len(ordered_react_routes) and budget_left > 0:
                         logger.warning(
                             "Proactive reaction failed (category=%s, candidate_index=%d, "
                             "length_bucket=%s, elapsed_ms=%d, finish_reason=%s); "

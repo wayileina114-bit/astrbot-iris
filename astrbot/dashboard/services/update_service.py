@@ -15,7 +15,13 @@ from astrbot.core.desktop_runtime import (
     DESKTOP_MANAGED_RESTART_MESSAGE,
     is_desktop_managed_backend,
 )
-from astrbot.core.updater import AstrBotUpdater, UpdateProgress
+from astrbot.core.updater import (
+    IRIS_MANAGED_UPDATE_MESSAGE,
+    AstrBotUpdater,
+    IrisManagedUpdateError,
+    UpdateProgress,
+    is_upstream_updater_allowed,
+)
 
 
 async def call_get_dashboard_version(*args, **kwargs):
@@ -126,6 +132,11 @@ class UpdateService:
             raise UpdateServiceError(
                 DESKTOP_MANAGED_RESTART_MESSAGE,
                 code="desktop_managed",
+            )
+        if not is_upstream_updater_allowed():
+            raise UpdateServiceError(
+                IRIS_MANAGED_UPDATE_MESSAGE,
+                code="iris_managed_updater",
             )
 
         payload = data if isinstance(data, dict) else {}
@@ -262,6 +273,14 @@ class UpdateService:
             )
             logger.warning(f"Update task was cancelled: {progress_id}")
             raise
+        except IrisManagedUpdateError as exc:
+            self.update_progress[progress_id].update(
+                {
+                    "status": "error",
+                    "message": str(exc) or IRIS_MANAGED_UPDATE_MESSAGE,
+                },
+            )
+            logger.warning(f"Blocked upstream update in Iris distribution mode: {exc}")
         except Exception as exc:
             self.update_progress[progress_id].update(
                 {

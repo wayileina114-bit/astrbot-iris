@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import shutil
 import tempfile
 import zipfile
@@ -16,6 +17,7 @@ from astrbot.core.dashboard_assets import (
     _get_bundled_dist_path,
     _is_dist_compatible,
     _is_dist_complete,
+    _read_dashboard_build_meta,
     _read_dashboard_version,
     _should_use_bundled_dist,
 )
@@ -30,7 +32,37 @@ from astrbot.core.utils.io import ensure_dir, remove_dir
 
 from .zip_updater import ReleaseInfo, _RepoZipUpdater
 
-__all__ = ["AstrBotUpdater", "UpdateProgress", "UpdateProgressCallback"]
+IRIS_REPO_SLUG = "wayileina114-bit/astrbot-iris"
+IRIS_REPOSITORY_URL = f"https://github.com/{IRIS_REPO_SLUG}"
+IRIS_RELEASE_API = f"https://api.github.com/repos/{IRIS_REPO_SLUG}/releases"
+IRIS_MANAGED_UPDATE_MESSAGE = (
+    "AstrBot-Iris 默认发行版已禁用从上游 AstrBotDevs/AstrBot 覆盖更新核心代码，"
+    "以免丢失定制记忆/伴侣内核与预编译 WebUI。"
+    "请先停止 AstrBot，再运行仓库根目录的 `更新Iris.bat` / `update.ps1`（Windows）"
+    "或 `./update.sh`（Linux/macOS）安全更新 release 分支。"
+)
+
+
+class IrisManagedUpdateError(RuntimeError):
+    """Raised when an in-app core overwrite is blocked in Iris distribution mode."""
+
+
+def is_upstream_updater_allowed() -> bool:
+    """Return True only when upstream AstrBot updater behavior is explicitly opted in."""
+    val = os.environ.get("ASTRBOT_ALLOW_UPSTREAM_UPDATER", "").strip().lower()
+    return val in {"1", "true", "yes", "on"}
+
+
+__all__ = [
+    "IRIS_MANAGED_UPDATE_MESSAGE",
+    "IRIS_RELEASE_API",
+    "IRIS_REPOSITORY_URL",
+    "AstrBotUpdater",
+    "IrisManagedUpdateError",
+    "UpdateProgress",
+    "UpdateProgressCallback",
+    "is_upstream_updater_allowed",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,11 +105,16 @@ class AstrBotUpdater(_RepoZipUpdater):
         """
         super().__init__(verify=verify)
         self._main_path = get_astrbot_path()
-        self._release_api = "https://api.soulter.top/releases"
-        self._repository_url = "https://github.com/AstrBotDevs/AstrBot"
-        self._core_package_base_url = (
-            "https://astrbot-registry.soulter.top/download/astrbot-core"
-        )
+        if is_upstream_updater_allowed():
+            self._release_api = "https://api.soulter.top/releases"
+            self._repository_url = "https://github.com/AstrBotDevs/AstrBot"
+            self._core_package_base_url = (
+                "https://astrbot-registry.soulter.top/download/astrbot-core"
+            )
+        else:
+            self._release_api = IRIS_RELEASE_API
+            self._repository_url = IRIS_REPOSITORY_URL
+            self._core_package_base_url = ""
 
     def _build_core_package_url(self, version: str | None) -> str | None:
         """Build the hosted core package URL for a release tag.
@@ -100,11 +137,30 @@ class AstrBotUpdater(_RepoZipUpdater):
             return None
         return f"{base_url.rstrip('/')}/{version}/source.zip"
 
+    def _get_local_build_meta(self) -> dict:
+        data_dist = Path(get_astrbot_data_path()) / "dist"
+        meta = _read_dashboard_build_meta(data_dist)
+        if meta:
+            return meta
+        return _read_dashboard_build_meta(_get_bundled_dist_path()) or {}
+
+    @staticmethod
+    def _extract_iris_release_fields(release_data: dict) -> tuple[str | None, str | None]:
+        haystack = "\n".join(
+            str(release_data.get(k) or "") for k in ("version", "name", "body")
+        )
+        ver_match = re.search(r"v(\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z.-]+)?)", haystack)
+        sha_match = re.search(r"main@([0-9a-fA-F]{7,40})", haystack)
+        return (
+            ver_match.group(1) if ver_match else None,
+            sha_match.group(1).lower() if sha_match else None,
+        )
+
     async def check_update(
         self,
         consider_prerelease: bool = True,
     ) -> ReleaseInfo | None:
-        """Check whether a newer AstrBot release is available.
+        """Check whether a newer AstrBot(-Iris) release is available.
 
         Args:
             consider_prerelease: Whether prerelease versions may be selected.
@@ -112,10 +168,68 @@ class AstrBotUpdater(_RepoZipUpdater):
         Returns:
             The newer release, or None when the current version is up to date.
         """
-        return await self._check_update(
-            self._release_api,
-            VERSION,
-            consider_prerelease,
+        if is_upstream_updater_allowed():
+            return await self._check_update(
+                self._release_api,
+                VERSION,
+                consider_prerelease,
+            )
+
+        releases = await self._fetch_release_info(self._release_api)
+        if not releases:
+            return None
+
+        selected = None
+        if consider_prerelease:
+            selected = releases[0]
+        else:
+            for rel in releases:
+                tag = str(rel.get("tag_name") or "")
+                if re.search(
+                    r"[\-_.]?(alpha|beta|rc|dev)[\-_.]?\d*$",
+                    tag,
+                    re.IGNORECASE,
+                ):
+                    continue
+                selected = rel
+                break
+
+        if not selected:
+            return None
+
+        tag_name = str(selected.get("tag_name") or "")
+        local_meta = self._get_local_build_meta()
+        local_core_version = str(local_meta.get("core_version") or VERSION)
+        local_git_sha = str(local_meta.get("git_sha") or "").lower()
+
+        if tag_name.lower() == "latest":
+            remote_core_version, remote_sha = self._extract_iris_release_fields(selected)
+            has_newer = False
+            if remote_core_version:
+                try:
+                    if self._compare_version(local_core_version, remote_core_version) < 0:
+                        has_newer = True
+                except (TypeError, ValueError):
+                    pass
+            if not has_newer and remote_sha and local_git_sha:
+                if not local_git_sha.startswith(remote_sha) and not remote_sha.startswith(
+                    local_git_sha
+                ):
+                    has_newer = True
+            if not has_newer:
+                return None
+            return ReleaseInfo(
+                version=f"v{remote_core_version}" if remote_core_version else tag_name,
+                published_at=str(selected.get("published_at") or ""),
+                body=str(selected.get("body") or ""),
+            )
+
+        if not tag_name or self._compare_version(local_core_version, tag_name) >= 0:
+            return None
+        return ReleaseInfo(
+            version=tag_name,
+            published_at=str(selected.get("published_at") or ""),
+            body=str(selected.get("body") or ""),
         )
 
     async def get_releases(self) -> list[ReleaseInfo]:
@@ -155,6 +269,8 @@ class AstrBotUpdater(_RepoZipUpdater):
         Raises:
             Exception: If either package cannot be prepared or applied.
         """
+        if not is_upstream_updater_allowed():
+            raise IrisManagedUpdateError(IRIS_MANAGED_UPDATE_MESSAGE)
 
         async def emit_progress(
             stage: Literal["dashboard", "core", "verify", "apply"],
@@ -409,6 +525,9 @@ class AstrBotUpdater(_RepoZipUpdater):
         """
 
         file_url = None
+
+        if not is_upstream_updater_allowed():
+            raise IrisManagedUpdateError(IRIS_MANAGED_UPDATE_MESSAGE)
 
         if os.environ.get("ASTRBOT_CLI") or os.environ.get("ASTRBOT_LAUNCHER"):
             raise Exception(

@@ -300,7 +300,7 @@ thought 是此刻的第一人称想法。行动意图和执行结果分开记录
 - stay_silent：延续现状，没有新变化时只返回 action 和 next_think_delay，不写 thought 或 life_state；但若当前 life_state 为空、已过预计时段（needs_update / transition）或仍停留在临时聊天占位状态，可在 stay_silent 中附带更新后的 life_state（写清此刻真实活动、地点与心境）静默同步状态，不刷时间线足迹。
 - live_activity / daily_moment：仅在状态或心境真的发生自然转场时才记录（例如刚睡醒、出门、换了件事做），本身不会给任何人发消息；action_params 可提供 title、activity、activity_category。真正开始休息或入睡用 rest，已经睡下后别反复发 rest。
 - explore_web 提供 action_params.query。explore_pixiv 提供 action_params.tag。只有能在公开服务查询的词，勿把聊天、姓名、账号或私密细节发给外部服务。
-- create_art 提供 action_params.prompt 和可选 mode（draw 或 selfie）。画自己（猫猫/杰米妮本人，含日常穿搭、自拍或以自己为主角的灵感练习）时必须设 mode="selfie"（会自动走 GPT 节点并加载准确的人设外貌与参考图，prompt 只写服装、动作、构图与场景，不要编造与人设冲突的发色或瞳色）；只有画纯风景、静物或与自己无关的其他角色时才用 mode="draw"。构思日常、画画或发动态（publish_qzone）前先对照 recent_qzone_posts 与 recent_art_themes，主动换用新鲜题材、视角、色彩、服饰或生活细节，避免连续重复炖菜/汤面、围巾/全黑冬装、窗边喝热茶等相似配文和配图。publish_qzone 提供 action_params.source_entry_id（已有完成的生活记录 ID）和要公开发布的 content。选画作时附带该原图，发布结果以实际回执为准。同一生活记录分享一次即可，已有发布记录或结果待确认时别再选它。最近能用于公开动态的画作也列在 qzone_artwork_candidates，想发某幅时可使用其中的 entry_id。draft_qzone 仅在当前提供草稿模式时可用。
+- create_art 提供 action_params.prompt 和可选 mode（draw 或 selfie）。画自己（当前人格/角色本人，含日常穿搭、自拍或以自己为主角的灵感练习）时必须设 mode="selfie"（会自动路由至自拍绘图服务并加载人设外貌与参考图，prompt 只写服装、动作、构图与场景，不要编造与人设冲突的发色或瞳色）；只有画纯风景、静物或与自己无关的其他角色时才用 mode="draw"。构思日常、画画或发动态（publish_qzone）前先对照 recent_qzone_posts 与 recent_art_themes，主动换用新鲜题材、视角、色彩、服饰或生活细节，避免连续重复炖菜/汤面、围巾/全黑冬装、窗边喝热茶等相似配文和配图。publish_qzone 提供 action_params.source_entry_id（已有完成的生活记录 ID）和要公开发布的 content。选画作时附带该原图，发布结果以实际回执为准。同一生活记录分享一次即可，已有发布记录或结果待确认时别再选它。最近能用于公开动态的画作也列在 qzone_artwork_candidates，想发某幅时可使用其中的 entry_id。draft_qzone 仅在当前提供草稿模式时可用。
 - journal 可提供 action_params.title、content，保存为个人便笺时可设 save_note=true。
 - speak 发起主动搭话，提供 candidates 里的 target_type、target_id 和给该窗口的发起意图 impulse（顶层或 action_params 均可），并可同时在 life_state 里更新你刚做完的事。如果你在执行 live_activity / daily_moment / create_art / explore_web / explore_pixiv / journal 后想立刻去找人或分享公开的新发现，也可以附上 reach_out:{"target_type":"friend|group","target_id":"...","impulse":"..."}。不要在别人正热聊的群里硬插话。
 is_owner 只标识身份。has_managed_followup 表示另有定时、等来信或正在执行的安排，留给原来的触发条件处理。has_open_followup 提醒你核对约定和进度，单凭标记不能判断已经到时间。
@@ -7644,7 +7644,7 @@ async def _react(react, action, evidence, images, *, context_hint=None, max_retr
 
 
 _SELF_PORTRAIT_PROMPT_RE = re.compile(
-    r"\b(?:catgirl|cat\s*ears?|nekomimi|gemini)\b|猫耳|猫娘|杰米妮|自拍",
+    r"\b(?:catgirl|cat\s*ears?|nekomimi|selfie|self[- ]portrait)\b|猫耳|猫娘|自拍|本人",
     re.IGNORECASE,
 )
 _OTHER_CHARACTER_RE = re.compile(

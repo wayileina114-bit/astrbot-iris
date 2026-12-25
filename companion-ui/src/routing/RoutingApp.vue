@@ -31,11 +31,22 @@ const hostHeaderSlot = ref(false);
 const refreshNonce = ref(0);
 const bridge = ref<PluginBridge | null>(getBridge());
 const bridgeReady = ref(false);
+const bridgeConnecting = ref(false);
+const bridgeError = ref('');
 const theme = ref<ThemePolarity>(detectInitialTheme());
 
 let unsubContext: (() => void) | undefined;
 let unsubHeaderCmd: (() => void) | undefined;
 let unsubHostCaps: (() => void) | undefined;
+
+function cleanupBridgeListeners() {
+  unsubContext?.();
+  unsubHeaderCmd?.();
+  unsubHostCaps?.();
+  unsubContext = undefined;
+  unsubHeaderCmd = undefined;
+  unsubHostCaps = undefined;
+}
 function pushHeaderSlot() {
   bridge.value?.setHeaderSlot?.({
     title: '模型分工配线架',
@@ -57,9 +68,7 @@ function onEmbeddedKeydown(event: KeyboardEvent) {
 onBeforeUnmount(() => {
   clearTimeout(timer);
   window.removeEventListener('keydown', onEmbeddedKeydown);
-  unsubContext?.();
-  unsubHeaderCmd?.();
-  unsubHostCaps?.();
+  cleanupBridgeListeners();
   if (hostHeaderSlot.value) {
     const raw = (window as any).AstrBotPluginView;
     if (typeof raw?.setHeaderSlot === 'function') raw.setHeaderSlot({ active: false });
@@ -77,11 +86,18 @@ function toggleTheme() {
   }
 }
 
-onMounted(async () => {
-  window.addEventListener('keydown', onEmbeddedKeydown);
-  if (!bridge.value) bridge.value = await waitForBridge(3000);
-  if (!bridge.value) return;
+async function connectBridge() {
+  if (bridgeConnecting.value) return;
+  bridgeConnecting.value = true;
+  bridgeError.value = '';
+  bridgeReady.value = false;
+  cleanupBridgeListeners();
   try {
+    if (!bridge.value) bridge.value = getBridge() || await waitForBridge(3000);
+    if (!bridge.value) {
+      bridgeError.value = '未检测到宿主桥接（AstrBotPluginView），请确认在 AstrBot 控制台中打开此页面。';
+      return;
+    }
     if (isHostEmbedded.value) {
       unsubHostCaps = bridge.value.onHostCapabilities?.((caps) => {
         if (caps.headerSlot) {
@@ -109,7 +125,20 @@ onMounted(async () => {
       pushHeaderSlot();
     }
     bridgeReady.value = true;
-  } catch { /* ignore */ }
+  } catch (err) {
+    cleanupBridgeListeners();
+    bridgeReady.value = false;
+    bridgeError.value = err instanceof Error && err.message
+      ? `连接宿主桥接失败：${err.message}`
+      : '连接宿主桥接失败，请稍后重试。';
+  } finally {
+    bridgeConnecting.value = false;
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', onEmbeddedKeydown);
+  await connectBridge();
 });
 </script>
 
@@ -126,6 +155,18 @@ onMounted(async () => {
       </button>
     </header>
     <main class="rtp-main">
+      <div v-if="bridgeError" class="rtp-error-banner" role="alert">
+        <AlertTriangle :size="16" class="rtp-error-icon" />
+        <span class="rtp-error-text">{{ bridgeError }}</span>
+        <button
+          type="button"
+          class="od-btn od-btn--sm"
+          :disabled="bridgeConnecting"
+          @click="connectBridge"
+        >
+          {{ bridgeConnecting ? '重连中…' : '重试连接' }}
+        </button>
+      </div>
       <PatchBayView @toast="feedback" :bridge="bridge" :bridge-ready="bridgeReady" :refresh-nonce="refreshNonce" :theme="theme" />
     </main>
     <Transition name="rtp-toast">
@@ -232,4 +273,20 @@ onMounted(async () => {
 .rtp-brand h1 { margin: 0; font-size: 15px; font-weight: 650; color: var(--text-primary); }
 .rtp-main { flex: 1; overflow-y: auto; padding: 0 18px 28px; max-width: 1400px; width: 100%; margin: 0 auto; }
 .rtp-main > * { padding-top: 16px; }
+.rtp-error-banner {
+  margin-top: 16px;
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--status-err) 46%, var(--border-strong));
+  background: color-mix(in srgb, var(--status-err) 11%, var(--bg-surface));
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.rtp-error-banner.rtp-error-banner { padding-top: 12px; }
+.rtp-error-icon { flex-shrink: 0; color: var(--status-err); }
+.rtp-error-text { flex: 1; min-width: 0; }
 </style>

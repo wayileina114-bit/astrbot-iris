@@ -1,0 +1,1 @@
+import{M as r}from"./index-C8K8fo7y.js";import{r as m}from"./_.contribution-2Lm9y3IV.js";import"./editor.api-CWOYh-Uj.js";m({id:"markdown",extensions:[".md",".markdown",".mdown",".mkdn",".mkd",".mdwn",".mdtxt",".mdtext"],aliases:["Markdown","markdown"],loader:()=>r(()=>import("./markdown-DSZPf7rp.js"),[])});

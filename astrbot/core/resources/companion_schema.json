@@ -220,7 +220,7 @@
           },
           "embedding_backfill_enabled": {
             "description": "补齐旧记忆向量",
-            "hint": "主对话完成后，在本账号、人格和窗口内后台补齐缺失向量，不等待索引完成才回复；已完成或结果不明的请求不会重复提交。",
+            "hint": "主对话完成后，在本账号、人格和窗口内后台补齐缺失向量，不等待索引完成才回复；按有限重试与退避策略执行，达到上限后暂缓自动补齐。",
             "type": "bool",
             "default": true
           },
@@ -4435,8 +4435,8 @@
               "base_url": {
                 "description": "服务基础地址",
                 "type": "string",
-                "default": "https://system-one.dev/v1",
-                "hint": "填写 v1 基础地址，客户端追加 systemone；不使用聊天 completions 接口"
+                "default": "",
+                "hint": "填写 v1 基础地址（例如 https://system-one.dev/v1），客户端追加 systemone；不使用聊天 completions 接口"
               },
               "token": {
                 "description": "服务密钥",
@@ -5064,6 +5064,23 @@
         "type": "bool",
         "default": false
       },
+      "owner_share_enabled": {
+        "description": "启用主人私聊主动分享冲动（每日至多 1 次，静默时段与对话中自动退让）",
+        "type": "bool",
+        "default": false
+      },
+      "active_chat_defer_seconds": {
+        "description": "热聊避让延迟（秒）",
+        "type": "int",
+        "default": 600,
+        "hint": "最近有活跃对话时推迟主动发起的秒数，避免打断正在进行的聊天。"
+      },
+      "owner_presence_max_hold_seconds": {
+        "description": "共同在场状态最长保持（秒）",
+        "type": "int",
+        "default": 14400,
+        "hint": "与主人共同在场或等待确认状态的最长锁定秒数，超时后自动恢复独处节奏。"
+      },
       "provider_id": {
         "description": "主动思考模型",
         "type": "string",
@@ -5219,7 +5236,7 @@
             "description": "群聊插话决策模型",
             "type": "string",
             "default": "",
-            "hint": "填写 Decision 类型提供商 ID（如 siliconflow_kev4b_decision）；留空自动跟随全局默认决策模型。"
+            "hint": "填写 Decision 类型提供商 ID（如自定义决策提供商 ID）；留空自动跟随全局默认决策模型。"
           },
           "fallback_provider_id": {
             "description": "群聊插话兜底模型",

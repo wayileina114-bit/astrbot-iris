@@ -19,11 +19,13 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.core_lifecycle import AstrBotCoreLifecycle
 from astrbot.core.star.star import StarMetadata
 from astrbot.core.star.star_manager import PluginManager
+from astrbot.dashboard.plugin_page_auth import (
+    PLUGIN_PAGE_ASSET_TOKEN_TTL_SECONDS,
+    PLUGIN_PAGE_TOKEN_TYPE,
+    PluginPageAuth,
+)
 
-PLUGIN_PAGE_ASSET_TOKEN_TYPE = "plugin_page_asset"
-# Aligned with the dashboard session lifetime (7 days): a plugin view
-# cannot outlive its parent dashboard page anyway.
-PLUGIN_PAGE_ASSET_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
+PLUGIN_PAGE_ASSET_TOKEN_TYPE = PLUGIN_PAGE_TOKEN_TYPE
 # Directory names that hold plugin views inside a plugin package, in
 # preference order. "views" is preferred; "pages" stays as an alias.
 PLUGIN_PAGE_ROOT_DIR_NAMES = ("views", "pages")
@@ -157,10 +159,8 @@ class PluginPageService:
             return None
 
         try:
-            payload = jwt.decode(asset_token, jwt_secret, algorithms=["HS256"])
+            payload = PluginPageAuth.decode_asset_token(asset_token, jwt_secret)
         except jwt.InvalidTokenError:
-            return None
-        if payload.get("token_type") != PLUGIN_PAGE_ASSET_TOKEN_TYPE:
             return None
 
         plugin_name = payload.get("plugin_name")
@@ -396,16 +396,35 @@ class PluginPageService:
 
     @staticmethod
     def build_security_headers() -> dict[str, str]:
+        launcher_mode = os.environ.get("ASTRBOT_LAUNCHER", "").strip().lower() in (
+            "1",
+            "true",
+        )
         headers = {
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
-            "Cross-Origin-Resource-Policy": "cross-origin",
-            "Access-Control-Allow-Origin": "*",
+            "Cross-Origin-Resource-Policy": (
+                "cross-origin" if launcher_mode else "same-origin"
+            ),
         }
 
         csp = "object-src 'none'; base-uri 'self'"
-        if os.environ.get("ASTRBOT_LAUNCHER") not in ("1", "true"):
+        if launcher_mode:
+            ancestors = ["'self'", "http://127.0.0.1:*", "http://localhost:*"]
+            extra_raw = os.environ.get("ASTRBOT_LAUNCHER_FRAME_ANCESTORS", "")
+            for entry in re.split(r"[\s,]+", extra_raw.strip()):
+                if not entry:
+                    continue
+                if not re.fullmatch(
+                    r"[A-Za-z][A-Za-z0-9+.-]*://[^\s;,\"'<>]+",
+                    entry,
+                ):
+                    continue
+                if entry not in ancestors:
+                    ancestors.append(entry)
+            csp = f"frame-ancestors {' '.join(ancestors)}; {csp}"
+        else:
             headers["X-Frame-Options"] = "SAMEORIGIN"
             csp = f"frame-ancestors 'self'; {csp}"
         headers["Content-Security-Policy"] = csp
@@ -703,7 +722,7 @@ class PluginPageService:
             "iat": now,
             "exp": now + timedelta(seconds=PLUGIN_PAGE_ASSET_TOKEN_TTL_SECONDS),
         }
-        return cast(str, jwt.encode(payload, jwt_secret, algorithm="HS256"))
+        return cast(str, PluginPageAuth.encode_asset_token(payload, jwt_secret))
 
 
 __all__ = [

@@ -1,5 +1,11 @@
 # AstrBot Plugin - AngelEye Tool
 
+> **AGPL-3.0 §5(a) 本地修改声明（AstrBot-Iris）**
+> 本插件基于上游 [kawayiYokami/astrbot_plugin_angel_eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye) 随 **AstrBot-Iris** 发行版内置分发，并包含以下本地修改：
+> - **2026-12-25**：统一许可证说明为 **AGPL-3.0**（与同目录 `LICENSE` 文件一致）；将 `tests/test_migrations.py` 中的测试夹具脱敏为合成占位符；修正文末占位仓库链接。
+> - 集成层维护：维持与 AstrBot-Iris 历史查询、游标兼容与富消息解析的回归测试兼容性。
+> 完整变更与对应源码见 [AstrBot-Iris](https://github.com/wayileina114-bit/astrbot-iris)。
+
 一个为 AstrBot 设计的函数工具插件，允许大语言模型（LLM）直接查询当前群聊的聊天记录。
 
 ## 🚀 功能
@@ -129,9 +135,11 @@ python -m unittest discover -s tests -p 'test_rich_content.py'
 
 ## 📄 许可证
 
-本项目采用 GPL-3.0 License 许可证。
+本项目采用 AGPL-3.0 License 许可证（详见同目录 [`LICENSE`](./LICENSE) 文件）。
 
 ## 🔗 相关链接
 
-- **AstrBot**: [https://github.com/your-astrbot-repo](https://github.com/your-astrbot-repo)
+- **上游插件仓库**: [https://github.com/kawayiYokami/astrbot_plugin_angel_eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye)
+- **AstrBot (上游框架)**: [https://github.com/AstrBotDevs/AstrBot](https://github.com/AstrBotDevs/AstrBot)
+- **AstrBot-Iris (本发行版)**: [https://github.com/wayileina114-bit/astrbot-iris](https://github.com/wayileina114-bit/astrbot-iris)
 - **萌娘百科 MCP 工具**: [https://github.com/kawayiYokami/moegirl-mcp](https://github.com/kawayiYokami/moegirl-mcp) (原萌娘百科查询功能已迁移至此 MCP 服务器)

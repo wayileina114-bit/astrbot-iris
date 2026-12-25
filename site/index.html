@@ -3,22 +3,38 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script src="./boot.js"></script>
   <title>AstrBot-Iris | 具备长期记忆与自主心绪的定制版 AstrBot</title>
   <meta name="description" content="基于 AstrBot (AGPL-3.0) 深度定制的个人向 AI 伴侣核心，内置记忆权威溯源、增量快照压缩、共享书桌、潜意识 MRI、模型分工面板与预编译自动发布。">
   <meta name="theme-color" content="#0D0F16">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <link rel="canonical" href="https://wayileina114-bit.github.io/astrbot-iris/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="AstrBot-Iris">
+  <meta property="og:title" content="AstrBot-Iris | 具备长期记忆与自主心绪的定制版 AstrBot">
+  <meta property="og:description" content="基于 AstrBot (AGPL-3.0) 深度定制的个人向 AI 伴侣核心，内置记忆权威溯源、增量快照压缩、共享书桌、潜意识 MRI、模型分工面板与预编译自动发布。">
+  <meta property="og:url" content="https://wayileina114-bit.github.io/astrbot-iris/">
+  <meta property="og:image" content="https://wayileina114-bit.github.io/astrbot-iris/assets/og-cover.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="AstrBot-Iris | 具备长期记忆与自主心绪的定制版 AstrBot">
+  <meta name="twitter:description" content="基于 AstrBot (AGPL-3.0) 深度定制的个人向 AI 伴侣核心，内置记忆权威溯源、增量快照压缩、共享书桌、潜意识 MRI、模型分工面板与预编译自动发布。">
+  <meta name="twitter:image" content="https://wayileina114-bit.github.io/astrbot-iris/assets/og-cover.png">
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="stylesheet" href="./optics.css">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <a class="skip-link" href="#main-content" data-i18n="nav.skip">跳转到正文</a>
+  <div class="sr-only" id="live-announcer" aria-live="polite" aria-atomic="true"></div>
 
   <header class="site-header" id="site-header">
     <div class="progressive-blur" aria-hidden="true">
-      <div style="--blur: 2px; --start: 0%; --end: 30%;"></div>
-      <div style="--blur: 4px; --start: 22%; --end: 58%;"></div>
-      <div style="--blur: 8px; --start: 48%; --end: 82%;"></div>
-      <div style="--blur: 14px; --start: 70%; --end: 100%;"></div>
+      <div style="--blur: 10px; --start: 0%; --end: 100%;"></div>
     </div>
     <div class="nav-shell">
       <div class="nav-inner">
@@ -27,7 +43,7 @@
           <span>AstrBot-Iris</span>
         </a>
 
-        <nav class="nav-links" aria-label="Primary">
+        <nav class="nav-links" data-i18n-aria="aria.primaryNav" aria-label="主导航">
           <a class="nav-link" href="#console" data-i18n="nav.console">伴侣控制台</a>
           <a class="nav-link" href="#architecture" data-i18n="nav.architecture">系统架构</a>
           <a class="nav-link" href="#compare" data-i18n="nav.compare">核心差异</a>
@@ -47,7 +63,7 @@
             <span class="theme-label" id="theme-label">浅色</span>
           </button>
 
-          <div class="lang-toggle" role="group" aria-label="Language">
+          <div class="lang-toggle" role="group" data-i18n-aria="aria.languageGroup" aria-label="语言切换">
             <button class="lang-btn" id="lang-zh" type="button" aria-pressed="true">ZH</button>
             <button class="lang-btn" id="lang-en" type="button" aria-pressed="false">EN</button>
           </div>
@@ -69,7 +85,8 @@
     </div>
   </header>
 
-  <nav class="mobile-drawer" id="mobile-drawer" aria-label="Mobile navigation">
+  <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop" hidden></div>
+  <nav class="mobile-drawer" id="mobile-drawer" data-i18n-aria="aria.mobileNav" aria-label="移动导航">
     <a href="#console" data-i18n="nav.console">伴侣控制台</a>
     <a href="#architecture" data-i18n="nav.architecture">系统架构</a>
     <a href="#compare" data-i18n="nav.compare">核心差异</a>
@@ -92,7 +109,7 @@
         </h1>
         <p class="hero-subtitle" data-i18n="hero.subtitle">基于 AstrBot 4.29.4 深度定制，集成 Iris 记忆权威溯源、共享书桌、潜意识 MRI 与跨模块模型分工，通过 prebuilt release 分支开箱即用。</p>
 
-        <div class="hero-signals" aria-label="Project signals">
+        <div class="hero-signals" data-i18n-aria="aria.projectSignals" aria-label="项目关键信息">
           <span class="signal-item"><span class="signal-dot indigo"></span><span class="tabular" data-i18n="hero.signalCore">Core v4.29.4</span></span>
           <span class="signal-item"><span class="signal-dot ok"></span><span data-i18n="hero.signalLicense">AGPL-3.0 开源</span></span>
           <span class="signal-item"><span class="signal-dot gold"></span><span data-i18n="hero.signalRelease">Prebuilt Release 免 Node</span></span>
@@ -105,7 +122,7 @@
         </div>
 
         <!-- Floating Glass Live Telemetry Dock -->
-        <div class="telemetry-dock" data-specular data-tilt aria-label="Live telemetry dock">
+        <div class="telemetry-dock" data-specular data-i18n-aria="aria.telemetryDock" aria-label="实时内核遥测星盘">
           <div class="dock-prism" aria-hidden="true"></div>
           <div class="dock-head">
             <span class="dock-brand">
@@ -140,16 +157,26 @@
                 <div class="win-dots" aria-hidden="true"><span></span><span></span><span></span></div>
                 <span class="win-title">
                   <span class="live-beacon" aria-hidden="true"></span>
-                  <span>companion-ui · obsidian deck</span>
+                  <span id="console-win-title">companion-ui · obsidian deck</span>
                 </span>
               </div>
 
-              <div class="segmented-tabs" id="console-tablist" role="tablist" aria-label="Companion Console Views">
-                <span class="tab-indicator" id="console-tab-indicator" aria-hidden="true"></span>
-                <button class="seg-tab" type="button" role="tab" id="tab-memory" aria-selected="true" aria-controls="panel-memory" data-console-tab="memory" data-i18n="console.tabs.memory">记忆溯源</button>
-                <button class="seg-tab" type="button" role="tab" id="tab-desk" aria-selected="false" aria-controls="panel-desk" tabindex="-1" data-console-tab="desk" data-i18n="console.tabs.desk">共享书桌</button>
-                <button class="seg-tab" type="button" role="tab" id="tab-mri" aria-selected="false" aria-controls="panel-mri" tabindex="-1" data-console-tab="mri" data-i18n="console.tabs.mri">潜意识 MRI</button>
-                <button class="seg-tab" type="button" role="tab" id="tab-routing" aria-selected="false" aria-controls="panel-routing" tabindex="-1" data-console-tab="routing" data-i18n="console.tabs.routing">模型分工</button>
+              <div class="console-topbar-right">
+                <div class="segmented-tabs" id="console-tablist" role="tablist" data-i18n-aria="aria.consoleTabs" aria-label="伴侣控制台视图">
+                  <span class="tab-indicator" id="console-tab-indicator" aria-hidden="true"></span>
+                  <button class="seg-tab" type="button" role="tab" id="tab-memory" aria-selected="true" aria-controls="panel-memory" data-console-tab="memory" data-i18n="console.tabs.memory">记忆溯源</button>
+                  <button class="seg-tab" type="button" role="tab" id="tab-desk" aria-selected="false" aria-controls="panel-desk" tabindex="-1" data-console-tab="desk" data-i18n="console.tabs.desk">共享书桌</button>
+                  <button class="seg-tab" type="button" role="tab" id="tab-mri" aria-selected="false" aria-controls="panel-mri" tabindex="-1" data-console-tab="mri" data-i18n="console.tabs.mri">潜意识 MRI</button>
+                  <button class="seg-tab" type="button" role="tab" id="tab-routing" aria-selected="false" aria-controls="panel-routing" tabindex="-1" data-console-tab="routing" data-i18n="console.tabs.routing">模型分工</button>
+                </div>
+
+                <button class="icon-btn copy-link-btn" id="copy-view-link-btn" type="button" data-i18n-aria="aria.copyViewLink" aria-label="复制当前视图链接">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" width="14" height="14" aria-hidden="true">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+                  </svg>
+                  <span data-i18n="console.copyViewLink">复制视图链接</span>
+                </button>
               </div>
             </div>
 
@@ -158,7 +185,7 @@
               <div class="console-panel" id="panel-memory" role="tabpanel" aria-labelledby="tab-memory">
                 <div class="panel-head">
                   <div>
-                    <h3 data-i18n="console.memory.heading">来源绑定记忆与增量快照</h3>
+                    <h3 id="panel-memory-heading" tabindex="-1" data-i18n="console.memory.heading">来源绑定记忆与增量快照</h3>
                     <p data-i18n="console.memory.desc">每条记忆都记录来源会话、权威等级与快照增量状态，告别黑盒幻觉覆盖。</p>
                   </div>
                   <div class="panel-controls">
@@ -175,7 +202,7 @@
                   </div>
                 </div>
 
-                <div class="memory-metrics" aria-label="Memory telemetry metrics">
+                <div class="memory-metrics" data-i18n-aria="aria.memoryMetrics" aria-label="记忆遥测指标">
                   <div class="metric-tile is-ok">
                     <span class="metric-label"><span class="metric-dot" aria-hidden="true"></span><span data-i18n="console.memory.metricConfidence">召回置信度</span></span>
                     <span class="metric-value tabular mono" id="mem-metric-confidence">96%</span>
@@ -200,11 +227,11 @@
               <div class="console-panel" id="panel-desk" role="tabpanel" aria-labelledby="tab-desk" hidden>
                 <div class="panel-head">
                   <div>
-                    <h3 data-i18n="console.desk.heading">共享书桌与时间胶囊</h3>
+                    <h3 id="panel-desk-heading" tabindex="-1" data-i18n="console.desk.heading">共享书桌与时间胶囊</h3>
                     <p data-i18n="console.desk.desc">便签、共同灵感与封存胶囊在同一张书桌上流转，点击封存胶囊即可拆封示例寄语。</p>
                   </div>
                   <div class="panel-controls">
-                    <div class="filter-pills" role="group" aria-label="Shared desk filter">
+                    <div class="filter-pills" role="group" data-i18n-aria="aria.deskFilter" aria-label="共享书桌筛选">
                       <button class="filter-pill" type="button" data-desk-filter="all" aria-pressed="true" data-i18n="console.desk.filterAll">全部</button>
                       <button class="filter-pill" type="button" data-desk-filter="note" aria-pressed="false" data-i18n="console.desk.filterNotes">书桌便签</button>
                       <button class="filter-pill" type="button" data-desk-filter="capsule" aria-pressed="false" data-i18n="console.desk.filterCapsules">时间胶囊</button>
@@ -212,17 +239,18 @@
                   </div>
                 </div>
                 <div class="desk-grid" id="desk-grid"></div>
+                <div class="desk-mri-bar" id="desk-mri-bar" aria-live="polite"></div>
               </div>
 
               <!-- Subconscious MRI Panel -->
               <div class="console-panel" id="panel-mri" role="tabpanel" aria-labelledby="tab-mri" hidden>
                 <div class="panel-head">
                   <div>
-                    <h3 data-i18n="console.mri.heading">潜意识 MRI 与关联星图</h3>
+                    <h3 id="panel-mri-heading" tabindex="-1" data-i18n="console.mri.heading">潜意识 MRI 与关联星图</h3>
                     <p data-i18n="console.mri.desc">在独立暗室视口中观测情绪惯性、审美基因与联想回声。切换观测透镜或点击节点查看联动路径。</p>
                   </div>
                   <div class="panel-controls">
-                    <div class="filter-pills" role="group" aria-label="MRI Lens">
+                    <div class="filter-pills" role="group" data-i18n-aria="aria.mriLens" aria-label="MRI 观测透镜">
                       <button class="filter-pill" type="button" data-mri-lens="resonance" aria-pressed="true" data-i18n="console.mri.lenses.resonance">共鸣透镜</button>
                       <button class="filter-pill" type="button" data-mri-lens="associative" aria-pressed="false" data-i18n="console.mri.lenses.associative">联想回声</button>
                       <button class="filter-pill" type="button" data-mri-lens="sleep" aria-pressed="false" data-i18n="console.mri.lenses.sleep">睡眠整理</button>
@@ -231,7 +259,7 @@
                 </div>
                 <div class="mri-layout">
                   <div class="mri-bay">
-                    <svg class="mri-svg" id="mri-svg" viewBox="0 0 600 320" role="img" aria-label="Subconscious MRI constellation map"></svg>
+                    <svg class="mri-svg" id="mri-svg" viewBox="0 0 600 320" role="group" data-i18n-aria="aria.mriSvg" aria-label="潜意识 MRI 关联星图"></svg>
                     <div class="mri-note-bar" id="mri-lens-note"></div>
                   </div>
                   <aside class="inspector-box" id="mri-inspector" aria-live="polite"></aside>
@@ -242,7 +270,7 @@
               <div class="console-panel" id="panel-routing" role="tabpanel" aria-labelledby="tab-routing" hidden>
                 <div class="panel-head">
                   <div>
-                    <h3 data-i18n="console.routing.heading">跨模块模型分工与容错回退</h3>
+                    <h3 id="panel-routing-heading" tabindex="-1" data-i18n="console.routing.heading">跨模块模型分工与容错回退</h3>
                     <p data-i18n="console.routing.desc">按任务成本与能力精确分配模型节点。打开「模拟 429 冷却回退」，直观观察冷却倒计时与信号流无缝切入备选节点。</p>
                   </div>
                   <div class="panel-controls">
@@ -261,9 +289,9 @@
                     <div class="pipeline-telemetry">
                       <span class="pipeline-stat">
                         <span data-i18n="console.routing.latencyLabel">模拟延迟</span>
-                        <strong class="mono tabular" id="pipeline-latency">420 ms</strong>
+                        <strong class="mono tabular" id="pipeline-latency">320 ms</strong>
                       </span>
-                      <span class="cooldown-badge" id="pipeline-cooldown-badge">
+                      <span class="cooldown-badge" id="pipeline-cooldown-badge" aria-live="polite">
                         <svg class="cooldown-ring" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
                           <circle class="cooldown-track" cx="12" cy="12" r="9" fill="none" stroke-width="2.4"></circle>
                           <circle class="cooldown-arc" id="cooldown-arc" cx="12" cy="12" r="9" fill="none" stroke-width="2.4" stroke-dasharray="56.55" stroke-dashoffset="0"></circle>
@@ -272,7 +300,7 @@
                       </span>
                     </div>
                   </div>
-                  <svg class="pipeline-svg" id="pipeline-svg" viewBox="0 0 760 170" role="img" aria-label="Model routing signal pipeline"></svg>
+                  <svg class="pipeline-svg" id="pipeline-svg" viewBox="0 0 760 212" role="img" data-i18n-aria="aria.pipelineSvg" aria-label="模型路由实时信号管线"></svg>
                 </div>
 
                 <div class="routing-list" id="routing-list"></div>
@@ -288,7 +316,7 @@
       <div class="container">
         <div class="section-header" data-reveal>
           <h2 class="section-title" data-i18n="arch.title">全景系统架构</h2>
-          <p class="section-desc" data-i18n="arch.subtitle">随当前语言与深浅主题自动切换矢量架构图。点击下方任意分层探针，展开对应仓库目录与关键机制。</p>
+          <p class="section-desc" data-i18n="arch.subtitle">随当前语言与深浅主题自动切换矢量架构图。点击下方任意分层探针，高亮对应架构层并展开仓库路径链接。</p>
         </div>
 
         <div class="arch-stage" data-specular data-reveal data-reveal-delay="60">
@@ -304,10 +332,11 @@
           </div>
           <div class="arch-canvas">
             <img class="arch-img" id="arch-img" src="./assets/architecture-dark.svg" alt="AstrBot-Iris 全景系统架构图" width="1200" height="784" loading="lazy">
+            <div class="arch-layer-highlight" id="arch-layer-highlight" aria-hidden="true"></div>
           </div>
         </div>
 
-        <div class="layer-probes" id="layer-probes" role="group" aria-label="Architecture layers"></div>
+        <div class="layer-probes" id="layer-probes" role="group" data-i18n-aria="aria.archLayers" aria-label="系统架构分层探针"></div>
         <div class="probe-detail" id="probe-detail" data-specular aria-live="polite"></div>
       </div>
     </section>
@@ -344,7 +373,7 @@
             <h2 class="section-title" data-i18n="plugins.title">内置与可选插件矩阵</h2>
             <p class="section-desc" data-i18n="plugins.subtitle">所有内置插件版本与作者信息均核对自仓库 data/plugins/*/metadata.yaml，按需扩展不强绑冗余包。</p>
           </div>
-          <div class="filter-pills" role="group" aria-label="Plugin filter">
+          <div class="filter-pills" role="group" data-i18n-aria="aria.pluginFilter" aria-label="插件筛选">
             <button class="filter-pill" type="button" data-plugin-filter="all" aria-pressed="true" data-i18n="plugins.filterAll">全部插件</button>
             <button class="filter-pill" type="button" data-plugin-filter="builtin" aria-pressed="false" data-i18n="plugins.filterBuiltin">仓库内置</button>
             <button class="filter-pill" type="button" data-plugin-filter="optional" aria-pressed="false" data-i18n="plugins.filterOptional">可选扩展</button>
@@ -363,10 +392,22 @@
           <p class="section-desc" data-i18n="install.subtitle">普通用户无需安装 Node.js 或 pnpm，直接拉取包含预编译前端产物的 release 分支即可运行。</p>
         </div>
 
+        <noscript>
+          <div class="install-card" style="margin-bottom: 18px; padding: 20px;">
+            <p><strong>Release quick install (JavaScript disabled):</strong></p>
+            <pre><code>git clone -b release --single-branch https://github.com/wayileina114-bit/astrbot-iris.git astrbot-iris
+cd astrbot-iris
+# Windows (PowerShell):
+powershell -ExecutionPolicy Bypass -File .\update.ps1
+# Linux / macOS:
+bash ./update.sh</code></pre>
+          </div>
+        </noscript>
+
         <div class="install-layout" data-reveal data-reveal-delay="60">
           <div class="install-card" data-specular>
             <div class="install-tabs-bar">
-              <div class="segmented-tabs" id="install-tablist" role="tablist" aria-label="Installation modes">
+              <div class="segmented-tabs" id="install-tablist" role="tablist" data-i18n-aria="aria.installTabs" aria-label="安装模式切换">
                 <span class="tab-indicator" id="install-tab-indicator" aria-hidden="true"></span>
                 <button class="seg-tab" type="button" role="tab" id="itab-release" aria-selected="true" aria-controls="ipanel-release" data-install-tab="release" data-i18n="install.tabs.release">首次安装 (Release)</button>
                 <button class="seg-tab" type="button" role="tab" id="itab-update" aria-selected="false" aria-controls="ipanel-update" tabindex="-1" data-install-tab="update" data-i18n="install.tabs.update">日常安全更新</button>
@@ -385,24 +426,26 @@
                     </button>
                   </div>
                   <pre><code id="code-release"></code></pre>
+                  <p class="copy-fallback-hint" hidden></p>
                 </div>
                 <p class="install-tip" data-i18n="install.releaseTip"></p>
               </div>
 
               <div id="ipanel-update" role="tabpanel" aria-labelledby="itab-update" hidden>
                 <p class="install-intro" data-i18n="install.updateIntro"></p>
-                <div class="filter-pills os-switch" role="group" aria-label="Operating system">
+                <div class="filter-pills os-switch" role="group" data-i18n-aria="aria.osSwitch" aria-label="操作系统选择">
                   <button class="filter-pill" type="button" data-os="win" aria-pressed="true" data-i18n="install.osWin">Windows (PowerShell)</button>
                   <button class="filter-pill" type="button" data-os="unix" aria-pressed="false" data-i18n="install.osUnix">Linux / macOS</button>
                 </div>
                 <div class="code-block">
                   <div class="code-head">
-                    <span class="mono" id="update-shell-label">PowerShell</span>
+                    <span class="mono" id="update-shell-label">Windows PowerShell 5.1+</span>
                     <button class="copy-btn" type="button" data-copy-target="code-update">
                       <span data-i18n="install.copyBtn">复制命令</span>
                     </button>
                   </div>
                   <pre><code id="code-update"></code></pre>
+                  <p class="copy-fallback-hint" hidden></p>
                 </div>
                 <p class="install-tip" data-i18n="install.updateTip"></p>
               </div>
@@ -417,6 +460,7 @@
                     </button>
                   </div>
                   <pre><code id="code-source"></code></pre>
+                  <p class="copy-fallback-hint" hidden></p>
                 </div>
                 <p class="install-tip" data-i18n="install.sourceTip"></p>
               </div>
@@ -478,15 +522,21 @@
     </div>
   </footer>
 
-  <!-- Lightbox for full architecture SVG -->
-  <div class="lightbox" id="arch-lightbox" role="dialog" aria-modal="true" aria-label="Architecture diagram preview" hidden>
+  <!-- Native modal dialog lightbox for full architecture SVG -->
+  <dialog class="lightbox" id="arch-lightbox" aria-labelledby="arch-lightbox-title">
     <div class="lightbox-inner">
       <div class="lightbox-bar">
-        <button class="icon-btn" id="arch-lightbox-close" type="button" data-i18n="arch.closeLightbox">关闭大图预览</button>
+        <span class="lightbox-title mono" id="arch-lightbox-title" data-i18n="arch.lightboxTitle">系统全景架构预览</span>
+        <div class="lightbox-actions">
+          <button class="icon-btn" id="arch-lightbox-zoom" type="button" aria-pressed="false" data-i18n="arch.zoomIn">放大 1.6x</button>
+          <button class="icon-btn" id="arch-lightbox-close" type="button" data-i18n="arch.closeLightbox">关闭大图预览</button>
+        </div>
       </div>
-      <img id="arch-lightbox-img" src="./assets/architecture-dark.svg" alt="" width="1200" height="784">
+      <div class="lightbox-viewport">
+        <img class="lightbox-img" id="arch-lightbox-img" src="./assets/architecture-dark.svg" alt="" width="1200" height="784">
+      </div>
     </div>
-  </div>
+  </dialog>
 
   <script type="module" src="./app.js"></script>
 </body>

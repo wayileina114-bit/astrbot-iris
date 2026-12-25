@@ -1,13 +1,19 @@
 name: "🐛 Bug Report"
 title: "[Bug] "
-description: Submit a bug report to help us improve.
+description: Submit a bug report for AstrBot-Iris to help us diagnose and fix issues.
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy Notice**: Please redact real QQ/group IDs, API keys, tokens, private chat logs, and local drive paths before submitting (use placeholders such as `100000001` or `TestUser`).
+        > For issues unrelated to AstrBot-Iris customizations, please also check upstream [AstrBot](https://github.com/AstrBotDevs/AstrBot/issues).
+
   - type: textarea
     attributes:
       label: Description
-      description: What happened?
-      placeholder: A clear and specific description of what happened or what problem you encountered.
+      description: What happened, and how does actual behavior differ from expected behavior?
+      placeholder: Provide a clear and concise description of the issue.
     validations:
       required: true
 
@@ -17,23 +23,24 @@ body:
       description: Steps to reproduce the issue.
       placeholder: |
         For example:
-        1. Open ...
-        2. Click ...
+        1. Start AstrBot-Iris and open ...
+        2. Click / send ...
         3. Issue reproduced
     validations:
       required: true
 
   - type: input
     attributes:
-      label: AstrBot Version
-      description: The AstrBot version where the issue occurred. Please do not use meaningless values like `latest`.
+      label: AstrBot-Iris Branch & Commit / Version
+      description: Provide your branch (`release` / `main`) and `git rev-parse --short HEAD`. Do not use `latest`.
+      placeholder: e.g. release @ a1b2c3d (based on AstrBot v4.29.4)
     validations:
       required: true
 
   - type: dropdown
     attributes:
       label: Operating System
-      description: The operating system where AstrBot is running.
+      description: The operating system where AstrBot-Iris is running.
       options:
         - "Windows"
         - "MacOS"
@@ -44,27 +51,24 @@ body:
 
   - type: input
     attributes:
-      # Deployment methods may expand in the future. To avoid frequent form modifications,
-      # we use an input field here so users can fill it in themselves.
-      label: Deployment Method
-      description: How AstrBot is deployed.
-      placeholder: For example, Docker, Windows Desktop.
+      label: Deployment & Update Method
+      description: How AstrBot-Iris was installed and updated.
+      placeholder: e.g. AstrBot Launcher + update.ps1 / git clone release / Docker.
     validations:
       required: true
 
   - type: input
     attributes:
-      # Same as above
-      label: Message Platform Adapter
-      description: The message platform adapter being used when the issue occurred.
-      placeholder: For example, QQ Official Bot (WebSocket), Onebot v11.
+      label: Platform Adapter & Affected Module
+      description: e.g. aiocqhttp (OneBot v11), Companion Console, Model Routing, angel_eye, etc.
+      placeholder: e.g. OneBot v11 / companion-ui / astrbot_plugin_cat_companion
     validations:
       required: true
 
   - type: textarea
     attributes:
-      label: Error Log
-      description: Debug-level logs related to the issue. Issues without valid logs will be closed, thank you for your understanding.
+      label: Error Log (Redacted)
+      description: Relevant debug-level logs with secrets and personal data removed.
       render: text
     validations:
       required: true
@@ -73,8 +77,8 @@ body:
     attributes:
       label: Supplementary Information
       description: |
-        Other supplementary information related to the issue, such as reproduction videos or complete log files. Please upload images in the description.<br>
-        If the logs you want to provide are too long to fit in the previous field, you can paste only the key logs there and upload the complete log file here.
+        Attach redacted log files or reproduction videos if needed. Paste screenshots directly into the description.<br>
+        Do NOT upload `data/cmd_config.json`, `data/data_v4.db`, or private chat histories.
     validations:
       accept: ".txt,.log,.mp4,.mov,.webm,.zip,.gz"
 
@@ -82,17 +86,15 @@ body:
     attributes:
       label: Checklist
       options:
-        - label: I have searched the [Issue list](https://github.com/AstrBotDevs/AstrBot/issues) for related issues and could not resolve the problem, or this issue has never been reported before.
+        - label: I have searched [AstrBot-Iris Issues](https://github.com/wayileina114-bit/astrbot-iris/issues) to make sure this is not a duplicate.
           required: true
-        - label: I have tried disabling all plugins to rule out issues caused by plugins.
+        - label: I have ruled out third-party custom plugins and removed sensitive data from logs and screenshots.
           required: true
-        - label: The issue I am reporting is related to AstrBot itself, not to a specific plugin.
-          required: true
-        - label: I have read and agree to the project's [Code of Conduct](https://github.com/AstrBotDevs/AstrBot/blob/master/CODE_OF_CONDUCT.md).
+        - label: I have read and agree to the [Code of Conduct](https://github.com/wayileina114-bit/astrbot-iris/blob/main/CODE_OF_CONDUCT.md).
           required: true
         - label: (Optional) I am willing to submit a PR to help fix this issue.
           required: false
 
   - type: markdown
     attributes:
-      value: "Finally, thank you for taking the time to report this issue!"
+      value: "Thank you for helping improve AstrBot-Iris!"

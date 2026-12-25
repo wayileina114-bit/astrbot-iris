@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://wayileina114-bit.github.io/astrbot-iris/sitemap.xml

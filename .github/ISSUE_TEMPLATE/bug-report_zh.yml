@@ -1,39 +1,46 @@
 name: "🐛 报告 Bug"
 title: "[Bug] "
-description: 提交问题报告以帮助我们改进。
+description: 提交 AstrBot-Iris 问题报告以帮助我们定位与修复。
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        > **隐私提醒**：提交前请务必脱敏真实 QQ 号、群号、API Key、Token、私人聊天记录与本机绝对路径（可用 `100000001`、`TestUser` 等占位符替代）。
+        > 若问题与原生上游 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 通用能力相关，请优先在上游仓库搜索或反馈。
+
   - type: textarea
     attributes:
       label: 问题描述
-      description: 发生了什么？
-      placeholder: 清晰且具体的描述发生了什么，或遇到了什么问题。
+      description: 发生了什么？预期行为与实际行为有何差异？
+      placeholder: 清晰、具体地描述遇到的问题。
     validations:
       required: true
 
   - type: textarea
     attributes:
-      label: 如何复现？
-      description: 复现该问题的步骤。
+      label: 复现步骤
+      description: 稳定复现该问题的步骤。
       placeholder: |
-        例如:
-        1. 打开 ...
-        2. 点击 ...
+        例如：
+        1. 启动 AstrBot-Iris 并打开 ...
+        2. 点击 / 发送 ...
         3. 问题复现
     validations:
       required: true
 
   - type: input
     attributes:
-      label: AstrBot 版本
-      description: 发生问题的 AstrBot 版本。请不要使用诸如 `latest` 之类的无意义值。
+      label: AstrBot-Iris 分支与提交 / 版本
+      description: 请填写所在分支（如 `release` / `main`）及 `git rev-parse --short HEAD` 输出；请勿填写 `latest`。
+      placeholder: 例如 release @ a1b2c3d（基于 AstrBot v4.29.4）
     validations:
       required: true
 
   - type: dropdown
     attributes:
       label: 操作系统
-      description: AstrBot 运行所在的操作系统。
+      description: AstrBot-Iris 运行所在的操作系统。
       options:
         - "Windows"
         - "MacOS"
@@ -44,26 +51,24 @@ body:
 
   - type: input
     attributes:
-      # 考虑到部署方式未来可能扩增，为了避免频繁修改表单，故此处使用 input 让用户自己填。
-      label: 部署方式
-      description: AstrBot 的部署方式。
-      placeholder: 例如 Docker、Windows Desktop。
+      label: 部署与更新方式
+      description: 请说明是如何安装与更新的。
+      placeholder: 例如 AstrBot Launcher + update.ps1 / git clone release / Docker。
     validations:
       required: true
 
   - type: input
     attributes:
-      # 同上
-      label: 使用的消息平台适配器
-      description: 发生问题时使用的消息平台适配器。
-      placeholder: 例如 QQ 官方机器人（WebSocket）、Onebot v11。
+      label: 使用的消息平台适配器与涉及模块
+      description: 例如 aiocqhttp (OneBot v11)、Companion Console、模型分工、angel_eye 等。
+      placeholder: 例如 OneBot v11 / companion-ui / astrbot_plugin_cat_companion
     validations:
       required: true
 
   - type: textarea
     attributes:
-      label: 错误日志
-      description: 与问题相关的 Debug 级别的日志。没有有效日志的 Issue 将被关闭，谢谢理解。
+      label: 错误日志（已脱敏）
+      description: 请粘贴关键 Debug 级别报错日志，并确认已移除密钥与个人隐私信息。
       render: text
     validations:
       required: true
@@ -72,8 +77,8 @@ body:
     attributes:
       label: 辅助信息
       description: |
-        与问题相关的其他辅助信息，例如复现视频、完整日志文件。图片请在问题描述中上传。<br>
-        如果您要提供的日志过长以至不适合直接填写到上一栏，您可以选择只在上一栏贴关键日志，将完整的日志文件上传到这里。
+        可上传脱敏后的完整日志文件或复现录屏。截图请直接粘贴在问题描述中。<br>
+        请确认附件中不包含 `data/cmd_config.json`、`data/data_v4.db` 或真实账号隐私。
     validations:
       accept: ".txt,.log,.mp4,.mov,.webm,.zip,.gz"
 
@@ -81,17 +86,15 @@ body:
     attributes:
       label: 检查清单
       options:
-        - label: 我已在 [Issue 列表](https://github.com/AstrBotDevs/AstrBot/issues)中搜索过相关问题仍无法解决，或该问题从未被报告过。
+        - label: 我已在 [AstrBot-Iris Issues](https://github.com/wayileina114-bit/astrbot-iris/issues) 中搜索过相关问题，确认未被重复报告。
           required: true
-        - label: 我已尝试过禁用所有插件，排除了可能是因插件导致的问题。
+        - label: 我已排查是否是自行安装的第三方插件引起，并确认日志与描述已去除敏感信息。
           required: true
-        - label: 我报告的问题与 AstrBot 本体相关，而非在报告某一插件的问题。
+        - label: 我已阅读并同意本项目的[贡献者行为准则](https://github.com/wayileina114-bit/astrbot-iris/blob/main/CODE_OF_CONDUCT_zh.md)。
           required: true
-        - label: 我已阅读并同意本项目的[贡献者行为准则](https://github.com/AstrBotDevs/AstrBot/blob/master/CODE_OF_CONDUCT_zh.md)。
-          required: true
-        - label: (可选)我愿意提交 PR 以帮助修复该问题。
+        - label: （可选）我愿意提交 PR 协助修复该问题。
           required: false
 
   - type: markdown
     attributes:
-      value: "最后，感谢您抽出时间报告问题！"
+      value: "感谢您抽出时间帮助改进 AstrBot-Iris！"

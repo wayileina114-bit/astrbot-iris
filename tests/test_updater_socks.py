@@ -636,6 +636,7 @@ async def test_astrbot_updater_prepares_both_packages_before_applying(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", "1")
     updater = AstrBotUpdater()
     calls: list[str] = []
     progress_events: list[UpdateProgress] = []
@@ -765,6 +766,7 @@ async def test_astrbot_updater_does_not_apply_unverified_packages(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", "1")
     updater = AstrBotUpdater()
     calls: list[str] = []
 
@@ -1002,6 +1004,7 @@ async def test_astrbot_updater_prefers_hosted_core_package(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", "1")
     monkeypatch.delenv("ASTRBOT_CLI", raising=False)
     monkeypatch.delenv("ASTRBOT_LAUNCHER", raising=False)
     monkeypatch.setenv("ASTRBOT_CORE_PACKAGE_BASE_URL", "https://cdn.example/core")
@@ -1044,6 +1047,7 @@ async def test_astrbot_updater_falls_back_when_hosted_core_package_fails(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", "1")
     monkeypatch.delenv("ASTRBOT_CLI", raising=False)
     monkeypatch.delenv("ASTRBOT_LAUNCHER", raising=False)
     monkeypatch.setenv("ASTRBOT_CORE_PACKAGE_BASE_URL", "https://cdn.example/core")
@@ -1091,6 +1095,7 @@ async def test_astrbot_updater_falls_back_when_hosted_core_package_is_not_zip(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", "1")
     monkeypatch.delenv("ASTRBOT_CLI", raising=False)
     monkeypatch.delenv("ASTRBOT_LAUNCHER", raising=False)
     monkeypatch.setenv("ASTRBOT_CORE_PACKAGE_BASE_URL", "https://cdn.example/core")
@@ -1140,6 +1145,7 @@ async def test_download_dashboard_falls_back_when_hosted_package_is_not_zip(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", "1")
     calls: list[str] = []
 
     async def fake_download_file(
@@ -1859,3 +1865,138 @@ def test_repo_unzip_file_handles_archives_without_explicit_root_dir_entry(
     assert captured["move"] == (expected_file, target_dir)
     assert captured["cleanup"] == expected_root
     assert captured["removed"] == "temp.zip"
+
+
+@pytest.mark.asyncio
+async def test_astrbot_updater_blocks_upstream_update_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", raising=False)
+    updater = AstrBotUpdater()
+
+    assert updater._release_api == core_updater.IRIS_RELEASE_API
+    assert updater._repository_url == core_updater.IRIS_REPOSITORY_URL
+
+    with pytest.raises(core_updater.IrisManagedUpdateError, match="更新Iris.bat"):
+        await updater.update()
+
+    with pytest.raises(core_updater.IrisManagedUpdateError, match="update.sh"):
+        await updater._download_core_package(
+            latest=True,
+            path=tmp_path / "core.zip",
+        )
+
+
+@pytest.mark.asyncio
+async def test_download_dashboard_defaults_to_iris_release_asset(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", raising=False)
+    calls: list[str] = []
+
+    async def fake_download_file(
+        url: str,
+        path: str,
+        show_progress: bool = False,  # noqa: ARG001
+        progress_callback=None,  # noqa: ARG001
+        allow_insecure_ssl_fallback: bool = True,  # noqa: ARG001
+    ) -> None:
+        calls.append(url)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("dist/index.html", "dashboard")
+
+    monkeypatch.setattr(dashboard_assets, "download_file", fake_download_file)
+
+    zip_path = tmp_path / "dashboard.zip"
+    await dashboard_assets._download_package(
+        path=str(zip_path),
+        version="v99.0.0",
+        extract=False,
+    )
+
+    assert zipfile.is_zipfile(zip_path)
+    assert calls == [dashboard_assets.IRIS_WEBUI_RELEASE_URL]
+
+
+@pytest.mark.asyncio
+async def test_astrbot_updater_check_update_uses_build_meta_for_rolling_latest(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.delenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", raising=False)
+    data_dir = tmp_path / "data"
+    assets_dir = data_dir / "dist" / "assets"
+    assets_dir.mkdir(parents=True)
+    (assets_dir / "build-meta.json").write_text(
+        '{"core_version": "4.29.4", "git_sha": "1111111abcdef", "built_at": "2026-12-25T00:00:00Z", "repo": "wayileina114-bit/astrbot-iris"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(core_updater, "get_astrbot_data_path", lambda: str(data_dir))
+    updater = AstrBotUpdater()
+
+    async def fake_same_build(_url: str):
+        return [
+            {
+                "version": "AstrBot-Iris Latest (v4.29.4)",
+                "tag_name": "latest",
+                "published_at": "2026-12-25T01:00:00Z",
+                "body": "Automated prebuilt Iris WebUI from `main@1111111` (Core `v4.29.4`).",
+                "zipball_url": "https://example.com/ignored.zip",
+            }
+        ]
+
+    monkeypatch.setattr(updater, "_fetch_release_info", fake_same_build)
+    assert await updater.check_update(False) is None
+
+    async def fake_newer_sha(_url: str):
+        return [
+            {
+                "version": "AstrBot-Iris Latest (v4.29.4)",
+                "tag_name": "latest",
+                "published_at": "2026-12-25T02:00:00Z",
+                "body": "Automated prebuilt Iris WebUI from `main@2222222` (Core `v4.29.4`).",
+                "zipball_url": "https://example.com/ignored.zip",
+            }
+        ]
+
+    monkeypatch.setattr(updater, "_fetch_release_info", fake_newer_sha)
+    info = await updater.check_update(False)
+    assert info is not None
+    assert info.version == "v4.29.4"
+    assert "main@2222222" in info.body
+
+
+@pytest.mark.asyncio
+async def test_update_service_and_api_return_iris_guidance_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from astrbot.dashboard.api.updates import _service_error
+    from astrbot.dashboard.services.update_service import (
+        UpdateService,
+        UpdateServiceError,
+    )
+
+    monkeypatch.delenv("ASTRBOT_DESKTOP_MANAGED", raising=False)
+    monkeypatch.delenv("ASTRBOT_ALLOW_UPSTREAM_UPDATER", raising=False)
+
+    service = UpdateService(
+        AstrBotUpdater(),
+        SimpleNamespace(),
+        get_dashboard_version_func=lambda *_args, **_kwargs: asyncio.sleep(0),
+        pip_install_func=lambda *_args, **_kwargs: asyncio.sleep(0),
+        demo_mode=False,
+        clear_site_data_headers={},
+    )
+    with pytest.raises(UpdateServiceError) as exc_info:
+        await service.update_project({"version": "latest"})
+
+    assert exc_info.value.code == "iris_managed_updater"
+    response = _service_error(exc_info.value)
+    payload = json.loads(bytes(response.body).decode("utf-8"))
+    assert payload["status"] == "error"
+    assert "更新Iris.bat" in payload["message"]
+    assert "update.sh" in payload["message"]

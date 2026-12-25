@@ -19,8 +19,8 @@ from astrbot_plugin_angel_eye.migrations import (
 
 MEDIA_URL = (
     "https://multimedia.nt.qq.com.cn/download?appid=1407"
-    "&fileid=EhS3btvULMo7nKXzJqf9JWTEY1xN9hjtzmgg"
-    "&spec=0&rkey=CAISMMe3ttx8DghlKQ4VLPYgsCH560EK"
+    "&fileid=SYNTHETIC_FILE_ID_001"
+    "&spec=0&rkey=SYNTHETIC_RKEY_PLACEHOLDER"
 )
 
 
@@ -60,24 +60,24 @@ def legacy_message(**overrides):
         "time": 1795739707,
         "message_type": "group",
         "sub_type": "normal",
-        "message_id": "7769094512870314544",
+        "message_id": "9000000000000000001",
         "message_seq": 437944,
-        "group_id": 830624502,
-        "group_name": "绝区零&一条龙开发社群",
-        "user_id": 603626679,
-        "message": [{"type": "text", "data": {"text": "会逃逸，很烦"}}],
-        "raw_message": "会逃逸，很烦",
+        "group_id": 100000001,
+        "group_name": "TestGroup",
+        "user_id": 200000002,
+        "message": [{"type": "text", "data": {"text": "测试消息内容"}}],
+        "raw_message": "测试消息内容",
         "font": 0,
         "sender": {
-            "user_id": 603626679,
-            "nickname": "洛伊",
-            "card": "圣檬",
+            "user_id": 200000002,
+            "nickname": "TestUser",
+            "card": "TestCard",
             "role": "member",
             "sex": "unknown",
             "age": 0,
         },
         "anonymous": None,
-        "real_id": "7769094512870314544",
+        "real_id": "9000000000000000001",
     }
     msg.update(overrides)
     return msg
@@ -141,12 +141,12 @@ class MigrationTests(unittest.TestCase):
 
         msg = self.raw("m1")
         self.assertEqual(
-            msg["message"], [{"type": "text", "data": {"text": "会逃逸，很烦"}}]
+            msg["message"], [{"type": "text", "data": {"text": "测试消息内容"}}]
         )
-        self.assertEqual(msg["sender"]["user_id"], 603626679)
+        self.assertEqual(msg["sender"]["user_id"], 200000002)
         self.assertEqual(msg["sender"]["role"], "member")
         self.assertEqual(msg["message_seq"], 437944)
-        self.assertEqual(msg["group_id"], 830624502)
+        self.assertEqual(msg["group_id"], 100000001)
 
     # --- 媒体段 -------------------------------------------------------
 
@@ -171,7 +171,7 @@ class MigrationTests(unittest.TestCase):
         self.assertNotIn("url", data)
         self.assertEqual(
             data["fileid"],
-            "EhS3btvULMo7nKXzJqf9JWTEY1xN9hjtzmgg",
+            "SYNTHETIC_FILE_ID_001",
         )
         self.assertEqual(data["file"], "9CA6.jpg")
         self.assertEqual(data["summary"], "[动画表情]")
@@ -207,20 +207,20 @@ class MigrationTests(unittest.TestCase):
     # --- 名字表 -------------------------------------------------------
 
     def test_names_extracted(self):
-        insert(self.conn, "830624502", "m1", 100, legacy_message())
+        insert(self.conn, "100000001", "m1", 100, legacy_message())
         self.conn.commit()
         run_migrations(self.conn)
 
         group = self.conn.execute(
-            "SELECT name FROM group_names WHERE group_id = '830624502'"
+            "SELECT name FROM group_names WHERE group_id = '100000001'"
         ).fetchone()
-        self.assertEqual(group[0], "绝区零&一条龙开发社群")
+        self.assertEqual(group[0], "TestGroup")
 
         user = self.conn.execute(
             "SELECT nickname, card FROM user_names"
-            " WHERE group_id = '830624502' AND user_id = '603626679'"
+            " WHERE group_id = '100000001' AND user_id = '200000002'"
         ).fetchone()
-        self.assertEqual(tuple(user), ("洛伊", "圣檬"))
+        self.assertEqual(tuple(user), ("TestUser", "TestCard"))
 
     def test_last_name_wins_in_time_order(self):
         first = legacy_message()
@@ -240,14 +240,14 @@ class MigrationTests(unittest.TestCase):
         """同一人后一条消息没有名字时，不能用空值覆盖已抽到的名字。"""
         named = legacy_message()
         unnamed = legacy_message()
-        unnamed["sender"] = {"user_id": 603626679, "role": "member"}
+        unnamed["sender"] = {"user_id": 200000002, "role": "member"}
         insert(self.conn, "1", "m1", 100, named)
         insert(self.conn, "1", "m2", 200, unnamed)
         self.conn.commit()
         run_migrations(self.conn)
 
         row = self.conn.execute("SELECT nickname, card FROM user_names").fetchone()
-        self.assertEqual(tuple(row), ("洛伊", "圣檬"))
+        self.assertEqual(tuple(row), ("TestUser", "TestCard"))
 
     # --- 读失败 -------------------------------------------------------
 
@@ -325,7 +325,7 @@ class MigrationTests(unittest.TestCase):
 
         # 先人为制造「前 4 条已裁剪 + 名字已入表」的半成品状态
         for i in range(4):
-            insert(self.conn, "830624502", f"m{i}", 100 + i, legacy_message())
+            insert(self.conn, "100000001", f"m{i}", 100 + i, legacy_message())
         self.conn.commit()
         migrations.run_migrations(self.conn)
         self.conn.execute("PRAGMA user_version = 0")
@@ -333,7 +333,7 @@ class MigrationTests(unittest.TestCase):
 
         # 再补 4 条旧格式，模拟崩溃后又有数据进来
         for i in range(4, 8):
-            insert(self.conn, "830624502", f"m{i}", 100 + i, legacy_message())
+            insert(self.conn, "100000001", f"m{i}", 100 + i, legacy_message())
         self.conn.commit()
 
         self.assertEqual(run_migrations(self.conn), CURRENT_VERSION)
@@ -345,14 +345,14 @@ class MigrationTests(unittest.TestCase):
 
         row = self.conn.execute(
             "SELECT nickname, card FROM user_names"
-            " WHERE group_id = '830624502' AND user_id = '603626679'"
+            " WHERE group_id = '100000001' AND user_id = '200000002'"
         ).fetchone()
-        self.assertEqual(tuple(row), ("洛伊", "圣檬"))
+        self.assertEqual(tuple(row), ("TestUser", "TestCard"))
 
         group = self.conn.execute(
-            "SELECT name FROM group_names WHERE group_id = '830624502'"
+            "SELECT name FROM group_names WHERE group_id = '100000001'"
         ).fetchone()
-        self.assertEqual(group[0], "绝区零&一条龙开发社群")
+        self.assertEqual(group[0], "TestGroup")
 
 
 if __name__ == "__main__":

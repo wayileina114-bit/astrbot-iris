@@ -1,37 +1,28 @@
-<!--Please describe the motivation for this change: What problem does it solve? (e.g., Fixes XX issue, adds YY feature)-->
-<!--请描述此项更改的动机：它解决了什么问题？（例如：修复了 XX issue，添加了 YY 功能）-->
+<!-- 请简要说明此 PR 的动机与解决的问题（中英文均可）。 -->
+<!-- Briefly describe the motivation for this PR and the problem it solves. -->
 
 ### Modifications / 改动点
 
-<!--Please summarize your changes: What core files were modified? What functionality was implemented?-->
-<!--请总结你的改动：哪些核心文件被修改了？实现了什么功能？-->
+- <!-- 总结涉及的核心模块与变更内容 -->
 
-- [x] This is NOT a breaking change. / 这不是一个破坏性变更。
-<!-- If your changes is a breaking change, please uncheck the checkbox above -->
+- [x] This is NOT a breaking change. / 这不是一个破坏性变更（如包含破坏性变更请取消勾选并说明迁移步骤）。
 
-### Screenshots or Test Results / 运行截图或测试结果
+### Verification / 验证结果
 
-<!--Please paste screenshots, GIFs, or test logs here as evidence of executing the "Verification Steps" to prove this change is effective.-->
-<!--请粘贴截图、GIF 或测试日志，作为执行“验证步骤”的证据，证明此改动有效。-->
+<!-- 请贴出已执行的验证命令与结果，或 UI 改动截图（注意脱敏真实账号与密钥）。 -->
+
+- [ ] `ruff check` / `ruff format --check`（涉及 Python 时）
+- [ ] `python -m pytest ...`（针对受影响模块的隔离单测）
+- [ ] `node design/sync-tokens.mjs --check`（涉及 `design/tokens.json` 或主题时）
+- [ ] `cd dashboard && pnpm run build`（涉及 `dashboard/` 时）
+- [ ] `COMPANION_UI_DEPLOY=1 node companion-ui/build.mjs`（涉及 `companion-ui/` 时）
 
 ---
 
 ### Checklist / 检查清单
 
-<!--If merged, your code will serve tens of thousands of users! Please double-check the following items before submitting.-->
-<!--如果分支被合并，您的代码将服务于数万名用户！在提交前，请核查一下几点内容。-->
-
-- [ ] 😊 If there are new features added in the PR, I have discussed it with the authors through issues/emails, etc. 
-  / 如果 PR 中有新加入的功能，已经通过 Issue / 邮件等方式和作者讨论过。
-
-- [ ] 👀 My changes have been well-tested, **and "Verification Steps" and "Screenshots" have been provided above**.
-  / 我的更改经过了良好的测试，**并已在上方提供了“验证步骤”和“运行截图”**。
-
-- [ ] 📚 I checked the affected WebUI instructions and screenshots in `docs/zh` and `docs/en` against the changed navigation, page structure, and labels, and updated them in this PR (or explained why no documentation update is needed). For renamed, moved, or merged entry points, I included an **old entry → new entry** mapping in the documentation and changelog.
-  / 我已对照变化后的 WebUI 入口、页面结构和术语，核对并在本 PR 中更新 `docs/zh` 和 `docs/en` 的相关操作说明与截图（或说明无需更新文档的原因）。入口改名、移动或合并时，已在文档和 changelog 中补充 **旧入口 → 新入口** 对照。
-
-- [ ] 🤓 I have ensured that no new dependencies are introduced, OR if new dependencies are introduced, they have been added to the appropriate locations in `requirements.txt` and `pyproject.toml`.
-  / 我确保没有引入新依赖库，或者引入了新依赖库的同时将其添加到 `requirements.txt` 和 `pyproject.toml` 文件相应位置。
-
-- [ ] 😮 My changes do not introduce malicious code.
-  / 我的更改没有引入恶意代码。
+- [ ] 未提交任何真实密钥、Token、QQ/群号、私人聊天记录或本机绝对盘符路径。
+- [ ] 如为面向用户的定制变更，已同步更新 [`CHANGELOG.md`](./CHANGELOG.md) 或相关中英文档（[`README.md`](./README.md) / [`README.en.md`](./README.en.md)）。
+- [ ] 如引入第三方代码或依赖，已同步更新 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) 并确保符合 **AGPL-3.0** 协议（不删除或篡改现有 `LICENSE` 文件）。
+- [ ] 如修改来自上游的插件或文件，已按 AGPL-3.0 §5(a) 保留版权声明并注明修改说明与日期。
+- [ ] 未包含恶意代码或不必要的依赖变更。

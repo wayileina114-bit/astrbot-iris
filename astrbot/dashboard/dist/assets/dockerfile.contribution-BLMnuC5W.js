@@ -1,1 +1,0 @@
-import{M as e}from"./index-CwbMzEnF.js";import{r}from"./_.contribution-CjhP7Q7d.js";import"./editor.api-_SQQFq4I.js";r({id:"dockerfile",extensions:[".dockerfile"],filenames:["Dockerfile"],aliases:["Dockerfile"],loader:()=>e(()=>import("./dockerfile-Zznr-cwX.js"),[])});

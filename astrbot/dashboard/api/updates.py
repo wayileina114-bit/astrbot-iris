@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 
 from astrbot.core import logger
 from astrbot.core.desktop_runtime import DESKTOP_MANAGED_RESTART_MESSAGE
+from astrbot.core.updater import IRIS_MANAGED_UPDATE_MESSAGE
 from astrbot.dashboard.async_utils import run_maybe_async
 from astrbot.dashboard.schemas import PipInstallRequest, UpdateRequest
 from astrbot.dashboard.services.update_service import (
@@ -64,6 +65,15 @@ def _service_error(exc: UpdateServiceError) -> JSONResponse:
             {
                 "status": "error",
                 "message": DESKTOP_MANAGED_RESTART_MESSAGE,
+                "data": None,
+            },
+            status_code=200,
+        )
+    if exc.code == "iris_managed_updater":
+        return JSONResponse(
+            {
+                "status": "error",
+                "message": str(exc) or IRIS_MANAGED_UPDATE_MESSAGE,
                 "data": None,
             },
             status_code=200,

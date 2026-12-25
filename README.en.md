@@ -7,7 +7,7 @@
 </picture>
 
 <p align="center">
-  <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="https://wayileina114-bit.github.io/astrbot-iris/">Live Showcase</a> · <a href="https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest">GitHub Releases</a>
+  <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./THIRD_PARTY_NOTICES.md">Third-Party Notices</a> · <a href="https://wayileina114-bit.github.io/astrbot-iris/">Live Showcase</a> · <a href="https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest">GitHub Releases</a>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
 
 ## Key Highlights
 
-- **Iris Memory & Authoritative Provenance** (`astrbot/core/companion/`): Combines long-term memory, source references (`memory_references.py`), incremental living snapshot compression (`soul/living_snapshot.py`), memory echoes & sleep consolidation (`soul/memory_echoes.py`, `soul/sleep_memory.py`), plus C++ vector/recall helpers (`_iris_vector.cpp`, `_iris_recall.cpp`).
+- **Iris Memory & Authoritative Provenance** (`astrbot/core/companion/`): Combines long-term memory, source references (`memory_references.py`), incremental living snapshot compression (`soul/living_snapshot.py`), memory echoes & sleep consolidation (`soul/memory_echoes.py`, `soul/sleep_memory.py`), plus optional C/C++ vector/recall acceleration modules (`_vector_math.c`, `_iris_vector.cpp`, `_iris_recall.cpp`, built manually via [`scripts/build_companion_vector_math.py`](./scripts/build_companion_vector_math.py); automatically falls back to pure Python when not compiled).
 - **Companion Console & Subconscious Inspection** (`companion-ui/src/console/`): Unified views covering Shared Desk (`SharedDeskView`), Subconscious MRI (`MriView`), Life Astrolabe & proactive living (`LifeAstrolabe` / `LifeView`), Diaries & Thoughts (`DiariesView` / `ThoughtsView`), Memory Maintenance & Codex (`MemoryMaintenancePanel` / `CodexView`).
 - **Dedicated Model Routing View** (`companion-ui/src/routing/`): `RoutingApp.vue` provides task-level model assignment and routing inspection while reusing the host dashboard's Vite/Vue toolchain with zero duplicate installs.
 - **Titanium & Obsidian Design System** (`design/tokens.json` + `dashboard/`): Cohesive dark & light visual tokens shared across the admin dashboard, companion console, and live showcase site.
@@ -84,15 +84,22 @@ git clone -b release --single-branch https://github.com/wayileina114-bit/astrbot
 cd astrbot-iris
 ```
 
-- **AstrBot Launcher users**: Replace the instance's `core` directory with the cloned `astrbot-iris` (**keep your existing `data/cmd_config.json`, `data/data_v4.db`, `data/companion_soul/`, etc.**), then launch via AstrBot Launcher.
-- Running the update script once before the first launch ensures the prebuilt Iris frontend is synced into `data/dist/`.
+- **AstrBot Launcher users (or migrating from upstream AstrBot)**:
+  1. Stop the running instance completely and back up your `data/` directory;
+  2. Replace the instance's `core` directory with the cloned `astrbot-iris` (**keep your existing `data/cmd_config.json`, `data/data_v4.db`, `data/config/`, `data/plugin_data/`, `data/companion/`, `data/companion_soul/`, and `data/knowledge_base/`**);
+  3. Run the updater once before the first launch (on Windows, if `更新Iris.bat` is present in the root folder you can double-click it directly) so the prebuilt Iris frontend is synced into `data/dist/`;
+  4. Start the instance and perform a hard refresh in your browser (`Ctrl + F5` / `Cmd + Shift + R`).
+- The optional C/C++ vector and recall accelerators require no compilation and automatically fall back to pure Python when absent. To compile them manually in an x64 MSVC shell on Windows, see [`scripts/build_companion_vector_math.py`](./scripts/build_companion_vector_math.py).
 - If you only need the standalone WebUI static bundle, download `astrbot-iris-webui-dist.zip` from [GitHub Releases (`latest`)](https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest).
 
 ### 2. Daily One-Click Update (Preserves Config & Memory Databases)
 
 **Stop AstrBot via Launcher first**, then run the script for your OS from the repository root:
 
-**Windows (PowerShell)**:
+**Windows (Double-click or PowerShell)**:
+
+- If `更新Iris.bat` is included in your repository root, double-click it to run `update.ps1` safely;
+- Or run the PowerShell script directly from the repository root:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\update.ps1
@@ -122,7 +129,11 @@ Running [update.ps1](./update.ps1) or [update.sh](./update.sh) automatically:
 > **Personal Data Whitelist (Never Touched)**
 > - `data/cmd_config.json` (instance configuration & keys)
 > - `data/data_v4.db` (chat & memory databases)
+> - `data/config/` (plugin & module configuration directory)
+> - `data/plugin_data/` (plugin persistent storage directory)
+> - `data/companion/` (companion runtime state & associated data)
 > - `data/companion_soul/` (companion soul & living snapshot state)
+> - `data/knowledge_base/` (local knowledge base directory)
 > - Logs and any other custom plugins you installed
 
 Restart AstrBot via AstrBot Launcher once the script completes!
@@ -175,8 +186,8 @@ Notes:
 
 | Plugin Directory / Name | Type | Version | Description | Author / Upstream | License |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`astrbot_plugin_cat_companion`](./data/plugins/astrbot_plugin_cat_companion) | Bundled (in-house) | `v0.1.0` | Cat Companion Core: unified companion state, source-bound memory, affect, diary, Shared Desk, MRI, and Model Routing views (includes prebuilt static assets; supports `aiocqhttp`, requires AstrBot `>=4.29.0`) | AstrBot instance rebuild | AGPL-3.0 |
-| [`astrbot_plugin_qq_profile_fetcher`](./data/plugins/astrbot_plugin_qq_profile_fetcher) | Bundled (in-house) | `v1.0.0` | QQ profile & HD avatar fetcher providing `/查资料`, `/查头像` commands and LLM function tools | Gemini | AGPL-3.0 |
+| [`astrbot_plugin_cat_companion`](./data/plugins/astrbot_plugin_cat_companion) | Bundled (in-house) | `v0.1.0` | Cat Companion Core: unified companion state, source-bound memory, affect, diary, Shared Desk, MRI, and Model Routing views (includes prebuilt static assets; supports `aiocqhttp`, requires AstrBot `>=4.29.0`) | AstrBot-Iris | AGPL-3.0 |
+| [`astrbot_plugin_qq_profile_fetcher`](./data/plugins/astrbot_plugin_qq_profile_fetcher) | Bundled (in-house) | `v1.0.0` | QQ profile & HD avatar fetcher providing `/查资料`, `/查头像` commands and LLM function tools | Gemini / AstrBot-Iris | AGPL-3.0 |
 | [`astrbot_plugin_angel_eye`](./data/plugins/astrbot_plugin_angel_eye) | Bundled (upstream) | `1.1.0` | Angel Eye: QQ group chat history search tool allowing LLMs to query messages by keyword and time | [kawayiYokami/astrbot_plugin_angel_eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye) | AGPL-3.0 |
 | `astrbot_plugin_listen_music` | **Optional** (not bundled) | — | Music playback plugin; not packaged in this repo — install on demand from AstrBot WebUI Plugin Market or GitHub | [57Darling02/astrbot_plugin_listen_music](https://github.com/57Darling02/astrbot_plugin_listen_music) | Per upstream repo |
 
@@ -184,10 +195,14 @@ Notes:
 
 ---
 
-## License & Acknowledgments
+## Changelog, License & Acknowledgments
 
-- This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**, matching upstream [AstrBot](https://github.com/AstrBotDevs/AstrBot). See [LICENSE](./LICENSE) for details. Bundled plugins retain their own `LICENSE` files and copyright notices.
+- **Iris Customization Changelog**: See [`CHANGELOG.md`](./CHANGELOG.md) (upstream AstrBot changelogs remain in [`changelogs/`](./changelogs/)).
+- **Third-Party Notices**: See [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+- **Contributing Guide**: See [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+- This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**, matching upstream [AstrBot](https://github.com/AstrBotDevs/AstrBot). See [LICENSE](./LICENSE) for details. Bundled plugins and `dashboard/` retain their own `LICENSE` files and copyright notices.
 - Thanks to the following upstream projects and contributors:
   - [AstrBotDevs/AstrBot](https://github.com/AstrBotDevs/AstrBot) — Core multi-platform chatbot and plugin framework
+  - [CodedThemes](https://codedthemes.com/) — Base Vue admin template for `dashboard/` (MIT, see [`dashboard/LICENSE`](./dashboard/LICENSE))
   - [kawayiYokami/astrbot_plugin_angel_eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye) — Angel Eye group chat history query plugin
   - [57Darling02/astrbot_plugin_listen_music](https://github.com/57Darling02/astrbot_plugin_listen_music) — Recommended optional music plugin

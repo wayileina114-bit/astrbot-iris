@@ -1,0 +1,1 @@
+import{M as r}from"./index-C8K8fo7y.js";import{r as e}from"./_.contribution-2Lm9y3IV.js";import"./editor.api-CWOYh-Uj.js";e({id:"shell",extensions:[".sh",".bash"],aliases:["Shell","sh"],loader:()=>r(()=>import("./shell-CX-rkNHf.js"),[])});

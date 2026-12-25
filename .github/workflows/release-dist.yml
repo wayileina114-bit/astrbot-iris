@@ -3,6 +3,21 @@ name: Build Iris Prebuilt Release
 on:
   push:
     branches: ["main"]
+    paths-ignore:
+      - "README*.md"
+      - "FIRST_NOTICE*.md"
+      - "CODE_OF_CONDUCT*.md"
+      - "CONTRIBUTING.md"
+      - "EULA.md"
+      - "LICENSE"
+      - "CHANGELOG.md"
+      - "THIRD_PARTY_NOTICES.md"
+      - "site/**"
+      - "docs/**"
+      - "changelogs/**"
+      - ".github/workflows/pages.yml"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
   workflow_dispatch:
 
 permissions:
@@ -17,17 +32,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 1
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6.1.1
         with:
           version: 10.28.2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "24.13.0"
           cache: "pnpm"
@@ -36,6 +51,11 @@ jobs:
       - name: Install Dashboard dependencies
         working-directory: dashboard
         run: pnpm install --frozen-lockfile
+
+      - name: Check design token sync and Dashboard i18n keys
+        run: |
+          node design/sync-tokens.mjs --check
+          pnpm --dir dashboard run i18n:check
 
       - name: Build Dashboard
         working-directory: dashboard
@@ -46,13 +66,20 @@ jobs:
           COMPANION_UI_DEPLOY: "1"
         run: node companion-ui/build.mjs
 
-      - name: Stamp Dashboard version and stage bundled dist
+      - name: Stamp Dashboard version, build-meta, and stage bundled dist
         id: version
         run: |
           CORE_VER="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "core_version=${CORE_VER}" >> "$GITHUB_OUTPUT"
+          echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "built_at=${BUILT_AT}" >> "$GITHUB_OUTPUT"
           mkdir -p dashboard/dist/assets
           printf 'v%s\n' "${CORE_VER}" > dashboard/dist/assets/version
+          python3 -c 'import json, pathlib, sys; pathlib.Path("dashboard/dist/assets/build-meta.json").write_text(json.dumps({"core_version": sys.argv[1], "git_sha": sys.argv[2], "built_at": sys.argv[3], "repo": "wayileina114-bit/astrbot-iris"}, indent=2) + "\n", encoding="utf-8")' "${CORE_VER}" "${SOURCE_SHA}" "${BUILT_AT}"
           rm -rf astrbot/dashboard/dist
           mkdir -p astrbot/dashboard
           cp -R dashboard/dist astrbot/dashboard/dist
@@ -61,26 +88,67 @@ jobs:
           cp -R dashboard/dist /tmp/iris-release-pkg/dist
           (cd /tmp/iris-release-pkg && zip -qr /tmp/astrbot-iris-webui-dist.zip dist)
 
-      - name: Publish prebuilt release branch
+      - name: Publish linear prebuilt release branch
+        id: publish
         run: |
-          SHORT_SHA="$(git rev-parse --short HEAD)"
+          set -euo pipefail
+          CORE_VER="${{ steps.version.outputs.core_version }}"
+          SHORT_SHA="${{ steps.version.outputs.short_sha }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan release-stage
+
           git add -A
           git add -f astrbot/dashboard/dist
-          git commit -m "chore(release): prebuilt Iris bundle from main@${SHORT_SHA} (v${{ steps.version.outputs.core_version }})"
-          git push --force origin HEAD:refs/heads/release
+          TREE_SHA="$(git write-tree)"
+          COMMIT_MSG="chore(release): prebuilt Iris bundle from main@${SHORT_SHA} (v${CORE_VER})"
+
+          PREV_MAIN_SHA=""
+          LS_STATUS=0
+          git ls-remote --exit-code --heads origin release >/dev/null 2>&1 || LS_STATUS=$?
+          if [ "$LS_STATUS" -eq 0 ]; then
+            git fetch origin release --depth=1
+            PARENT_SHA="$(git rev-parse FETCH_HEAD)"
+            PREV_MAIN_SHA="$(git show "${PARENT_SHA}:astrbot/dashboard/dist/assets/build-meta.json" 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("git_sha", ""))' 2>/dev/null || true)"
+            if [ -z "$PREV_MAIN_SHA" ]; then
+              PREV_MAIN_SHA="$(git log -1 --format=%s "$PARENT_SHA" | sed -n 's/.*main@\([0-9a-fA-F]\{7,40\}\).*/\1/p')"
+            fi
+            RELEASE_SHA="$(git commit-tree "$TREE_SHA" -p "$PARENT_SHA" -m "$COMMIT_MSG")"
+          elif [ "$LS_STATUS" -eq 2 ]; then
+            echo "No remote 'release' branch found; creating initial release root commit."
+            RELEASE_SHA="$(git commit-tree "$TREE_SHA" -m "$COMMIT_MSG")"
+          else
+            echo "Failed to inspect remote 'release' branch (exit code ${LS_STATUS})." >&2
+            exit "$LS_STATUS"
+          fi
+
+          git update-ref refs/heads/release "$RELEASE_SHA"
+          git push origin refs/heads/release:refs/heads/release
+          echo "prev_main_sha=${PREV_MAIN_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_sha=${RELEASE_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Update rolling latest GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          SHORT_SHA="$(git rev-parse --short HEAD)"
-          NOTES=$(printf 'Automated prebuilt Iris WebUI & release branch sync from `main@%s` (Core `v%s`).\n\nRecommended update: run `update.ps1` (Windows) or `update.sh` (Linux/macOS) on the `release` branch.' "${SHORT_SHA}" "${{ steps.version.outputs.core_version }}")
+          set -euo pipefail
+          CORE_VER="${{ steps.version.outputs.core_version }}"
+          SOURCE_SHA="${{ steps.version.outputs.source_sha }}"
+          SHORT_SHA="${{ steps.version.outputs.short_sha }}"
+          PREV_MAIN_SHA="${{ steps.publish.outputs.prev_main_sha }}"
+
+          CHANGES=""
+          if [ -n "$PREV_MAIN_SHA" ] && [ "$PREV_MAIN_SHA" != "$SOURCE_SHA" ]; then
+            CHANGES="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${PREV_MAIN_SHA}...${SOURCE_SHA}" \
+              --jq '.commits[:20][] | "- `" + (.sha[0:7]) + "` " + (.commit.message | split("\n")[0])' 2>/dev/null || true)"
+          fi
+          if [ -z "$CHANGES" ]; then
+            CHANGES="$(git log -1 --pretty='- `%h` %s' "$SOURCE_SHA")"
+          fi
+
+          NOTES="$(printf 'Automated prebuilt Iris WebUI & release branch sync from `main@%s` (Core `v%s`).\n\n### Changes in this build\n%s\n\nRecommended update: run `更新Iris.bat` / `update.ps1` (Windows) or `update.sh` (Linux/macOS) on the `release` branch.' "${SHORT_SHA}" "${CORE_VER}" "${CHANGES}")"
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest /tmp/astrbot-iris-webui-dist.zip --clobber
-            gh release edit latest --target release --title "AstrBot-Iris Latest (v${{ steps.version.outputs.core_version }})" --notes "$NOTES"
+            gh release edit latest --target release --title "AstrBot-Iris Latest (v${CORE_VER})" --notes "$NOTES"
           else
-            gh release create latest /tmp/astrbot-iris-webui-dist.zip --target release --title "AstrBot-Iris Latest (v${{ steps.version.outputs.core_version }})" --notes "$NOTES"
+            gh release create latest /tmp/astrbot-iris-webui-dist.zip --target release --title "AstrBot-Iris Latest (v${CORE_VER})" --notes "$NOTES"
           fi

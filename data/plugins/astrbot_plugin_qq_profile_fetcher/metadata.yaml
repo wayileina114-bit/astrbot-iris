@@ -3,4 +3,4 @@ desc: QQ资料与高清头像获取插件，提供中文指令与大模型LLM函
 help: 发送 /查资料 [QQ/@用户] 查看详细资料与名片，发送 /查头像 [QQ/@用户] 获取高清头像
 version: v1.0.0
 author: Gemini
-repo: https://github.com/AstrBotDevs/AstrBot
+repo: https://github.com/wayileina114-bit/astrbot-iris

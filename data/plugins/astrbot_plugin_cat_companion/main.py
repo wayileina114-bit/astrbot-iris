@@ -1215,23 +1215,39 @@ class CompanionPageApi(DeskMriApiMixin):
 
     async def memory_diaries(self):
         """Read retained diary metadata through original local authentication."""
+        headers = {"Cache-Control": "no-store"}
+        if not request.username:
+            return json_response(
+                {"state": "unauthenticated"}, status_code=401, headers=headers
+            )
         services = getattr(self.plugin, "services", None)
         if services is None or not services.hooks or not services.hooks.active:
-            return json_response({"state": "unavailable"}, status_code=409)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
         try:
             result = await read_panel_diaries(self.plugin.context.sources.database)
         except (ValueError, RuntimeError, OSError):
-            return json_response({"state": "unavailable"}, status_code=409)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
         if (
             self.plugin.services is not services
             or not services.hooks
             or not services.hooks.active
         ):
-            return json_response({"state": "unavailable"}, status_code=409)
-        return json_response(result)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
+        return json_response(result, headers=headers)
 
     async def memory_diary_detail(self):
         """Read a displayed exact diary revision without accepting a local path."""
+        headers = {"Cache-Control": "no-store"}
+        if not request.username:
+            return json_response(
+                {"state": "unauthenticated"}, status_code=401, headers=headers
+            )
         identity = request.query.get("entry_id", "")
         version = request.query.get("expected_revision", "")
         if (
@@ -1240,10 +1256,14 @@ class CompanionPageApi(DeskMriApiMixin):
             or not version.isdigit()
             or int(version) < 1
         ):
-            return json_response({"state": "invalid_request"}, status_code=400)
+            return json_response(
+                {"state": "invalid_request"}, status_code=400, headers=headers
+            )
         services = getattr(self.plugin, "services", None)
         if services is None or not services.hooks or not services.hooks.active:
-            return json_response({"state": "unavailable"}, status_code=409)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
         try:
             result = await read_panel_diary(
                 self.plugin.context.sources.database,
@@ -1251,15 +1271,21 @@ class CompanionPageApi(DeskMriApiMixin):
                 expected_revision=int(version),
             )
         except (ValueError, RuntimeError, OSError):
-            return json_response({"state": "unavailable"}, status_code=409)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
         if (
             self.plugin.services is not services
             or not services.hooks
             or not services.hooks.active
         ):
-            return json_response({"state": "unavailable"}, status_code=409)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
         return json_response(
-            result, status_code=200 if result["state"] == "available" else 409
+            result,
+            status_code=200 if result["state"] == "available" else 409,
+            headers=headers,
         )
 
     async def memory_diary_title(self):
@@ -1667,22 +1693,38 @@ class CompanionPageApi(DeskMriApiMixin):
 
     async def meme_libraries(self):
         """Return local installed libraries without resolving accounts or models."""
+        headers = {"Cache-Control": "no-store"}
+        if not request.username:
+            return json_response(
+                {"state": "unauthenticated"}, status_code=401, headers=headers
+            )
         owner = self.plugin.memes
         if owner is None:
-            return json_response({"state": "unavailable"}, status_code=409)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
         try:
             result = await owner.jobs.libraries()
         except (ValueError, RuntimeError, OSError):
-            return json_response({"state": "unavailable"}, status_code=409)
-        return json_response(result)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
+        return json_response(result, headers=headers)
 
     async def meme_job_status(self):
         """Read an actual durable handle through the existing authenticated route."""
+        headers = {"Cache-Control": "no-store"}
+        if not request.username:
+            return json_response(
+                {"state": "unauthenticated"}, status_code=401, headers=headers
+            )
         owner = self.plugin.memes
         if owner is None:
-            return json_response({"state": "unavailable"}, status_code=409)
+            return json_response(
+                {"state": "unavailable"}, status_code=409, headers=headers
+            )
         result = await owner.jobs.status(request.query.get("id"))
-        return json_response(result)
+        return json_response(result, headers=headers)
 
     async def meme_entries(self):
         """Inspect only the chosen installed library under original authentication."""

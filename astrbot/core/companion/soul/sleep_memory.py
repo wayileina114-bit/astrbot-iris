@@ -11,8 +11,9 @@ import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime
+from datetime import datetime, tzinfo
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .aesthetic_ledger import sanitize_tags
 from .store import SoulStateStore
@@ -39,8 +40,26 @@ def scope_domain_hash(domain: str | None) -> str:
     return hashlib.sha256(str(domain).encode("utf-8")).hexdigest()[:24]
 
 
-def day_key(now_ts: float | None = None) -> str:
-    return datetime.fromtimestamp(time.time() if now_ts is None else now_ts).astimezone().date().isoformat()
+def _resolve_tz(tz: tzinfo | str | None) -> tzinfo | None:
+    if isinstance(tz, tzinfo):
+        return tz
+    if isinstance(tz, str):
+        name = tz.strip()
+        if not name:
+            return None
+        try:
+            return ZoneInfo(name)
+        except (ValueError, ZoneInfoNotFoundError):
+            return None
+    return None
+
+
+def day_key(now_ts: float | None = None, *, tz: tzinfo | str | None = None) -> str:
+    ts = time.time() if now_ts is None else now_ts
+    resolved = _resolve_tz(tz)
+    if resolved is not None:
+        return datetime.fromtimestamp(ts, resolved).date().isoformat()
+    return datetime.fromtimestamp(ts).astimezone().date().isoformat()
 
 
 def _atmosphere_text(values: list[float]) -> str:
@@ -106,11 +125,17 @@ def _attach_dream_reality_meta(dream: Mapping | None) -> dict | None:
 
 class SleepMemoryEngine:
     def __init__(
-        self, store: SoulStateStore, *, validate_dreams=None, desk_authority=None
+        self,
+        store: SoulStateStore,
+        *,
+        validate_dreams=None,
+        desk_authority=None,
+        tz: tzinfo | str | None = None,
     ):
         self.store = store
         self._validate_dreams = validate_dreams
         self._desk_authority = desk_authority
+        self._tz = tz
         self._dream_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
 
     def _dream_lock(self, persona_id: str, domain_hash: str, today: str) -> asyncio.Lock:
@@ -195,9 +220,19 @@ class SleepMemoryEngine:
             persona_id, scope_domain_hash(domain), viewer_scope=viewer_scope, now=now,
         )
 
-    async def compile_memory_digest(self, *, persona_id: str, domain: str | None = None, records: list[Mapping], scope_tag: str | None = None, now_ts: float | None = None) -> dict | None:
+    async def compile_memory_digest(
+        self,
+        *,
+        persona_id: str,
+        domain: str | None = None,
+        records: list[Mapping],
+        scope_tag: str | None = None,
+        now_ts: float | None = None,
+        tz: tzinfo | str | None = None,
+    ) -> dict | None:
         now = time.time() if now_ts is None else now_ts
-        today = day_key(now)
+        effective_tz = self._tz if tz is None else tz
+        today = day_key(now, tz=effective_tz)
         scope = scope_tag or ("owner_private" if not domain or domain == "life" else "public_group")
         if scope not in {"owner_private", "public_life", "public_group"}:
             raise ValueError("Unsupported digest scope")
@@ -327,17 +362,19 @@ class SleepMemoryEngine:
         scope_tag: str | None = None, now_ts: float | None = None,
         synthesizer: DreamGenerator | None = None, dream_generator: DreamGenerator | None = None,
         persistence_callback: Callable[[dict], Awaitable] | None = None,
-        continuity_members: Mapping[str, list] | None = None, **_,
+        continuity_members: Mapping[str, list] | None = None,
+        tz: tzinfo | str | None = None, **_,
     ) -> dict:
         now = time.time() if now_ts is None else now_ts
+        effective_tz = self._tz if tz is None else tz
         scope = scope_tag or ("owner_private" if not domain or domain == "life" else "public_group")
         domain_hash = scope_domain_hash(domain)
-        today = day_key(now)
+        today = day_key(now, tz=effective_tz)
         async with self._dream_lock(persona_id, domain_hash, today):
             valid = await self.get_frozen_digest(persona_id=persona_id, domain=domain, viewer_scope=scope, now_ts=now)
-            if valid and day_key(valid["built_at"]) == today:
+            if valid and day_key(valid["built_at"], tz=effective_tz) == today:
                 return {"state": "cached", **valid}
-            compiled = await self.compile_memory_digest(persona_id=persona_id, domain=domain, records=records or [], scope_tag=scope, now_ts=now)
+            compiled = await self.compile_memory_digest(persona_id=persona_id, domain=domain, records=records or [], scope_tag=scope, now_ts=now, tz=effective_tz)
             if compiled is None:
                 return {"state": "empty"}
             id_prefix = self._dream_id_prefix(persona_id, domain, compiled)
@@ -367,7 +404,7 @@ class SleepMemoryEngine:
                 dream = await self.rem_dream_alchemy(
                     persona_id=persona_id, records=records or [], digest=compiled,
                     domain=domain, dream_generator=dream_generator or synthesizer, now_ts=now,
-                    strict=dream_generator is not None,
+                    strict=dream_generator is not None, tz=effective_tz,
                 )
 
             packed_atmo = dict(compiled["atmosphere_summary"])
@@ -417,9 +454,11 @@ class SleepMemoryEngine:
         now_ts: float | None = None,
         extra_continuity_keys: list[str] | tuple[str, ...] = (),
         continuity_members: Mapping[str, list] | None = None,
+        tz: tzinfo | str | None = None,
     ) -> dict | None:
         """Recompile and store only the digest text without generating any dream."""
         now = time.time() if now_ts is None else now_ts
+        effective_tz = self._tz if tz is None else tz
         scope = scope_tag or ("owner_private" if not domain or domain == "life" else "public_group")
         domain_hash = scope_domain_hash(domain)
         compiled = await self.compile_memory_digest(
@@ -428,6 +467,7 @@ class SleepMemoryEngine:
             records=records or [],
             scope_tag=scope,
             now_ts=now,
+            tz=effective_tz,
         )
         if compiled is None:
             await self.store.delete_sleep_digest(persona_id, domain_hash, viewer_scope=scope)
@@ -596,13 +636,23 @@ class SleepMemoryEngine:
         except (OSError, sqlite3.Error, ValueError) as exc:
             logger.debug("Dream LifeFact or Impulse unavailable (%s)", type(exc).__name__)
 
-    async def dream_now(self, *, persona_id: str, domain: str | None = None, records: list[Mapping], dream_generator: DreamGenerator | None = None, now_ts: float | None = None) -> dict | None:
+    async def dream_now(
+        self,
+        *,
+        persona_id: str,
+        domain: str | None = None,
+        records: list[Mapping],
+        dream_generator: DreamGenerator | None = None,
+        now_ts: float | None = None,
+        tz: tzinfo | str | None = None,
+    ) -> dict | None:
         now = time.time() if now_ts is None else now_ts
+        effective_tz = self._tz if tz is None else tz
         domain_hash = scope_domain_hash(domain)
-        today = day_key(now)
+        today = day_key(now, tz=effective_tz)
         async with self._dream_lock(persona_id, domain_hash, today):
             compiled = await self.compile_memory_digest(
-                persona_id=persona_id, domain=domain, records=records, scope_tag="owner_private", now_ts=now,
+                persona_id=persona_id, domain=domain, records=records, scope_tag="owner_private", now_ts=now, tz=effective_tz,
             )
             if compiled is None or compiled["scope_tag"] != "owner_private":
                 return None
@@ -626,7 +676,7 @@ class SleepMemoryEngine:
                 return existing
             dream = await self.rem_dream_alchemy(
                 persona_id=persona_id, domain=domain, records=records, digest=compiled,
-                dream_generator=dream_generator, manual=True, now_ts=now,
+                dream_generator=dream_generator, manual=True, now_ts=now, tz=effective_tz,
             )
             if dream is None:
                 return None
@@ -650,18 +700,21 @@ class SleepMemoryEngine:
         generated: str | Mapping | None = None, dream_generator: DreamGenerator | None = None,
         dream_id: str | None = None, now_ts: float | None = None, strict: bool = True,
         domain: str | None = None, manual: bool = False,
+        tz: tzinfo | str | None = None,
     ) -> dict | None:
         now = time.time() if now_ts is None else now_ts
+        effective_tz = self._tz if tz is None else tz
+        today = day_key(now, tz=effective_tz)
         if digest is None:
             digest = await self.compile_memory_digest(
-                persona_id=persona_id, domain=domain, records=records, scope_tag="owner_private", now_ts=now,
+                persona_id=persona_id, domain=domain, records=records, scope_tag="owner_private", now_ts=now, tz=effective_tz,
             )
         if digest is None or digest["scope_tag"] != "owner_private":
             return None
         domain_hash = digest["domain_hash"] if domain and domain != "life" else None
         id_prefix = f"rem:{domain_hash}:" if domain_hash else f"{persona_id}:"
         if dream_id is None:
-            dream_id = f"{id_prefix}{day_key(now)}"
+            dream_id = f"{id_prefix}{today}"
             if manual:
                 dream_id += f":{uuid4().hex}"
         dependencies = list(digest["memory_ids"])
@@ -732,7 +785,7 @@ class SleepMemoryEngine:
             dependencies = list(dict.fromkeys(dependencies))[:_MAX_DREAM_SOURCE_MEMORY_IDS]
             for row in prior:
                 if (
-                    row.get("day_key") == day_key(now)
+                    row.get("day_key") == today
                     and 0 <= now - row["created_at"] <= _DREAM_DEDUPE_WINDOW_S
                     and row.get("source_memory_ids") == dependencies
                 ):
@@ -750,7 +803,7 @@ class SleepMemoryEngine:
         dream = {
             "dream_id": dream_id,
             "persona_id": persona_id,
-            "day_key": day_key(now),
+            "day_key": today,
             "title": title,
             "narrative": narrative,
             "atmosphere_tags": list(atmosphere),

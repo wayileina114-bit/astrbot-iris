@@ -1,3 +1,10 @@
+> **Derivative Distribution Notice (AstrBot-Iris)**
+> This repository is **AstrBot-Iris**, a free, open-source derivative distribution modified from upstream [AstrBot](https://github.com/AstrBotDevs/AstrBot) (AGPL-3.0). It is not an official AstrBot branch.
+> Corresponding source code: <https://github.com/wayileina114-bit/astrbot-iris> | Changelog: [`CHANGELOG.md`](./CHANGELOG.md) | Third-Party Notices: [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+> The original upstream AstrBot AGPL and anti-scam notice is preserved verbatim below.
+
+---
+
 ## Welcome to AstrBot
 
 🌟 Thank you for using AstrBot!

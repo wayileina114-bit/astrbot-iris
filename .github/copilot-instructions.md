@@ -1,62 +1,47 @@
-# AstrBot Development Instructions
+# AstrBot-Iris Development Instructions
 
-AstrBot is a multi-platform LLM chatbot and development framework written in Python with a Vue.js dashboard. It supports multiple messaging platforms (QQ, Telegram, Discord, etc.) and various LLM providers (OpenAI, Anthropic, Google Gemini, etc.).
+**AstrBot-Iris** is a personal-oriented distribution deeply customized on top of upstream [AstrBot](https://github.com/AstrBotDevs/AstrBot) (`v4.29.4`, AGPL-3.0). It bundles source-bound companion memory and affect engines (`astrbot/core/companion/`), a themed Vue 3 dashboard (`dashboard/`), a dual-view companion frontend (`companion-ui/`), unified design tokens (`design/tokens.json`), and three bundled plugins (`astrbot_plugin_cat_companion`, `astrbot_plugin_qq_profile_fetcher`, `astrbot_plugin_angel_eye`).
 
-Follow AGENTS.md for environment scope. The setup and launch commands below apply only to independent development copies.
+## Branch & Distribution Model
 
-## Working Effectively
+- **`main`**: Source code branch. Automated builds run via `.github/workflows/release-dist.yml` (prebuilt bundle to `release` branch & GitHub Releases) and `.github/workflows/pages.yml` (`site/` GitHub Pages showcase).
+- **`release`**: Ready-to-run branch containing prebuilt `astrbot/dashboard/dist/`. End users clone `release` and update via `update.ps1` / `update.sh` (without needing Node.js or pnpm).
 
-### Bootstrap and Install Dependencies
-- **Python 3.12+ required** - Check `.python-version` file
-- Install UV package manager: `pip install uv`
-- Install project dependencies: `uv sync` -- takes 6-7 minutes. NEVER CANCEL. Set timeout to 10+ minutes.
-- Create required directories: `mkdir -p data/plugins data/config data/temp`
+## Local Development & Verification Commands
 
-### Running the Application
-- Run main application: `uv run main.py` -- starts in ~3 seconds
-- Application creates WebUI on http://localhost:6185 (default credentials: `astrbot`/`astrbot`)
+### Python Backend
+- **Python 3.12+ required** (see `.python-version` and `pyproject.toml`).
+- Check code style and formatting:
+  - `ruff check .` (or scoped to modified files)
+  - `ruff format --check .`
+- Run focused regression tests isolated from live `data/` (never read/write a user's live `data/cmd_config.json` or `data/data_v4.db`):
+  - `python -m pytest <path-to-test-file>`
+- Optional C/C++ acceleration modules (`astrbot/core/companion/_vector_math.c`, `_iris_vector.cpp`, `_iris_recall.cpp`) are compiled manually via `scripts/build_companion_vector_math.py`. Runtime automatically falls back to pure Python when extensions are absent.
 
-### Dashboard Build (Vue.js/Node.js)
-- **Prerequisites**: Use the Node.js and pnpm versions in .github/workflows/dashboard_ci.yml
-- Navigate to dashboard: `cd dashboard`
-- Install dashboard dependencies: `pnpm install --frozen-lockfile` -- takes 2-3 minutes. NEVER CANCEL. Set timeout to 5+ minutes.
-- Build dashboard: `pnpm run build` -- takes 25-30 seconds. NEVER CANCEL.
-- Dashboard creates optimized production build in `dashboard/dist/`
+### Design Tokens
+- Whenever `design/tokens.json` or generated theme outputs change, run:
+  - `node design/sync-tokens.mjs --check`
 
-### Testing
-- Use focused regression tests for changed behavior, isolated from production data.
+### Dashboard (`dashboard/`)
+- Use Node.js 24+ and pnpm 10+ (CI uses Node.js `24.13.0` and pnpm `10.28.2`).
+- Build command:
+  ```bash
+  cd dashboard
+  pnpm install --frozen-lockfile
+  pnpm run build
+  ```
 
-### Code Quality and Linting
-- Use the project Ruff environment without changing dependencies during checks.
-- Check code style: `uv run ruff check .` -- takes <1 second
-- Check formatting: `uv run ruff format --check .` -- takes <1 second
-- Fix formatting: `uv run ruff format .`
-- **ALWAYS** run `uv run ruff check .` and `uv run ruff format --check .` before committing changes
+### Companion UI (`companion-ui/`)
+- Reuses `dashboard/node_modules` (do **not** install duplicate packages inside `companion-ui/`).
+- Build and deploy both targets (`companion` and `模型分工`):
+  ```bash
+  COMPANION_UI_DEPLOY=1 node companion-ui/build.mjs
+  ```
 
-### Plugin Development
-- Plugins load from `astrbot/builtin_stars/` (built-in) and `data/plugins/` (user-installed)
-- Plugin system supports function tools and message handlers
-- Key plugins: python_interpreter, web_searcher, astrbot, reminder, session_controller
+## Documentation & Compliance Rules
 
-### Common Issues and Workarounds
-- **Dashboard download fails**: Known issue with "division by zero" error - application still works
-- **Import errors in tests**: Ensure `uv run` is used to run tests in proper environment
-- **Build timeouts**: Always set appropriate timeouts (10+ minutes for uv sync, 5+ minutes for pnpm install --frozen-lockfile)
-
-## CI/CD Integration
-- GitHub Actions workflows in `.github/workflows/`
-- Docker builds supported via `Dockerfile`
-- Pre-commit hooks enforce ruff formatting and linting
-
-## Docker Support
-- Primary deployment method: `docker run soulter/astrbot:latest`
-- Compose file available: `compose.yml`
-- Exposes ports: 6185 (WebUI), 6195 (WeChat), 6199 (QQ), etc.
-- Volume mount required: `./data:/AstrBot/data`
-
-## Multi-language Support
-- Documentation in Chinese (README.md), English (README_en.md), Japanese (README_ja.md)
-- UI supports internationalization
-- Default language is Chinese
-
-Remember: This is a production chatbot framework with real users. Always test thoroughly and ensure changes don't break existing functionality.
+- Primary docs are bilingual: `README.md` (Simplified Chinese) and `README.en.md` (English).
+- Iris customization history goes in root `CHANGELOG.md`; upstream history remains in `changelogs/`.
+- Keep `THIRD_PARTY_NOTICES.md` accurate and never delete or alter root `LICENSE`, `dashboard/LICENSE`, or plugin `LICENSE` files.
+- Comply with **AGPL-3.0 §5(a)** (document modifications and dates on modified upstream files) and **§13** (keep corresponding source link `https://github.com/wayileina114-bit/astrbot-iris` accessible in `dashboard/src/views/AboutPage.vue`).
+- **Privacy**: Never commit real QQ/group IDs, API keys, tokens, private chat logs, or local absolute drive paths (use synthetic placeholders in tests and relative paths such as `data/data_v4.db` in scripts).

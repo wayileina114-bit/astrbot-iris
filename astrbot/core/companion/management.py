@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections import defaultdict
 
-from sqlalchemy import func, literal, select, text, union_all
+from sqlalchemy import func, literal, select, text, tuple_, union_all
 from sqlalchemy.exc import DatabaseError, OperationalError, SQLAlchemyError
 
 from astrbot.core.db.po import (
@@ -15,6 +15,8 @@ from astrbot.core.db.po import (
     CompanionVectorJob,
     ExternalActionJob,
     ExternalVisualJob,
+    HistorySummaryChunk,
+    HistorySummaryPart,
     PlatformSession,
     SourceAudioJob,
     SourceHead,
@@ -36,7 +38,28 @@ _UNKNOWN_MODELS = {
     "vector": CompanionVectorJob,
     "visual": ExternalVisualJob,
     "audio": SourceAudioJob,
+    "summary_part": HistorySummaryPart,
+    "summary_chunk": HistorySummaryChunk,
 }
+_BLOCKING_SUMMARY_STATES = ("unknown", "blocked", "incomplete")
+_BLOCKING_STATES_BY_FAMILY = {
+    "summary_part": _BLOCKING_SUMMARY_STATES,
+    "summary_chunk": _BLOCKING_SUMMARY_STATES,
+}
+
+
+def _chunked(items, size: int = 400):
+    seq = list(items)
+    for start in range(0, len(seq), size):
+        yield seq[start : start + size]
+
+
+def _job_key(family: str, job) -> str:
+    if family == "effect":
+        return job.job_id
+    if family in {"summary_part", "summary_chunk"}:
+        return job.part_id
+    return job.identity
 
 
 def action_review_revision(family: str, job, *, state: str | None = None) -> str:
@@ -45,7 +68,7 @@ def action_review_revision(family: str, job, *, state: str | None = None) -> str
         json.dumps(
             [
                 family,
-                job.job_id if family == "effect" else job.identity,
+                _job_key(family, job),
                 job.state if state is None else state,
                 getattr(job, "updated_at", None),
                 getattr(job, "claim_token", None),
@@ -55,8 +78,14 @@ def action_review_revision(family: str, job, *, state: str | None = None) -> str
 
 
 def is_safe_repairable_compute_job(family: str, job) -> bool:
-    """Return whether an unknown job is eligible for a local reset."""
-    if getattr(job, "state", None) != "unknown":
+    """Return whether an unknown or blocked job is eligible for a local reset."""
+    state = getattr(job, "state", None)
+    if family in {"summary_part", "summary_chunk"}:
+        return (
+            state in _BLOCKING_SUMMARY_STATES
+            and getattr(job, "result", None) is None
+        )
+    if state != "unknown":
         return False
     if family == "effect":
         return getattr(job, "namespace", None) in _SAFE_REPAIRABLE_COMPUTE_NAMESPACES
@@ -118,6 +147,84 @@ async def effect_source_head_state(session, job, *, heads=None) -> str:
     return state
 
 
+async def reset_unknown_compute_job(
+    database,
+    family: str,
+    *,
+    domain: str,
+    job_id: str,
+    expected_revision: str | None = None,
+    summary_owner=None,
+    vector_owner=None,
+    reset_blocked_chunks: bool = True,
+) -> dict:
+    """Explicitly reset one unknown or blocked compute/summary job to not_submitted."""
+    model = _UNKNOWN_MODELS.get(family)
+    if model is None:
+        raise ValueError(f"Unsupported job family: {family}")
+    now = time.time()
+    reset_chunk_ids: list[str] = []
+    async with database.get_db() as session:
+        await session.execute(text("BEGIN IMMEDIATE"))
+        job = await session.get(model, (domain, job_id))
+        if job is None:
+            return {"state": "not_found", "family": family}
+        if (
+            expected_revision is not None
+            and action_review_revision(family, job) != expected_revision
+        ):
+            return {"state": "stale", "family": family}
+        if not is_safe_repairable_compute_job(family, job):
+            return {"state": "not_repairable", "family": family}
+        job.state = "not_submitted"
+        job.updated_at = now
+        if family == "summary_part" and reset_blocked_chunks and job.chunk_ids:
+            try:
+                chunk_ids = json.loads(job.chunk_ids)
+            except (TypeError, ValueError):
+                chunk_ids = []
+            if isinstance(chunk_ids, list) and chunk_ids:
+                for batch in _chunked(chunk_ids, 400):
+                    chunks = (
+                        (
+                            await session.execute(
+                                select(HistorySummaryChunk).where(
+                                    HistorySummaryChunk.domain == domain,
+                                    HistorySummaryChunk.part_id.in_(batch),
+                                    HistorySummaryChunk.state.in_(
+                                        _BLOCKING_SUMMARY_STATES
+                                    ),
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    for chunk in chunks:
+                        if is_safe_repairable_compute_job("summary_chunk", chunk):
+                            chunk.state = "not_submitted"
+                            chunk.updated_at = now
+                            reset_chunk_ids.append(chunk.part_id)
+        await session.commit()
+    if family in {"summary_part", "summary_chunk"} and summary_owner is not None:
+        reset_fn = getattr(summary_owner, "reset_retry_state", None)
+        if callable(reset_fn):
+            reset_fn(domain, job_id)
+            for chunk_id in reset_chunk_ids:
+                reset_fn(domain, chunk_id)
+    elif family == "vector" and vector_owner is not None:
+        reset_fn = getattr(vector_owner, "reset_retry_state", None)
+        if callable(reset_fn):
+            reset_fn(domain, job_id)
+    return {
+        "state": "reset",
+        "family": family,
+        "domain": domain,
+        "job_id": job_id,
+        "reset_chunks": len(reset_chunk_ids),
+    }
+
+
 def _parse_domain_window(domain: str, platform_id: str, account: str):
     """Extract (window, message_type, target_id, scope) from a Companion domain key."""
     try:
@@ -128,7 +235,8 @@ def _parse_domain_window(domain: str, platform_id: str, account: str):
         return None
     family, instance, bot, _persona, message_type, target_id = parts
     if (
-        family != "aiocqhttp"
+        not isinstance(family, str)
+        or not family.strip()
         or instance != platform_id
         or bot != account
         or message_type not in _VALID_MESSAGE_TYPES
@@ -154,7 +262,8 @@ def _parse_scope_window(scope: str, platform_id: str, account: str):
         return None
     family, instance, bot, message_type, target_id = parts
     if (
-        family != "aiocqhttp"
+        not isinstance(family, str)
+        or not family.strip()
         or instance != platform_id
         or bot != account
         or message_type not in _VALID_MESSAGE_TYPES
@@ -255,56 +364,73 @@ async def list_authorized_windows(
                     },
                 )
 
-        source_rows = (
-            await session.execute(
-                select(SourceHead.scope, SourceHead.source_id).where(SourceHead.allowed)
-            )
-        ).all()
-        for scope, source_id in source_rows:
-            allowed_sources.add((scope, source_id))
-
-        effect_heads = {}
+        pending_jobs: list[tuple[str, object, str, str, str, str]] = []
+        needed_sources: set[tuple[str, str]] = set()
         for family, model in models.items():
+            blocking_states = _BLOCKING_STATES_BY_FAMILY.get(family, ("unknown",))
             jobs = (
-                await session.scalars(select(model).where(model.state == "unknown"))
+                await session.scalars(
+                    select(model).where(model.state.in_(blocking_states))
+                )
             ).all()
             for job in jobs:
                 parsed = _parse_domain_window(job.domain, platform_id, account)
                 if parsed is None:
                     continue
                 window, message_type, target_id, scope_key = parsed
-                if family == "effect":
-                    source_state = await effect_source_head_state(
-                        session, job, heads=effect_heads
-                    )
-                    if source_state != "available" and not (
-                        source_state == "withdrawn"
-                        and is_safe_repairable_compute_job(family, job)
-                    ):
-                        continue
-                elif hasattr(job, "source_id") and job.source_id:
-                    if (scope_key, job.source_id) not in allowed_sources:
-                        continue
-                entry = windows.setdefault(
-                    window,
-                    {
-                        "window": window,
-                        "platform_id": platform_id,
-                        "message_type": message_type,
-                        "target_id": target_id,
-                        "label": _window_label(
-                            message_type,
-                            target_id,
-                            session_names.get(target_id, ""),
-                        ),
-                        "unknown_count": 0,
-                        "unreviewed_count": 0,
-                    },
+                pending_jobs.append(
+                    (family, job, window, message_type, target_id, scope_key)
                 )
-                entry["unknown_count"] += 1
-                revision = action_review_revision(family, job)
-                if revision not in reviewed_by_domain.get(job.domain, ()):
-                    entry["unreviewed_count"] += 1
+                if family != "effect" and hasattr(job, "source_id") and job.source_id:
+                    needed_sources.add((scope_key, job.source_id))
+
+        if needed_sources:
+            for batch in _chunked(needed_sources, 400):
+                source_rows = (
+                    await session.execute(
+                        select(SourceHead.scope, SourceHead.source_id).where(
+                            SourceHead.allowed,
+                            tuple_(SourceHead.scope, SourceHead.source_id).in_(batch),
+                        )
+                    )
+                ).all()
+                for scope, source_id in source_rows:
+                    allowed_sources.add((scope, source_id))
+
+        effect_heads = {}
+        for family, job, window, message_type, target_id, scope_key in pending_jobs:
+            if family == "effect":
+                source_state = await effect_source_head_state(
+                    session, job, heads=effect_heads
+                )
+                if source_state != "available" and not (
+                    source_state == "withdrawn"
+                    and is_safe_repairable_compute_job(family, job)
+                ):
+                    continue
+            elif hasattr(job, "source_id") and job.source_id:
+                if (scope_key, job.source_id) not in allowed_sources:
+                    continue
+            entry = windows.setdefault(
+                window,
+                {
+                    "window": window,
+                    "platform_id": platform_id,
+                    "message_type": message_type,
+                    "target_id": target_id,
+                    "label": _window_label(
+                        message_type,
+                        target_id,
+                        session_names.get(target_id, ""),
+                    ),
+                    "unknown_count": 0,
+                    "unreviewed_count": 0,
+                },
+            )
+            entry["unknown_count"] += 1
+            revision = action_review_revision(family, job)
+            if revision not in reviewed_by_domain.get(job.domain, ()):
+                entry["unreviewed_count"] += 1
 
     items = list(windows.values())
     if only_unknown:
@@ -357,6 +483,8 @@ async def read_companion_status(
             "visual_jobs": {},
             "audio_jobs": {},
             "action_jobs": {},
+            "summary_part_jobs": {},
+            "summary_chunk_jobs": {},
             "source_records": {"available": 0, "withdrawn": 0, "conflicted": 0},
         }
         if projection != "health"
@@ -390,6 +518,8 @@ async def read_companion_status(
                     (ExternalVisualJob, "visual_jobs"),
                     (SourceAudioJob, "audio_jobs"),
                     (ExternalActionJob, "action_jobs"),
+                    (HistorySummaryPart, "summary_part_jobs"),
+                    (HistorySummaryChunk, "summary_chunk_jobs"),
                 )
             ]
             records = await session.execute(

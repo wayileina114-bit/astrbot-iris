@@ -3,7 +3,7 @@
 WORKTREE_DIR ?= ../astrbot_worktree
 BRANCH ?= $(word 2,$(MAKECMDGOALS))
 BASE ?= $(word 3,$(MAKECMDGOALS))
-BASE ?= master
+BASE ?= main
 
 worktree:
 	@echo "Usage:"

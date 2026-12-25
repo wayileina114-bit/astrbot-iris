@@ -20,8 +20,117 @@ from astrbot.core.provider.sources.request_retry import (
     _is_retryable_provider_request_error,
 )
 
+from .authority import _scope_from_domain
 from .consolidation import _is_timeout_error
 from .settings import capability_enabled, configured_flag, memory_scope_enabled
+
+try:
+    from astrbot.core.provider.rate_limit_registry import (
+        get_rate_limit_registry,
+        is_rate_limit_exception,
+        is_rate_limit_text,
+    )
+except ImportError:
+
+    class _NoopRateLimitRegistry:
+        def mark_rate_limited(
+            self, provider_id, cooldown_s=None, retry_after_s=None, exc=None
+        ) -> float:
+            return 0.0
+
+        def is_cooling_down(self, provider_id) -> bool:
+            return False
+
+        def cooldown_remaining(self, provider_id) -> float:
+            return 0.0
+
+        def cooldown_until(self, provider_id) -> float:
+            return 0.0
+
+        def earliest_ready_provider(self, provider_ids):
+            return provider_ids[0] if provider_ids else None
+
+        def clear(self, provider_id=None) -> None:
+            return None
+
+    _NOOP_RATE_LIMIT_REGISTRY = _NoopRateLimitRegistry()
+
+    def get_rate_limit_registry():
+        return _NOOP_RATE_LIMIT_REGISTRY
+
+    def is_rate_limit_text(text) -> bool:
+        if not isinstance(text, str) or not text:
+            return False
+        lower = text.lower()
+        return (
+            "429" in lower
+            or "rate limit" in lower
+            or "rate_limit" in lower
+            or "ratelimit" in lower
+            or "resource_exhausted" in lower
+            or "resourceexhausted" in lower
+            or "too many requests" in lower
+            or "quota exceeded" in lower
+        )
+
+    def is_rate_limit_exception(exc) -> bool:
+        if exc is None:
+            return False
+        seen = set()
+        current = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            for attr in ("status_code", "status", "code"):
+                if getattr(current, attr, None) == 429:
+                    return True
+            response = getattr(current, "response", None)
+            if response is not None and getattr(response, "status_code", None) == 429:
+                return True
+            name = type(current).__name__.lower()
+            message = str(current).lower()
+            if (
+                "ratelimit" in name
+                or "resourceexhausted" in name
+                or is_rate_limit_text(message)
+            ):
+                return True
+            current = getattr(current, "__cause__", None) or getattr(
+                current, "__context__", None
+            )
+        return False
+
+
+class _RateLimitResponseError(RuntimeError):
+    """Raised when a fallback provider returns LLMResponse(role='err') with 429."""
+
+    status_code = 429
+
+
+_UNKNOWN_PROVIDER_RATE_LIMIT_COOLDOWN_S = 30.0
+
+
+def _is_rate_limit_result(result: Mapping | None) -> bool:
+    """Return True when a consolidation/diary outcome represents a provider 429."""
+    if not isinstance(result, Mapping):
+        return False
+    if result.get("state") == "rate_limited" or result.get("rate_limited"):
+        return True
+    tokens = [str(result.get("error_type") or "")]
+    errors = result.get("errors")
+    if isinstance(errors, (list, tuple)):
+        tokens.extend(str(item) for item in errors)
+    for token in tokens:
+        lower = token.lower()
+        if (
+            "ratelimit" in lower
+            or "rate_limit" in lower
+            or "rate limit" in lower
+            or "resourceexhausted" in lower
+            or "resource_exhausted" in lower
+            or "429" in lower
+        ):
+            return True
+    return False
 
 
 def build_domain_event(context, domain: str) -> AstrMessageEvent:
@@ -202,6 +311,9 @@ class HostConsolidationSchedule:
         scope_fn = getattr(sources, "_scope", None)
         if not callable(scope_fn):
             return False
+        target_scope = _scope_from_domain(domain)
+        if target_scope is None:
+            return False
         try:
             from astrbot.core.pipeline.process_stage.follow_up import (
                 _ACTIVE_AGENT_RUNNERS,
@@ -217,11 +329,89 @@ class HostConsolidationSchedule:
             if event is None:
                 continue
             try:
-                if scope_fn(event) == domain:
+                if scope_fn(event) == target_scope:
                     return True
             except Exception:
                 continue
         return False
+
+    async def _resolve_domain_provider_ids(self, event) -> list[str]:
+        consolidator = getattr(getattr(self.context, "companion", None), "consolidator", None)
+        resolver = getattr(consolidator, "_resolve_provider_ids", None)
+        if not callable(resolver):
+            return []
+        try:
+            resolved = await resolver(event)
+        except Exception:
+            return []
+        if not isinstance(resolved, (list, tuple)):
+            return []
+        return [str(pid) for pid in resolved if isinstance(pid, str) and pid]
+
+    def _build_fallback_llm_call(
+        self, event, provider_ids: list[str], cfg: dict, registry
+    ):
+        llm_generate = getattr(self.context, "llm_generate", None)
+        if not callable(llm_generate):
+            return None
+        ready_ids = [pid for pid in provider_ids if not registry.is_cooling_down(pid)]
+        if not ready_ids:
+            return None
+
+        async def _call(system_prompt: str, user_prompt: str) -> str:
+            last_exc = None
+            for pid in ready_ids:
+                if registry.is_cooling_down(pid):
+                    continue
+                try:
+                    response = await llm_generate(
+                        chat_provider_id=pid,
+                        umo=event.unified_msg_origin,
+                        contexts=[],
+                        system_prompt=system_prompt,
+                        prompt=user_prompt,
+                        stream=False,
+                        request_max_retries=1,
+                        request_timeout=cfg["provider_timeout_seconds"],
+                    )
+                    if getattr(response, "role", None) == "err":
+                        err_text = str(getattr(response, "completion_text", "") or "")
+                        finish_reason = str(
+                            getattr(response, "finish_reason", "") or ""
+                        ).lower()
+                        if finish_reason == "rate_limited" or is_rate_limit_text(
+                            err_text
+                        ):
+                            err = _RateLimitResponseError(
+                                err_text or f"Provider {pid} returned 429"
+                            )
+                            registry.mark_rate_limited(pid, exc=err)
+                            last_exc = err
+                            continue
+                        raise RuntimeError(
+                            err_text or f"Fallback provider {pid} returned error response"
+                        )
+                    return getattr(response, "completion_text", "") or ""
+                except Exception as exc:
+                    last_exc = exc
+                    if is_rate_limit_exception(exc):
+                        registry.mark_rate_limited(pid, exc=exc)
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
+            raise RuntimeError("All fallback consolidation providers are cooling down")
+
+        return _call
+
+    @staticmethod
+    def _min_cooldown_remaining(provider_ids: list[str], registry) -> float:
+        remaining = [
+            float(registry.cooldown_remaining(pid))
+            for pid in provider_ids
+            if registry.is_cooling_down(pid)
+        ]
+        return min(remaining) if remaining else 0.0
 
     def _is_domain_due(self, entry: dict, cfg: dict, now: float) -> bool:
         state = self._domain_state.get(entry["domain"], {})
@@ -377,31 +567,12 @@ class HostConsolidationSchedule:
         if self._closed or not allowed:
             return None
 
-        transient = False
-        try:
-            result = await asyncio.wait_for(
-                companion.consolidator.write_missing_diary(
-                    event,
-                    now=now,
-                    llm_call=self._llm_call,
-                        provider_timeout=cfg["provider_timeout_seconds"],
-                ),
-                timeout=cfg["provider_timeout_seconds"],
-            )
-        except ProviderNotFoundError:
-            result = {"state": "provider_unavailable"}
-        except Exception as exc:
-            if _is_timeout_error(exc):
-                result = {"state": "timeout"}
-                transient = True
-            else:
-                result = {"state": "error", "error_type": type(exc).__name__}
-                transient = _is_retryable_provider_request_error(
-                    exc, retry_rate_limits=True
-                )
-        outcome = result["state"]
-        if outcome == "empty":
-            return None
+        registry = get_rate_limit_registry()
+        provider_ids = (
+            await self._resolve_domain_provider_ids(event)
+            if self._llm_call is None
+            else []
+        )
         state = self._domain_state.setdefault(
             domain,
             {
@@ -413,6 +584,59 @@ class HostConsolidationSchedule:
                 "last_result": None,
             },
         )
+        if provider_ids and all(registry.is_cooling_down(pid) for pid in provider_ids):
+            wait_s = self._min_cooldown_remaining(provider_ids, registry)
+            result = {"state": "rate_limited", "cooldown_remaining_s": wait_s}
+            state["last_attempt_at"] = now
+            state["last_result"] = deepcopy(result)
+            state["diary_cooldown_until"] = now + wait_s
+            return {"domain": domain, "batches": [result], "state": "rate_limited"}
+
+        transient = False
+        rate_limited = False
+        rate_limit_exc: BaseException | None = None
+        effective_llm_call = self._llm_call
+        if (
+            effective_llm_call is None
+            and provider_ids
+            and registry.is_cooling_down(provider_ids[0])
+        ):
+            effective_llm_call = self._build_fallback_llm_call(
+                event, provider_ids, cfg, registry
+            )
+        try:
+            result = await asyncio.wait_for(
+                companion.consolidator.write_missing_diary(
+                    event,
+                    now=now,
+                    llm_call=effective_llm_call,
+                    provider_timeout=cfg["provider_timeout_seconds"],
+                ),
+                timeout=cfg["provider_timeout_seconds"],
+            )
+            rate_limited = _is_rate_limit_result(result)
+        except ProviderNotFoundError:
+            result = {"state": "provider_unavailable"}
+        except Exception as exc:
+            if _is_timeout_error(exc):
+                result = {"state": "timeout"}
+                transient = True
+            elif is_rate_limit_exception(exc):
+                result = {
+                    "state": "rate_limited",
+                    "error_type": type(exc).__name__,
+                }
+                transient = True
+                rate_limited = True
+                rate_limit_exc = exc
+            else:
+                result = {"state": "error", "error_type": type(exc).__name__}
+                transient = _is_retryable_provider_request_error(
+                    exc, retry_rate_limits=True
+                )
+        outcome = result["state"]
+        if outcome == "empty":
+            return None
         finished_at = self._clock()
         state["last_attempt_at"] = now
         state["last_result"] = deepcopy(result)
@@ -428,6 +652,38 @@ class HostConsolidationSchedule:
             logger.info(
                 "Companion diary skipped for %s (thin material)", result.get("day")
             )
+        elif rate_limited:
+            failed_pid = result.get("provider_id")
+            if isinstance(failed_pid, str) and failed_pid:
+                registry.mark_rate_limited(failed_pid, exc=rate_limit_exc)
+            elif provider_ids:
+                for pid in provider_ids:
+                    if not registry.is_cooling_down(pid):
+                        registry.mark_rate_limited(pid, exc=rate_limit_exc)
+                        break
+            if provider_ids and all(
+                registry.is_cooling_down(pid) for pid in provider_ids
+            ):
+                wait_s = self._min_cooldown_remaining(provider_ids, registry)
+                state["diary_cooldown_until"] = finished_at + wait_s
+                logger.warning(
+                    "Companion diary backfill rate-limited on all providers; aligned cooldown %.1fs",
+                    wait_s,
+                )
+            elif not provider_ids:
+                state["diary_cooldown_until"] = (
+                    finished_at + _UNKNOWN_PROVIDER_RATE_LIMIT_COOLDOWN_S
+                )
+                logger.warning(
+                    "Companion diary backfill hit 429 with unknown provider list; applying %.1fs guard cooldown",
+                    _UNKNOWN_PROVIDER_RATE_LIMIT_COOLDOWN_S,
+                )
+            else:
+                state["diary_cooldown_until"] = None
+                logger.warning(
+                    "Companion diary backfill hit single-provider 429; keeping domain failures=%d for fallback",
+                    state["consecutive_failures"],
+                )
         else:
             cooldown_key = (
                 "transient_retry_cooldown_minutes"
@@ -468,6 +724,12 @@ class HostConsolidationSchedule:
         if self._closed or not allowed:
             return None
 
+        registry = get_rate_limit_registry()
+        provider_ids = (
+            await self._resolve_domain_provider_ids(event)
+            if self._llm_call is None
+            else []
+        )
         state = self._domain_state.setdefault(
             domain,
             {
@@ -482,8 +744,35 @@ class HostConsolidationSchedule:
         for _ in range(max_batches):
             if self._closed:
                 break
-            state["last_attempt_at"] = self._clock()
+            now = self._clock()
+            state["last_attempt_at"] = now
+            if provider_ids and all(
+                registry.is_cooling_down(pid) for pid in provider_ids
+            ):
+                wait_s = self._min_cooldown_remaining(provider_ids, registry)
+                result = {
+                    "state": "rate_limited",
+                    "reviewed_count": 0,
+                    "cooldown_remaining_s": wait_s,
+                }
+                batches.append(result)
+                state["last_result"] = deepcopy(result)
+                state["cooldown_until"] = now + wait_s
+                break
             transient = False
+            rate_limited = False
+            rate_limit_exc: BaseException | None = None
+            tried_fallback = False
+            effective_llm_call = self._llm_call
+            if (
+                effective_llm_call is None
+                and provider_ids
+                and registry.is_cooling_down(provider_ids[0])
+            ):
+                effective_llm_call = self._build_fallback_llm_call(
+                    event, provider_ids, cfg, registry
+                )
+                tried_fallback = effective_llm_call is not None
             try:
                 result = await asyncio.wait_for(
                     companion.consolidator.consolidate(
@@ -496,19 +785,29 @@ class HostConsolidationSchedule:
                         order="newest",
                         all_speakers=True,
                         update_dossier=True,
-                        now=self._clock(),
-                        llm_call=self._llm_call,
+                        now=now,
+                        llm_call=effective_llm_call,
                         provider_timeout=cfg["provider_timeout_seconds"],
                     ),
                     timeout=cfg["provider_timeout_seconds"],
                 )
                 transient = result.get("retryable", False)
+                rate_limited = _is_rate_limit_result(result)
             except ProviderNotFoundError:
                 result = {"state": "provider_unavailable", "reviewed_count": 0}
             except Exception as exc:
                 if _is_timeout_error(exc):
                     result = {"state": "timeout", "reviewed_count": 0}
                     transient = True
+                elif is_rate_limit_exception(exc):
+                    result = {
+                        "state": "rate_limited",
+                        "error_type": type(exc).__name__,
+                        "reviewed_count": 0,
+                    }
+                    transient = True
+                    rate_limited = True
+                    rate_limit_exc = exc
                 else:
                     result = {
                         "state": "error",
@@ -518,6 +817,73 @@ class HostConsolidationSchedule:
                     transient = _is_retryable_provider_request_error(
                         exc, retry_rate_limits=True
                     )
+            if rate_limited:
+                failed_pid = result.get("provider_id")
+                if isinstance(failed_pid, str) and failed_pid:
+                    registry.mark_rate_limited(failed_pid, exc=rate_limit_exc)
+                elif provider_ids:
+                    for pid in provider_ids:
+                        if not registry.is_cooling_down(pid):
+                            registry.mark_rate_limited(pid, exc=rate_limit_exc)
+                            break
+                if (
+                    self._llm_call is None
+                    and not tried_fallback
+                    and provider_ids
+                    and any(not registry.is_cooling_down(pid) for pid in provider_ids)
+                ):
+                    fallback_call = self._build_fallback_llm_call(
+                        event, provider_ids, cfg, registry
+                    )
+                    if fallback_call is not None:
+                        tried_fallback = True
+                        rate_limited = False
+                        rate_limit_exc = None
+                        transient = False
+                        try:
+                            result = await asyncio.wait_for(
+                                companion.consolidator.consolidate(
+                                    event,
+                                    batch_size=cfg["max_events_per_summary"],
+                                    max_chars=cfg["max_input_chars"],
+                                    order="newest",
+                                    all_speakers=True,
+                                    update_dossier=True,
+                                    now=self._clock(),
+                                    llm_call=fallback_call,
+                                    provider_timeout=cfg["provider_timeout_seconds"],
+                                ),
+                                timeout=cfg["provider_timeout_seconds"],
+                            )
+                            transient = result.get("retryable", False)
+                            rate_limited = _is_rate_limit_result(result)
+                        except ProviderNotFoundError:
+                            result = {
+                                "state": "provider_unavailable",
+                                "reviewed_count": 0,
+                            }
+                        except Exception as exc:
+                            if _is_timeout_error(exc):
+                                result = {"state": "timeout", "reviewed_count": 0}
+                                transient = True
+                            elif is_rate_limit_exception(exc):
+                                result = {
+                                    "state": "rate_limited",
+                                    "error_type": type(exc).__name__,
+                                    "reviewed_count": 0,
+                                }
+                                transient = True
+                                rate_limited = True
+                                rate_limit_exc = exc
+                            else:
+                                result = {
+                                    "state": "error",
+                                    "error_type": type(exc).__name__,
+                                    "reviewed_count": 0,
+                                }
+                                transient = _is_retryable_provider_request_error(
+                                    exc, retry_rate_limits=True
+                                )
             batches.append(result)
             state["last_result"] = deepcopy(result)
             finished_at = self._clock()
@@ -544,6 +910,31 @@ class HostConsolidationSchedule:
                     "Companion consolidation committed %s new review marker(s)",
                     result.get("reviewed_count", 0),
                 )
+            elif rate_limited:
+                if provider_ids and all(
+                    registry.is_cooling_down(pid) for pid in provider_ids
+                ):
+                    wait_s = self._min_cooldown_remaining(provider_ids, registry)
+                    state["cooldown_until"] = finished_at + wait_s
+                    logger.warning(
+                        "Companion consolidation rate-limited on all providers; aligned cooldown %.1fs",
+                        wait_s,
+                    )
+                elif not provider_ids:
+                    state["cooldown_until"] = (
+                        finished_at + _UNKNOWN_PROVIDER_RATE_LIMIT_COOLDOWN_S
+                    )
+                    logger.warning(
+                        "Companion consolidation hit 429 with unknown provider list; applying %.1fs guard cooldown",
+                        _UNKNOWN_PROVIDER_RATE_LIMIT_COOLDOWN_S,
+                    )
+                else:
+                    state["cooldown_until"] = None
+                    logger.warning(
+                        "Companion consolidation hit provider 429; keeping domain failures=%d",
+                        state["consecutive_failures"],
+                    )
+                break
             else:
                 effective_outcome = "no_progress" if zero_progress else outcome
                 cooldown_key = (
