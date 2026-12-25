@@ -1,0 +1,1 @@
+import{M as r}from"./index-CwbMzEnF.js";import{r as e}from"./_.contribution-CjhP7Q7d.js";import"./editor.api-_SQQFq4I.js";e({id:"sql",extensions:[".sql"],aliases:["SQL"],loader:()=>r(()=>import("./sql-CCSDG5nI.js"),[])});

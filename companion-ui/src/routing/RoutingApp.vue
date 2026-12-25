@@ -1,0 +1,235 @@
+<script setup lang="ts">
+import { onMounted, onBeforeUnmount, ref } from 'vue';
+import { AlertTriangle, CheckCircle2, Moon, Sun, X, XCircle } from '@lucide/vue';
+import {
+  applyTheme,
+  detectInitialTheme,
+  getBridge,
+  matchHostShellShortcut,
+  sendHostShortcut,
+  waitForBridge,
+  type PluginBridge,
+  type ThemePolarity,
+} from '@shared/bridge';
+import PatchBayView from '../console/views/PatchBayView.vue';
+
+type ToastTone = 'ok' | 'warn' | 'err';
+const toast = ref<{ tone: ToastTone; text: string } | null>(null);
+let timer: ReturnType<typeof setTimeout> | undefined;
+function dismissToast() {
+  clearTimeout(timer);
+  toast.value = null;
+}
+function feedback(tone: string, text: string) {
+  clearTimeout(timer);
+  const safeTone: ToastTone = tone === 'ok' ? 'ok' : tone === 'err' ? 'err' : 'warn';
+  toast.value = { tone: safeTone, text };
+  timer = setTimeout(() => { toast.value = null; }, 4200);
+}
+const isHostEmbedded = ref(new URLSearchParams(window.location.search).get('embed') === 'host');
+const hostHeaderSlot = ref(false);
+const refreshNonce = ref(0);
+const bridge = ref<PluginBridge | null>(getBridge());
+const bridgeReady = ref(false);
+const theme = ref<ThemePolarity>(detectInitialTheme());
+
+let unsubContext: (() => void) | undefined;
+let unsubHeaderCmd: (() => void) | undefined;
+let unsubHostCaps: (() => void) | undefined;
+function pushHeaderSlot() {
+  bridge.value?.setHeaderSlot?.({
+    title: '模型分工配线架',
+    tabs: [],
+    activeTab: '',
+    actions: [{ id: 'refresh', label: '刷新', icon: 'refresh' }],
+  });
+}
+
+function onEmbeddedKeydown(event: KeyboardEvent) {
+  if (!isHostEmbedded.value) return;
+  const shortcut = matchHostShellShortcut(event);
+  if (!shortcut) return;
+  if (sendHostShortcut(shortcut, bridge.value)) {
+    event.preventDefault();
+  }
+}
+
+onBeforeUnmount(() => {
+  clearTimeout(timer);
+  window.removeEventListener('keydown', onEmbeddedKeydown);
+  unsubContext?.();
+  unsubHeaderCmd?.();
+  unsubHostCaps?.();
+  if (hostHeaderSlot.value) {
+    const raw = (window as any).AstrBotPluginView;
+    if (typeof raw?.setHeaderSlot === 'function') raw.setHeaderSlot({ active: false });
+  }
+});
+
+function toggleTheme() {
+  const next: ThemePolarity = theme.value === 'dark' ? 'light' : 'dark';
+  theme.value = next;
+  if (isHostEmbedded.value) {
+    applyTheme(next, false);
+    bridge.value?.setHostTheme?.(next);
+  } else {
+    applyTheme(next, true);
+  }
+}
+
+onMounted(async () => {
+  window.addEventListener('keydown', onEmbeddedKeydown);
+  if (!bridge.value) bridge.value = await waitForBridge(3000);
+  if (!bridge.value) return;
+  try {
+    if (isHostEmbedded.value) {
+      unsubHostCaps = bridge.value.onHostCapabilities?.((caps) => {
+        if (caps.headerSlot) {
+          hostHeaderSlot.value = true;
+          pushHeaderSlot();
+        }
+      });
+      unsubHeaderCmd = bridge.value.onHeaderCommand?.((cmd) => {
+        if (cmd?.kind === 'action' && cmd?.id === 'refresh') refreshNonce.value += 1;
+      });
+    }
+    await bridge.value.ready();
+    unsubContext = bridge.value.onContext?.((ctx: any) => {
+      if (typeof ctx?.isDark === 'boolean') {
+        theme.value = ctx.isDark ? 'dark' : 'light';
+        applyTheme(theme.value, false);
+      }
+      if (ctx?.hostHeaderSlot && isHostEmbedded.value) {
+        hostHeaderSlot.value = true;
+        pushHeaderSlot();
+      }
+    });
+    if (isHostEmbedded.value || bridge.value.hostHeaderSlot) {
+      hostHeaderSlot.value = true;
+      pushHeaderSlot();
+    }
+    bridgeReady.value = true;
+  } catch { /* ignore */ }
+});
+</script>
+
+<template>
+  <div class="rtp-shell">
+    <header v-if="!isHostEmbedded && !hostHeaderSlot" class="rtp-bar od-prism-top">
+      <div class="rtp-brand">
+        <span class="mono rtp-eyebrow">PATCH // ROUTING</span>
+        <h1>模型分工配线架</h1>
+      </div>
+      <button type="button" class="od-btn od-btn--sm od-btn--icon" :aria-label="theme === 'dark' ? '切换日光' : '切换午夜'" @click="toggleTheme">
+        <Sun v-if="theme === 'dark'" :size="14" />
+        <Moon v-else :size="14" />
+      </button>
+    </header>
+    <main class="rtp-main">
+      <PatchBayView @toast="feedback" :bridge="bridge" :bridge-ready="bridgeReady" :refresh-nonce="refreshNonce" :theme="theme" />
+    </main>
+    <Transition name="rtp-toast">
+      <div
+        v-if="toast"
+        class="rtp-feedback"
+        :class="`is-${toast.tone}`"
+        :role="toast.tone === 'err' ? 'alert' : 'status'"
+        :aria-live="toast.tone === 'err' ? 'assertive' : 'polite'"
+      >
+        <CheckCircle2 v-if="toast.tone === 'ok'" :size="15" class="rtp-toast-icon" />
+        <XCircle v-else-if="toast.tone === 'err'" :size="15" class="rtp-toast-icon" />
+        <AlertTriangle v-else :size="15" class="rtp-toast-icon" />
+        <span class="rtp-toast-text">{{ toast.text }}</span>
+        <button type="button" class="rtp-toast-close" aria-label="关闭提示" @click="dismissToast">
+          <X :size="13" />
+        </button>
+      </div>
+    </Transition>
+  </div>
+</template>
+
+<style scoped>
+.rtp-feedback {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  translate: -50% 0;
+  z-index: 600;
+  max-width: min(520px, 90vw);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px 9px 13px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--specular-top), var(--shadow-float);
+}
+.rtp-feedback.is-ok {
+  border-color: color-mix(in srgb, var(--status-ok) 44%, var(--border-strong));
+  background: color-mix(in srgb, var(--status-ok) 10%, var(--bg-surface));
+}
+.rtp-feedback.is-ok .rtp-toast-icon { color: var(--status-ok); }
+.rtp-feedback.is-warn {
+  border-color: color-mix(in srgb, var(--status-warn) 44%, var(--border-strong));
+  background: color-mix(in srgb, var(--status-warn) 10%, var(--bg-surface));
+}
+.rtp-feedback.is-warn .rtp-toast-icon { color: var(--status-warn); }
+.rtp-feedback.is-err {
+  border-color: color-mix(in srgb, var(--status-err) 46%, var(--border-strong));
+  background: color-mix(in srgb, var(--status-err) 11%, var(--bg-surface));
+}
+.rtp-feedback.is-err .rtp-toast-icon { color: var(--status-err); }
+.rtp-toast-icon { flex-shrink: 0; }
+.rtp-toast-text { min-width: 0; }
+.rtp-toast-close {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.rtp-toast-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.rtp-toast-close:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 1px;
+}
+.rtp-toast-enter-active {
+  transition: opacity 200ms var(--ease-out), transform 240ms var(--spring-smooth);
+}
+.rtp-toast-leave-active {
+  transition: opacity 150ms var(--ease-out), transform 170ms var(--ease-out);
+}
+.rtp-toast-enter-from,
+.rtp-toast-leave-to {
+  opacity: 0;
+  transform: translateY(10px) scale(0.97);
+}
+.rtp-shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.rtp-bar {
+  height: 46px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 18px;
+  background: color-mix(in srgb, var(--bg-rail) 88%, transparent);
+  backdrop-filter: saturate(140%) blur(10px);
+  -webkit-backdrop-filter: saturate(140%) blur(10px);
+  border-bottom: 1px solid var(--border-subtle);
+  box-shadow: var(--specular-top);
+}
+.rtp-brand { display: flex; align-items: baseline; gap: 10px; }
+.rtp-eyebrow { font-size: 11px; letter-spacing: 0.12em; color: var(--accent-cyan); }
+.rtp-brand h1 { margin: 0; font-size: 15px; font-weight: 650; color: var(--text-primary); }
+.rtp-main { flex: 1; overflow-y: auto; padding: 0 18px 28px; max-width: 1400px; width: 100%; margin: 0 auto; }
+.rtp-main > * { padding-top: 16px; }
+</style>

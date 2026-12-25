@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="AstrBot-Iris">
+  <defs>
+    <linearGradient id="iris-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1D2132"/>
+      <stop offset="52%" stop-color="#0D0F16"/>
+      <stop offset="100%" stop-color="#08090D"/>
+    </linearGradient>
+    <radialGradient id="iris-lamp" cx="0.88" cy="0.10" r="0.72">
+      <stop offset="0%" stop-color="#F0BD6E" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#F0BD6E" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#F0BD6E" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="iris-cool" cx="0.18" cy="0.86" r="0.72">
+      <stop offset="0%" stop-color="#8B96FF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#8B96FF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="iris-edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8B96FF" stop-opacity="0.65"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#F0BD6E" stop-opacity="0.62"/>
+    </linearGradient>
+    <linearGradient id="iris-star-main" x1="0.12" y1="0.08" x2="0.86" y2="0.92">
+      <stop offset="0%" stop-color="#B9C2FF"/>
+      <stop offset="46%" stop-color="#8B96FF"/>
+      <stop offset="100%" stop-color="#63E6F0"/>
+    </linearGradient>
+    <linearGradient id="iris-star-sub" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFE0A6"/>
+      <stop offset="100%" stop-color="#F0BD6E"/>
+    </linearGradient>
+    <linearGradient id="iris-orbit" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8B96FF" stop-opacity="0.08"/>
+      <stop offset="50%" stop-color="#63E6F0" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#F0BD6E" stop-opacity="0.12"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="url(#iris-bg)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="url(#iris-lamp)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="url(#iris-cool)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="none" stroke="url(#iris-edge)" stroke-width="1.2"/>
+
+  <ellipse cx="32" cy="34" rx="22.5" ry="11.5" transform="rotate(-24 32 34)" fill="none" stroke="url(#iris-orbit)" stroke-width="1.25"/>
+  <circle cx="51" cy="25.5" r="1.4" fill="#63E6F0" opacity="0.88"/>
+  <circle cx="13.5" cy="41.5" r="1.2" fill="#F0BD6E" opacity="0.85"/>
+
+  <g transform="translate(9.50 10.50) scale(0.08594)">  <g transform="translate(0.8 32.9)">    <path d="m246.3 328.1-17.8 41.2c-6.4 14.8-26.9 14.8-33.3 0l-17.8-41.2c-14.9-34.2-41.8-61.4-75.3-76.3l-48.8-21.6c-14.7-6.5-14.7-27.9 0-34.4l47.2-21c34.4-15.3 61.7-43.5 76.4-78.8l18-43.7c6.3-15.2 27.3-15.2 33.6 0l18 43.7c14.7 35.3 42 63.6 76.4 78.8l47.2 21c14.7 6.5 14.7 27.9 0 34.4l-48.8 21.6c-33.5 14.8-60.4 42.1-75.3 76.2z" fill="url(#iris-star-main)" transform="translate(0 35)"/>    <path d="m402.2 449.3-5.3 12.2c-3.5 7.9-14.4 7.9-17.9 0l-5.3-12.2c-8.4-19.3-23.6-34.6-42.4-43l-15.4-6.9c-7.9-3.5-7.9-14.9 0-18.4l14.5-6.5c19.4-8.6 34.8-24.5 43.1-44.5l5.4-13.1c3.4-8.1 14.6-8.1 18 0l5.4 13.1c8.3 19.9 23.7 35.8 43.1 44.5l14.5 6.5c7.9 3.5 7.9 14.9 0 18.4l-15.4 6.9c-19 8.3-34.1 23.7-42.5 43z" fill="url(#iris-star-sub)" transform="matrix(0.95 0 0 0.95 22 -278)"/>  </g></g>
+</svg>

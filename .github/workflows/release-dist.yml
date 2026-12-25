@@ -1,0 +1,86 @@
+name: Build Iris Prebuilt Release
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-dist-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.13.0"
+          cache: "pnpm"
+          cache-dependency-path: dashboard/pnpm-lock.yaml
+
+      - name: Install Dashboard dependencies
+        working-directory: dashboard
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Dashboard
+        working-directory: dashboard
+        run: pnpm run build
+
+      - name: Build Companion UI views
+        env:
+          COMPANION_UI_DEPLOY: "1"
+        run: node companion-ui/build.mjs
+
+      - name: Stamp Dashboard version and stage bundled dist
+        id: version
+        run: |
+          CORE_VER="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
+          echo "core_version=${CORE_VER}" >> "$GITHUB_OUTPUT"
+          mkdir -p dashboard/dist/assets
+          printf 'v%s\n' "${CORE_VER}" > dashboard/dist/assets/version
+          rm -rf astrbot/dashboard/dist
+          mkdir -p astrbot/dashboard
+          cp -R dashboard/dist astrbot/dashboard/dist
+          mkdir -p /tmp/iris-release-pkg
+          rm -rf /tmp/iris-release-pkg/dist
+          cp -R dashboard/dist /tmp/iris-release-pkg/dist
+          (cd /tmp/iris-release-pkg && zip -qr /tmp/astrbot-iris-webui-dist.zip dist)
+
+      - name: Publish prebuilt release branch
+        run: |
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan release-stage
+          git add -A
+          git add -f astrbot/dashboard/dist
+          git commit -m "chore(release): prebuilt Iris bundle from main@${SHORT_SHA} (v${{ steps.version.outputs.core_version }})"
+          git push --force origin HEAD:refs/heads/release
+
+      - name: Update rolling latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          NOTES=$(printf 'Automated prebuilt Iris WebUI & release branch sync from `main@%s` (Core `v%s`).\n\nRecommended update: run `update.ps1` (Windows) or `update.sh` (Linux/macOS) on the `release` branch.' "${SHORT_SHA}" "${{ steps.version.outputs.core_version }}")
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest /tmp/astrbot-iris-webui-dist.zip --clobber
+            gh release edit latest --target release --title "AstrBot-Iris Latest (v${{ steps.version.outputs.core_version }})" --notes "$NOTES"
+          else
+            gh release create latest /tmp/astrbot-iris-webui-dist.zip --target release --title "AstrBot-Iris Latest (v${{ steps.version.outputs.core_version }})" --notes "$NOTES"
+          fi

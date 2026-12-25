@@ -1,0 +1,9 @@
+name: astrbot_plugin_cat_companion
+display_name: Cat Companion Core
+desc: Unified companion state, source-bound memory, affect, diary and native intention ownership for AstrBot.
+version: v0.1.0
+author: AstrBot instance rebuild
+repo: ""
+support_platforms:
+  - aiocqhttp
+astrbot_version: ">=4.29.0"

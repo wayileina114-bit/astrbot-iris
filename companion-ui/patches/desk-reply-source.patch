@@ -1,0 +1,135 @@
+--- a/companion-ui/src/console/views/SharedDeskView.vue
++++ b/companion-ui/src/console/views/SharedDeskView.vue
+@@ -38,12 +38,19 @@
+ import EmptyState from '@shared/components/EmptyState.vue';
+ import StatusLed from '@shared/components/StatusLed.vue';
+
++type DeskDraft = {
++  text: string;
++  link: string;
++  receipt?: string;
++  reply?: { id: string; version: string };
++};
++
+ const props = defineProps<{
+   bridge: PluginBridge | null;
+   bridgeReady: boolean;
+   theme: ThemePolarity;
+   refreshNonce: number;
+-  drafts: Map<string, { text: string; link: string; receipt?: string }>;
++  drafts: Map<string, DeskDraft>;
+ }>();
+
+ const emit = defineEmits<{
+@@ -114,22 +121,31 @@
+ }
+
+ // Composer
+-const draft = ref<{ text: string; link: string; receipt?: string }>({ text: '', link: '' });
++const draft = ref<DeskDraft>({ text: '', link: '' });
+ const alternate = ref<typeof draft.value>();
++const replyCard = computed(() => {
++  const target = draft.value.reply;
++  return target && desk.value?.items?.find(row =>
++    row.id === target.id && row.version === target.version
++  );
++});
++function setReply(reply?: DeskDraft['reply']) {
++  draft.value = { text: draft.value.text, link: draft.value.link, reply };
++}
+ function swapDraft() {
+   const scope = desk.value?.draft_scope;
+   if (!scope || !alternate.value || dropping.value) return;
+   const current = draft.value;
+   draft.value = alternate.value;
+-  alternate.value = current.text || current.link ? current : undefined;
++  alternate.value = current.text || current.link || current.reply ? current : undefined;
+   if (alternate.value) props.drafts.set('previous:' + scope, alternate.value);
+   else props.drafts.delete('previous:' + scope);
+ }
+ const noteText = computed({ get: () => draft.value.text, set: (text: string) => {
+-  draft.value = { text, link: draft.value.link };
++  draft.value = { ...draft.value, text, receipt: undefined };
+ } });
+ const noteLink = computed({ get: () => draft.value.link, set: (link: string) => {
+-  draft.value = { text: draft.value.text, link };
++  draft.value = { ...draft.value, link, receipt: undefined };
+ } });
+ watch(draft, value => {
+   if (!closed && desk.value?.draft_scope) props.drafts.set(desk.value.draft_scope, value);
+@@ -233,12 +249,13 @@
+ }
+
+ function openReplyFor(item: DeskItem) {
+-  const meta = getCardMeta(item);
+-  if (!noteText.value.trim() && (meta.kind === 'note' || meta.kind === 'dream_card' || meta.kind === 'dream')) {
+-    // Open stationery drawer ready for a reply without overwriting any existing draft
+-    openDrawer('compose', true);
+-    emit('toast', 'ok', `已打开信笺夹，可回复「${meta.title.slice(0, 14)}」`);
++  if (!item.id || !item.version) {
++    emit('toast', 'warn', '暂时无法引用这张卡片，请刷新书桌后重试');
+     return;
++  }
++  const reply = draft.value.reply;
++  if (reply?.id !== item.id || reply.version !== item.version) {
++    setReply({ id: item.id, version: item.version });
+   }
+   openDrawer('compose', true);
+ }
+@@ -474,11 +491,11 @@
+         const restored = props.drafts.get(res.draft_scope);
+         desk.value = res;
+         alternate.value = props.drafts.get('previous:' + res.draft_scope);
+-        if (restored && (restored.text || restored.link) && (previous.text || previous.link)) {
++        if (restored && (restored.text || restored.link || restored.reply) && (previous.text || previous.link)) {
+           alternate.value = restored;
+           props.drafts.set('previous:' + res.draft_scope, restored);
+           draft.value = previous;
+-        } else draft.value = restored && (restored.text || restored.link) ? restored : previous;
++        } else draft.value = restored && (restored.text || restored.link || restored.reply) ? restored : previous;
+         props.drafts.set(res.draft_scope, draft.value);
+       }
+       mediaEpoch++;
+@@ -584,11 +601,19 @@
+     return;
+   }
+   const submitted = draft.value;
++  if (submitted.reply && !replyCard.value && !submitted.receipt) {
++    emit('toast', 'warn', '原卡片已更新或不可用，请重新选择或取消引用');
++    return;
++  }
+   submitted.receipt ??= 'note-' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
+   dropping.value = true;
+   try {
+     const body = {
+       client_receipt_id: submitted.receipt,
++      source_refs: submitted.reply ? [{
++        namespace: 'desk', source_id: submitted.reply.id,
++        revision: submitted.reply.version, role: 'reference',
++      }] : undefined,
+       kind: url && !text ? 'link' : 'note',
+       text,
+       url: url || undefined,
+@@ -608,6 +633,7 @@
+       submitted.text = '';
+       submitted.link = '';
+       submitted.receipt = undefined;
++      submitted.reply = undefined;
+     }
+     if (closed) return;
+     if (result.inbox_pending) emit('toast', 'warn', '便签已放好，生活收件箱尚未同步，请勿重复投递');
+@@ -1242,7 +1268,13 @@
+         </div>
+
+       <div v-if="sideTab === 'compose'" class="dk-pane">
+-        <button v-if="alternate && (alternate.text || alternate.link)" type="button" class="od-btn od-btn--sm" :disabled="dropping" @click="swapDraft">切换到另一份草稿</button>
++        <button v-if="alternate && (alternate.text || alternate.link || alternate.reply)" type="button" class="od-btn od-btn--sm" :disabled="dropping" @click="swapDraft">切换到另一份草稿</button>
++        <div v-if="draft.reply" class="dk-form-actions">
++          <span class="truncate" role="status">
++            {{ replyCard ? '回信给「' + getCardMeta(replyCard).title + '」' : '原卡片已更新或不可用' }}
++          </span>
++          <button type="button" class="od-btn od-btn--sm" :disabled="dropping" @click="setReply()">取消引用</button>
++        </div>
+         <label class="dk-field">
+           <span>留给猫猫的话</span>
+           <textarea ref="composeInputEl" v-model="noteText" class="od-textarea dk-stationery-input" rows="5" placeholder="写下此刻想分享的小事…" />

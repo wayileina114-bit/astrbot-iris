@@ -1,0 +1,2 @@
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/typescript-plIm9fPA.js","assets/editor.api-_SQQFq4I.js","assets/index-CwbMzEnF.js","assets/index-CEQZmyyb.css","assets/editor-DyX1CsEw.css"])))=>i.map(i=>d[i]);
+import{M as t}from"./index-CwbMzEnF.js";import{r as e}from"./_.contribution-CjhP7Q7d.js";import"./editor.api-_SQQFq4I.js";e({id:"typescript",extensions:[".ts",".tsx",".cts",".mts"],aliases:["TypeScript","ts","typescript"],mimetypes:["text/typescript"],loader:()=>t(()=>import("./typescript-plIm9fPA.js"),__vite__mapDeps([0,1,2,3,4]))});

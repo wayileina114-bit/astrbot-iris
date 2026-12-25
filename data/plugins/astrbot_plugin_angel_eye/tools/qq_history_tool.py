@@ -1,0 +1,260 @@
+"""
+天使之眼插件 - QQ 聊天记录查询工具
+将 QQChatHistoryService 封装为 AstrBot 的 FunctionTool。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone, timedelta
+import json
+import re
+from typing import List, Optional
+
+from astrbot.api import FunctionTool
+from astrbot.api.event import AstrMessageEvent
+
+from ..core.exceptions import ClientError, ResourceBusyError
+from ..services.qq_history_service import HistoryQueryResult, QQChatHistoryService
+
+# 导入 logger
+try:
+    from astrbot.api import logger
+except ImportError:
+    from astrbot.api import logger
+
+BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+@dataclass
+class QQHistorySearchTool(FunctionTool):
+    """
+    根据关键词、时间等条件搜索当前群聊的聊天记录。
+    """
+
+    name: str = "search_qq_chat_history"
+    description: str = (
+        "搜索当前群聊的聊天记录，可以帮你回忆起当前会话曾经发生过的对话。"
+        "支持按关键词、时间范围、发送者过滤和结果切片。"
+    )
+    parameters: dict = field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "group_id": {
+                    "type": "integer",
+                    "description": "群号。主人私聊仅可查已互通群中我自己实际发出的文字。",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "关键词查询文本。不传表示不过滤关键词。",
+                },
+                "start": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "起始时间（含），ISO 8601，例 2026-11-23T00:00:00+08:00。不传表示不限起点。",
+                },
+                "end": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "结束时间（含），ISO 8601，例 2026-11-26T23:59:59+08:00。不传表示到当前时间。",
+                },
+                "user_id": {
+                    "type": "integer",
+                    "description": "按单个发送者 QQ 号过滤。不传表示不限定发送者。",
+                },
+                "slice": {
+                    "type": "string",
+                    "description": "结果切片。':50' 取最新 50 条，'50:' 取最早 50 条，'25:50' 取第 25 到 50 条，'50' 等同 ':50'。不传返回默认条数。",
+                },
+            },
+            "required": [],
+        }
+    )
+
+    def __post_init__(self):
+        self.history_service = QQChatHistoryService()
+
+    async def run(
+        self,
+        event: AstrMessageEvent,
+        query: Optional[str] = None,
+        start: Optional[str] = None,
+        end: Optional[str] = None,
+        user_id: Optional[int] = None,
+        slice: Optional[str] = None,
+        limit: Optional[int] = None,
+        # 兼容旧参数（不在 schema 暴露）
+        keywords: Optional[List[str]] = None,
+        hours: Optional[int] = None,
+        count: Optional[int] = None,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+        user_ids: Optional[List[int]] = None,
+        group_id: int | None = None,
+    ) -> str:
+        try:
+            if event.get_platform_name() == "aiocqhttp":
+                from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
+
+                if not isinstance(event, AiocqhttpMessageEvent):
+                    return "当前平台事件不支持群聊历史查询。"
+                bot = event.bot
+                target_group = group_id
+                group_id = event.get_group_id()
+                if (
+                    group_id
+                    and target_group is not None
+                    and str(target_group) != str(group_id)
+                ):
+                    return "当前群聊仅能查询本群。"
+            else:
+                logger.error("AngelEye[QQHistorySearchTool]: 不支持的平台: %s", event.get_platform_name())
+                return "当前平台不支持此工具。"
+
+            if not group_id and (
+                not event.is_private_chat()
+                or not getattr(self, "companion_context", None)
+            ):
+                logger.info("AngelEye[QQHistorySearchTool]: 在私聊或无群聊上下文中调用工具，无法查询。")
+                return "此工具只能在群聊中使用，无法查询私聊记录。"
+
+        except Exception as exc:
+            logger.error("AngelEye[QQHistorySearchTool]: 无法从事件中获取 bot 或 group_id: %s", exc)
+            return "无法获取当前群聊信息，请检查插件配置。"
+
+        try:
+            start = self._optional_text(start, "start")
+            end = self._optional_text(end, "end")
+            slice = self._optional_text(slice, "slice")
+            parsed_start = self._parse_time_input(start) if start is not None else start_time
+            parsed_end = self._parse_time_input(end, is_end=True) if end is not None else end_time
+            merged_keywords = keywords
+            if query is not None:
+                merged_keywords = [query] if query.strip() else None
+            merged_user_ids = user_ids
+            if user_id is not None:
+                if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id < 0:
+                    raise ValueError("user_id 必须为正整数 QQ 号；不限定发送者请使用 null 或 0")
+                if user_id > 0:
+                    merged_user_ids = [user_id]
+
+            if not group_id:
+                from astrbot.core.companion.contact_history import own_group_words
+
+                prepared = event.get_extra("_companion_prepared")
+                if not prepared or (
+                    merged_user_ids
+                    and str(event.get_self_id())
+                    not in {str(v) for v in merged_user_ids}
+                ):
+                    return "此处只能查本人在互通群里的发言。"
+                if target_group is not None and (
+                    type(target_group) is not int or target_group <= 0
+                ):
+                    raise ValueError("群号无效")
+                begin, end_at, size, offset, latest = (
+                    self.history_service._normalize_query_params(
+                        hours, count, parsed_start, parsed_end, limit, slice
+                    )
+                )
+                words = await own_group_words(
+                    self.companion_context,
+                    event,
+                    prepared.domain,
+                    event.get_message_str() or "",
+                    for_tool=True,
+                    start=begin,
+                    stop=end_at,
+                    group_id=target_group,
+                    keyword=(query or "").strip(),
+                    limit=size,
+                    offset=offset,
+                    latest=latest if slice else True,
+                )
+                if not words:
+                    return "没有可核实的本人群发言，不代表没有发生。"
+                return json.dumps(
+                    {"verified_contacts": words},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            result = await self.history_service.get_messages(
+                bot=bot,
+                group_id=group_id,
+                hours=hours,
+                count=count,
+                filter_user_ids=merged_user_ids,
+                keywords=merged_keywords,
+                start_time=parsed_start,
+                end_time=parsed_end,
+                limit=limit,
+                slice_expr=slice,
+            )
+        except ClientError:
+            # 网络重试到上限仍失败：整体失败，不给半份结果。
+            return "网络通讯不佳，请稍后再试。"
+        except ResourceBusyError as exc:
+            return str(exc)
+        except ValueError as exc:
+            return f"参数错误: {exc}"
+        except Exception as exc:
+            logger.error("AngelEye[QQHistorySearchTool]: 查询聊天记录时发生错误: %s", exc, exc_info=True)
+            return "查询聊天记录时发生错误，请稍后再试。"
+
+        return self._render_result(result)
+
+    def _render_result(self, result: HistoryQueryResult) -> str:
+        """回执只写调用方需要判断的东西：查到了什么、还剩多少没返回。
+
+        覆盖标记、游标停止原因、本地覆盖边界这些内部状态不进回执——模型
+        据此做不了任何决定，只会占掉本该给消息正文的位置。
+        """
+        range_text = f"{self._fmt_ts(result.query_start)} ~ {self._fmt_ts(result.query_end)}"
+
+        if not result.formatted_messages:
+            return f"在 {range_text} 内没有匹配消息。"
+
+        lines = [
+            f"在 {range_text} 内命中 {result.total_in_range} 条，本次返回 "
+            f"{result.returned_count} 条。"
+        ]
+        if result.remaining_in_range:
+            lines.append(
+                f"还有 {result.remaining_in_range} 条未返回：缩小时间范围或加大 count 再查。"
+            )
+        lines.append("")
+        lines.append("\n\n".join(result.formatted_messages))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _fmt_ts(timestamp: Optional[int]) -> str:
+        if timestamp is None:
+            return "未知"
+        return datetime.fromtimestamp(timestamp, tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+    @staticmethod
+    def _optional_text(value: Optional[str], name: str) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"{name} 必须是字符串或 null")
+        return value.strip() or None
+
+    @staticmethod
+    def _parse_time_input(value: str, *, is_end: bool = False) -> int:
+        text = value.strip()
+        if not text:
+            raise ValueError("时间参数不能为空字符串")
+
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            raise ValueError(
+                f"时间格式错误：{text}，请使用 ISO 8601，例如 2026-11-23T00:00:00+08:00"
+            ) from None
+        if is_end and re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            dt = dt.replace(hour=23, minute=59, second=59)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=BEIJING_TZ)
+        return int(dt.timestamp())

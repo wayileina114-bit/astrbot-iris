@@ -1,0 +1,308 @@
+--- a/dashboard/src/components/shared/PulseBarDrawer.vue
++++ b/dashboard/src/components/shared/PulseBarDrawer.vue
+@@ -80,9 +80,13 @@
+ const COMPANION_PLUGIN_ID = "astrbot_plugin_cat_companion";
+ const COMPANION_ROUTE_PREFIX = "/plugin-view/astrbot_plugin_cat_companion";
++const PRESENCE_URL =
++  "/api/v1/plugins/extensions/astrbot_plugin_cat_companion/page/presence";
+ const DESK_STATE_URL =
+   "/api/v1/plugins/extensions/astrbot_plugin_cat_companion/page/desk/state";
+ const LIFE_OVERVIEW_URL =
+   "/api/v1/plugins/extensions/astrbot_plugin_cat_companion/page/life/overview?limit=1";
++const PRESENCE_TIMEOUT_MS = 5000;
+ const PRESENCE_POLL_MS = 60_000;
++const PRESENCE_ORIGIN_HEADERS = { "X-Iris-Origin": "pulse_bar" };
+
+ const isCompanionActive = computed(() =>
+@@ -94,4 +98,6 @@
+ let presenceTimer: number | null = null;
+ let presenceSeq = 0;
++let presenceAbortController: AbortController | null = null;
++let legacyFallbackReason: string | null = null;
+ let isUnmounted = false;
+
+@@ -110,44 +116,62 @@
+ }
+
+-function isHttp401(reason: unknown): boolean {
++function getHttpStatus(reason: unknown): number | null {
+   const err = reason as { response?: { status?: number } } | null | undefined;
+-  return err?.response?.status === 401;
+-}
+-
+-function stopPresencePolling() {
++  return typeof err?.response?.status === "number" ? err.response.status : null;
++}
++
++function clearInvalidPresence(status: number | null): boolean {
++  if (status === 401 || status === 403) {
++    stopPresencePolling(true);
++    return true;
++  }
++  if (status === 409) {
++    // A reload or principal change invalidates this read, not future polls.
++    shellBus.clearPresence();
++    return true;
++  }
++  return false;
++}
++
++function isCanceledError(reason: unknown): boolean {
++  if (axios.isCancel(reason)) return true;
++  const err = reason as { name?: string; code?: string } | null | undefined;
++  return (
++    err?.name === "CanceledError" ||
++    err?.name === "AbortError" ||
++    err?.code === "ERR_CANCELED"
++  );
++}
++
++function isMissingRouteEnvelope(raw: unknown): boolean {
++  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
++  const obj = raw as Record<string, unknown>;
++  return obj.status === "error" && obj.message === "未找到该路由";
++}
++
++function cancelPendingPresence() {
++  presenceSeq += 1;
++  if (presenceAbortController !== null) {
++    const controller = presenceAbortController;
++    presenceAbortController = null;
++    controller.abort();
++  }
++}
++
++function stopPresencePolling(clear = false) {
++  cancelPendingPresence();
+   if (presenceTimer !== null) {
+     window.clearInterval(presenceTimer);
+     presenceTimer = null;
+   }
+-}
+-
+-async function fetchCompanionPresence() {
+-  if (isUnmounted || !isCompanionActive.value) return;
+-  if (route.path.startsWith(COMPANION_ROUTE_PREFIX)) return;
+-
+-  const seq = ++presenceSeq;
+-  const [deskRes, lifeRes] = await Promise.allSettled([
+-    axios.get(DESK_STATE_URL, { timeout: 5000 }),
+-    axios.get(LIFE_OVERVIEW_URL, { timeout: 5000 }),
+-  ]);
+-
+-  if (isUnmounted || seq !== presenceSeq) return;
+-  if (route.path.startsWith(COMPANION_ROUTE_PREFIX)) return;
+-
+-  if (
+-    (deskRes.status === "rejected" && isHttp401(deskRes.reason)) ||
+-    (lifeRes.status === "rejected" && isHttp401(lifeRes.reason))
+-  ) {
+-    stopPresencePolling();
+-    return;
+-  }
+-
+-  const desk =
+-    deskRes.status === "fulfilled" ? unwrapPayload(deskRes.value.data) : null;
+-  const life =
+-    lifeRes.status === "fulfilled" ? unwrapPayload(lifeRes.value.data) : null;
+-
+-  if (!desk && !life) return;
+-
++  if (clear) {
++    shellBus.clearPresence();
++  }
++}
++
++function applyPresenceSnapshot(
++  desk: Record<string, unknown> | null,
++  life: Record<string, unknown> | null,
++) {
+   const presenceObj =
+     desk?.presence && typeof desk.presence === "object"
+@@ -180,7 +204,123 @@
+ }
+
++async function fetchLegacyCompanionPresence(
++  seq: number,
++  controller: AbortController,
++) {
++  const reqConfig = {
++    timeout: PRESENCE_TIMEOUT_MS,
++    signal: controller.signal,
++    headers: PRESENCE_ORIGIN_HEADERS,
++  };
++  const [deskRes, lifeRes] = await Promise.allSettled([
++    axios.get(DESK_STATE_URL, reqConfig),
++    axios.get(LIFE_OVERVIEW_URL, reqConfig),
++  ]);
++
++  if (
++    isUnmounted ||
++    seq !== presenceSeq ||
++    controller.signal.aborted ||
++    !isCompanionActive.value ||
++    route.path.startsWith(COMPANION_ROUTE_PREFIX)
++  ) {
++    return;
++  }
++
++  const errors = [deskRes, lifeRes].flatMap((r) =>
++    r.status === "rejected" ? [getHttpStatus(r.reason)] : [],
++  );
++  if (clearInvalidPresence(errors.find((code) => code === 401 || code === 403)
++      ?? (errors.includes(409) ? 409 : null))) return;
++
++  const desk =
++    deskRes.status === "fulfilled" ? unwrapPayload(deskRes.value.data) : null;
++  const life =
++    lifeRes.status === "fulfilled" ? unwrapPayload(lifeRes.value.data) : null;
++
++  if (!desk && !life) return;
++  applyPresenceSnapshot(desk, life);
++}
++
++async function fetchCompanionPresence() {
++  if (isUnmounted || !isCompanionActive.value) return;
++  if (route.path.startsWith(COMPANION_ROUTE_PREFIX)) return;
++
++  cancelPendingPresence();
++  const seq = presenceSeq;
++  const controller = new AbortController();
++  presenceAbortController = controller;
++
++  try {
++    const res = await axios.get(PRESENCE_URL, {
++      timeout: PRESENCE_TIMEOUT_MS,
++      signal: controller.signal,
++      headers: PRESENCE_ORIGIN_HEADERS,
++    });
++
++    if (
++      isUnmounted ||
++      seq !== presenceSeq ||
++      controller.signal.aborted ||
++      !isCompanionActive.value ||
++      route.path.startsWith(COMPANION_ROUTE_PREFIX)
++    ) {
++      return;
++    }
++
++    if (isMissingRouteEnvelope(res.data)) {
++      if (legacyFallbackReason !== "presence_route_not_found_envelope") {
++        legacyFallbackReason = "presence_route_not_found_envelope";
++        console.info(
++          "[PulseBarDrawer] /page/presence missing in backend route registry; falling back to legacy dual GET",
++        );
++      }
++      await fetchLegacyCompanionPresence(seq, controller);
++      return;
++    }
++
++    const payload = unwrapPayload(res.data);
++    if (
++      !payload ||
++      !payload.presence ||
++      typeof payload.presence !== "object"
++    ) {
++      return;
++    }
++    applyPresenceSnapshot(payload, payload);
++  } catch (reason) {
++    if (
++      isUnmounted ||
++      seq !== presenceSeq ||
++      controller.signal.aborted ||
++      isCanceledError(reason)
++    ) {
++      return;
++    }
++
++    const status = getHttpStatus(reason);
++    if (clearInvalidPresence(status)) return;
++
++    if (status === 404 && axios.isAxiosError(reason) &&
++        isMissingRouteEnvelope(reason.response?.data)) {
++      if (legacyFallbackReason !== "presence_route_404") {
++        legacyFallbackReason = "presence_route_404";
++        console.info(
++          "[PulseBarDrawer] /page/presence returned HTTP 404; falling back to legacy dual GET",
++        );
++      }
++      await fetchLegacyCompanionPresence(seq, controller);
++      return;
++    }
++  } finally {
++    if (presenceAbortController === controller) {
++      presenceAbortController = null;
++    }
++  }
++}
++
+ function startPresencePolling() {
+-  stopPresencePolling();
+-  void fetchCompanionPresence();
++  stopPresencePolling(false);
++  if (document.visibilityState === "visible") void fetchCompanionPresence();
+   presenceTimer = window.setInterval(() => {
+     if (document.visibilityState === "visible") {
+@@ -192,12 +332,34 @@
+ watch(
+   isCompanionActive,
+-  (active) => {
++  (active, prevActive) => {
+     if (active) {
+       startPresencePolling();
+     } else {
+-      stopPresencePolling();
++      legacyFallbackReason = null;
++      stopPresencePolling(prevActive === true);
+     }
+   },
+   { immediate: true },
++);
++
++watch(
++  () => route.path,
++  (nextPath, prevPath) => {
++    const inCompanion = nextPath.startsWith(COMPANION_ROUTE_PREFIX);
++    const wasInCompanion =
++      typeof prevPath === "string" &&
++      prevPath.startsWith(COMPANION_ROUTE_PREFIX);
++    if (inCompanion) {
++      cancelPendingPresence();
++      return;
++    }
++    if (
++      wasInCompanion &&
++      isCompanionActive.value &&
++      document.visibilityState === "visible"
++    ) {
++      void fetchCompanionPresence();
++    }
++  },
+ );
+
+@@ -271,5 +433,14 @@
+ }
+
++function onPresenceVisibilityChange() {
++  if (document.visibilityState !== "visible") {
++    cancelPendingPresence();
++  } else if (presenceTimer !== null && !presenceAbortController) {
++    void fetchCompanionPresence();
++  }
++}
++
+ onMounted(() => {
++  document.addEventListener("visibilitychange", onPresenceVisibilityChange);
+   window.addEventListener("keydown", handleKeydown);
+ });
+@@ -277,5 +448,7 @@
+ onBeforeUnmount(() => {
+   isUnmounted = true;
+-  stopPresencePolling();
++  legacyFallbackReason = null;
++  stopPresencePolling(true);
++  document.removeEventListener("visibilitychange", onPresenceVisibilityChange);
+   window.removeEventListener("keydown", handleKeydown);
+ });
