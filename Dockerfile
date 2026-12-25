@@ -1,3 +1,10 @@
+# NOTE (AstrBot-Iris):
+# This Dockerfile does NOT compile `dashboard/` or `companion-ui/`.
+# - Run `docker build` from the `release` branch, which ships prebuilt `astrbot/dashboard/dist/`.
+# - If building from `main`, prebuild the frontends beforehand, or install pnpm alongside Node.js
+#   and set `ASTRBOT_BUILD_DASHBOARD=1` (via `scripts/hatch_build.py`) to bundle `dashboard/dist/`;
+#   rebuild `companion-ui/` separately (`COMPANION_UI_DEPLOY=1 node companion-ui/build.mjs`) if modified.
+
 FROM python:3.12-slim
 WORKDIR /AstrBot
 

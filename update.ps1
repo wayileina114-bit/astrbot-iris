@@ -206,19 +206,19 @@ if ($SchannelNoRevoke) {
     $gitNetPrefix = @("-c", "http.schannelCheckRevoke=false")
 }
 
-Write-Host "[AstrBot-Iris] Fetching $Remote/$Branch..." -ForegroundColor Cyan
-Invoke-Git -Args ($gitNetPrefix + @("fetch", $Remote, $Branch, "--depth=1")) -AllowNetworkHints | Out-Null
-
+$currentBranch = ((Invoke-Git -Args @("rev-parse", "--abbrev-ref", "HEAD") -Quiet) -join "").Trim()
 if ($Force) {
+    Write-Host "[AstrBot-Iris] Fetching $Remote/$Branch..." -ForegroundColor Cyan
+    Invoke-Git -Args ($gitNetPrefix + @("fetch", $Remote, $Branch, "--depth=1")) -AllowNetworkHints | Out-Null
     Invoke-Git -Args @("checkout", "-B", $Branch, "$Remote/$Branch") | Out-Null
     Invoke-Git -Args @("reset", "--hard", "$Remote/$Branch") | Out-Null
+} elseif ($currentBranch -ne $Branch) {
+    Write-Host "[AstrBot-Iris] Fetching $Remote/$Branch..." -ForegroundColor Cyan
+    Invoke-Git -Args ($gitNetPrefix + @("fetch", $Remote, $Branch, "--depth=1")) -AllowNetworkHints | Out-Null
+    Invoke-Git -Args @("checkout", "-B", $Branch, "$Remote/$Branch") | Out-Null
 } else {
-    $currentBranch = ((Invoke-Git -Args @("rev-parse", "--abbrev-ref", "HEAD") -Quiet) -join "").Trim()
-    if ($currentBranch -ne $Branch) {
-        Invoke-Git -Args @("checkout", "-B", $Branch, "$Remote/$Branch") | Out-Null
-    } else {
-        Invoke-Git -Args ($gitNetPrefix + @("pull", "--ff-only", $Remote, $Branch)) -AllowNetworkHints | Out-Null
-    }
+    Write-Host "[AstrBot-Iris] Pulling $Remote/$Branch (fast-forward only)..." -ForegroundColor Cyan
+    Invoke-Git -Args ($gitNetPrefix + @("pull", "--ff-only", $Remote, $Branch)) -AllowNetworkHints | Out-Null
 }
 
 # 7. Two-phase atomic WebUI dist swap

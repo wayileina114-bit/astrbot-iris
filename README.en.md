@@ -45,7 +45,7 @@
 | :--- | :--- | :--- |
 | **Positioning & Base Version** | General-purpose multi-platform LLM chatbot & dev framework | Personal companion distribution customized on AstrBot `v4.29.4` |
 | **Memory & Persona** | Standard conversation context and general memory | Source-bound long-term memory, incremental snapshot compression, memory echoes & sleep consolidation (`astrbot/core/companion/`) |
-| **Affect & Proactive Life** | No built-in unified companion state or subconscious UI | Unified companion state, dynamic affect (`affect.py`), Shared Desk lineage (`desk_lineage.py`), and MRI API (`desk_mri_api.py`) |
+| **Affect & Proactive Life** | No built-in unified companion state or subconscious UI | Unified companion state, dynamic affect (`astrbot/core/companion/affect.py`), Shared Desk lineage (`astrbot/core/companion/desk_lineage.py`), plus Shared Desk capsules (`desk_capsules.py`) and Subconscious MRI API (`desk_mri_api.py`) under `data/plugins/astrbot_plugin_cat_companion/` |
 | **Dashboard Theme** | Default upstream WebUI appearance | Customized Iris `dashboard/` powered by Titanium & Obsidian tokens |
 | **Companion Frontend** | Requires building separate panels | Built-in `companion-ui/` dual views: Companion Console (`views/companion`) & Model Routing (`views/模型分工`) |
 | **Bundled Plugins** | Core framework only; plugins installed individually | Pre-bundles `astrbot_plugin_cat_companion`, `astrbot_plugin_qq_profile_fetcher`, and `astrbot_plugin_angel_eye` |
@@ -87,7 +87,7 @@ cd astrbot-iris
 - **AstrBot Launcher users (or migrating from upstream AstrBot)**:
   1. Stop the running instance completely and back up your `data/` directory;
   2. Replace the instance's `core` directory with the cloned `astrbot-iris` (**keep your existing `data/cmd_config.json`, `data/data_v4.db`, `data/config/`, `data/plugin_data/`, `data/companion/`, `data/companion_soul/`, and `data/knowledge_base/`**);
-  3. Run the updater once before the first launch (on Windows, if `更新Iris.bat` is present in the root folder you can double-click it directly) so the prebuilt Iris frontend is synced into `data/dist/`;
+  3. Run the updater once before the first launch (on Windows, you can directly double-click `更新Iris.bat` in the repository root) so the prebuilt Iris frontend is synced into `data/dist/`;
   4. Start the instance and perform a hard refresh in your browser (`Ctrl + F5` / `Cmd + Shift + R`).
 - The optional C/C++ vector and recall accelerators require no compilation and automatically fall back to pure Python when absent. To compile them manually in an x64 MSVC shell on Windows, see [`scripts/build_companion_vector_math.py`](./scripts/build_companion_vector_math.py).
 - If you only need the standalone WebUI static bundle, download `astrbot-iris-webui-dist.zip` from [GitHub Releases (`latest`)](https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest).
@@ -98,17 +98,22 @@ cd astrbot-iris
 
 **Windows (Double-click or PowerShell)**:
 
-- If `更新Iris.bat` is included in your repository root, double-click it to run `update.ps1` safely;
+- Double-click `更新Iris.bat` in the repository root to invoke `update.ps1` safely;
 - Or run the PowerShell script directly from the repository root:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\update.ps1
 ```
 
-> If you have local changes in tracked files and want to reset them back to `origin/release`, append `-Force` (untracked personal data remains untouched):
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File .\update.ps1 -Force
-> ```
+> Common options (untracked personal data always remains untouched):
+> - `-Force`: discard local modifications in tracked files and reset to `origin/release`:
+>   ```powershell
+>   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Force
+>   ```
+> - `-Rollback`: roll back to the commit recorded in `.iris-last-good-rev` and re-sync `data/dist/`:
+>   ```powershell
+>   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
+>   ```
 
 **Linux / macOS (Bash)**:
 
@@ -116,15 +121,18 @@ powershell -ExecutionPolicy Bypass -File .\update.ps1
 bash ./update.sh
 ```
 
-> Optional positional arguments: `bash ./update.sh <remote> <branch>` (defaults to `origin release`).
+> Supported options and positional arguments: `./update.sh [OPTIONS] [REMOTE] [BRANCH]` (defaults to `origin release`):
+> - `--force` / `-f`: discard local tracked modifications and reset to `REMOTE/BRANCH`;
+> - `--rollback`: roll back to the commit recorded in `.iris-last-good-rev` and re-sync `data/dist/`;
+> - `--help` / `-h`: show usage help.
 
 ### 3. What the Update Script Does & Untouched Data Whitelist
 
 Running [update.ps1](./update.ps1) or [update.sh](./update.sh) automatically:
 
-1. Verifies the directory is a Git repository with no uncommitted tracked modifications (protecting local edits);
-2. Shallow-fetches the latest backend code, bundled plugins, and prebuilt frontend from `origin/release` (`--depth=1`);
-3. Atomically syncs `astrbot/dashboard/dist/` to `data/dist/` via `data/.dist-update-staging` so cached upstream UI assets never shadow the Iris theme.
+1. Verifies repository sentinels, checks for running AstrBot/Python processes referencing this directory (aborting safely if any are active), and refuses to run when tracked files have uncommitted edits;
+2. Fast-forwards `release` with `--ff-only` to pull the latest backend code, bundled plugins, and prebuilt frontend (using `--depth=1` shallow fetch when switching branches or passing `-Force` / `--force`);
+3. Atomically syncs `astrbot/dashboard/dist/` to `data/dist/` via `data/.dist-update-staging`, and records the previous `HEAD` in `.iris-last-good-rev` whenever the revision changes.
 
 > **Personal Data Whitelist (Never Touched)**
 > - `data/cmd_config.json` (instance configuration & keys)
@@ -144,7 +152,7 @@ Restart AstrBot via AstrBot Launcher once the script completes!
 <br>
 
 - **Q1: The updater stops with `Local tracked changes detected` / `Detected local tracked modifications`.**
-  Some Git-tracked files were modified locally. Inspect `git status`, back up or run `git stash` first. On Windows, if you are sure you want to discard tracked edits, run `powershell -ExecutionPolicy Bypass -File .\update.ps1 -Force`.
+  Some Git-tracked files were modified locally. Inspect `git status`, back up or run `git stash` first. If you are sure you want to discard tracked edits, run `powershell -ExecutionPolicy Bypass -File .\update.ps1 -Force` on Windows or `bash ./update.sh --force` (or `-f`) on Linux / macOS.
 
 - **Q2: I still see the old upstream WebUI after updating.**
   Perform a hard refresh in your browser (`Ctrl + F5` / `Cmd + Shift + R`) and make sure you ran `update.ps1` or `update.sh` so `astrbot/dashboard/dist/` is synced into `data/dist/`.
@@ -155,8 +163,8 @@ Restart AstrBot via AstrBot Launcher once the script completes!
 - **Q4: Do I need Node.js or `pnpm install`?**
   **No** — regular users never need Node.js or pnpm. Only developers modifying `dashboard/` or `companion-ui/` source code need Node.js 24+ and pnpm 10+.
 
-- **Q5: I forgot to stop AstrBot before updating.**
-  Running processes on Windows may lock files and fail the sync. Stop the instance completely in AstrBot Launcher, then re-run the updater.
+- **Q5: What if I forget to stop AstrBot before updating? Are there caveats with `-Rollback` / `--rollback`?**
+  Both `update.ps1` and `update.sh` automatically detect active AstrBot/Python processes referencing the repository directory and abort safely before touching files. Even so, you should stop the instance via AstrBot Launcher first so SQLite/runtime state flushes cleanly and in case process enumeration is restricted. Note also that `-Rollback` / `--rollback` relies on the commit recorded in `.iris-last-good-rev` still existing in the local Git object store: on `--depth=1` shallow clones (or after `--force` and Git GC pruning), older commits may no longer be present locally, in which case you must fetch deeper history before rolling back.
 
 </details>
 

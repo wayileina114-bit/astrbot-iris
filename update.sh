@@ -63,11 +63,47 @@ assert_not_symlink() {
 }
 
 check_running_processes() {
+  local ps_out=""
   local hits=""
   if command -v ps >/dev/null 2>&1; then
-    hits="$(ps -eo pid=,args= 2>/dev/null | awk -v root="$REPO_ROOT" -v self="$$" '
-      $1 != self && tolower($0) ~ /(python|astrbot)/ && index($0, root) > 0 { print "  " $0 }
-    ' || true)"
+    ps_out="$(ps -eo pid=,ppid=,args= 2>/dev/null || true)"
+    if [ -n "$ps_out" ]; then
+      hits="$(printf '%s\n' "$ps_out" | IRIS_ROOT="$REPO_ROOT" IRIS_SELF="$$" awk '
+        BEGIN {
+          r = tolower(ENVIRON["IRIS_ROOT"])
+          while (length(r) > 1 && substr(r, length(r), 1) == "/") {
+            r = substr(r, 1, length(r) - 1)
+          }
+          self = ENVIRON["IRIS_SELF"]
+        }
+        length(r) > 0 && $1 != self && $2 != self {
+          line = $0
+          sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]*/, "", line)
+          low = tolower(line)
+          matched = 0
+          rest = ""
+          scan = low
+          while ((p = index(scan, r)) > 0) {
+            prev_ch = (p > 1) ? substr(scan, p - 1, 1) : ""
+            next_ch = substr(scan, p + length(r), 1)
+            prev_ok = (prev_ch == "" || index(" \t\"'\''=:,(", prev_ch) > 0)
+            next_ok = (r == "/" || next_ch == "" || index("/\\ \t\"'\'':,;)", next_ch) > 0)
+            if (prev_ok && next_ok) {
+              matched = 1
+              rest = rest substr(scan, 1, p - 1)
+              scan = substr(scan, p + length(r))
+            } else {
+              rest = rest substr(scan, 1, p)
+              scan = substr(scan, p + 1)
+            }
+          }
+          rest = rest scan
+          if (matched && rest ~ /(python|astrbot)/) {
+            print "  " $1 " " line
+          }
+        }
+      ' || true)"
+    fi
   fi
   if [ -n "$hits" ]; then
     echo "[AstrBot-Iris] 检测到本目录仍有运行中的 AstrBot/Python 进程：" >&2
@@ -174,19 +210,20 @@ if [ "$ROLLBACK" -eq 1 ]; then
 fi
 
 # 6. Fetch & update
-echo "[AstrBot-Iris] Fetching ${REMOTE}/${BRANCH}..."
-run_git_network fetch "$REMOTE" "$BRANCH" --depth=1
-
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+REFSPEC="+refs/heads/${BRANCH}:refs/remotes/${REMOTE}/${BRANCH}"
 if [ "$FORCE" -eq 1 ]; then
-  git checkout -B "$BRANCH" "${REMOTE}/${BRANCH}"
+  echo "[AstrBot-Iris] Fetching ${REMOTE}/${BRANCH}..."
+  run_git_network fetch "$REMOTE" "$REFSPEC" --depth=1
+  git checkout -f -B "$BRANCH" "${REMOTE}/${BRANCH}"
   git reset --hard "${REMOTE}/${BRANCH}"
+elif [ "$CURRENT_BRANCH" != "$BRANCH" ]; then
+  echo "[AstrBot-Iris] Fetching ${REMOTE}/${BRANCH}..."
+  run_git_network fetch "$REMOTE" "$REFSPEC" --depth=1
+  git checkout -B "$BRANCH" "${REMOTE}/${BRANCH}"
 else
-  CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-  if [ "$CURRENT_BRANCH" != "$BRANCH" ]; then
-    git checkout -B "$BRANCH" "${REMOTE}/${BRANCH}"
-  else
-    run_git_network pull --ff-only "$REMOTE" "$BRANCH"
-  fi
+  echo "[AstrBot-Iris] Pulling ${REMOTE}/${BRANCH} (fast-forward only)..."
+  run_git_network pull --ff-only "$REMOTE" "$BRANCH"
 fi
 
 # 7. Atomic WebUI sync
