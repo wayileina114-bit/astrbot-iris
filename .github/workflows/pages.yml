@@ -5,78 +5,116 @@ on:
     branches: ["main"]
     paths:
       - "site/**"
+      - "design/tokens.json"
+      - "design/sync-tokens.mjs"
+      - "design/check-site.mjs"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "site/**"
+      - "design/tokens.json"
+      - "design/sync-tokens.mjs"
+      - "design/check-site.mjs"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: "pages"
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v7.2.0
         with:
           node-version: "24.13.0"
 
-      - name: Verify site assets and scripts
-        id: verify-site
+      - name: Verify site assets, scripts, i18n, contrast and tokens
         run: |
           set -euo pipefail
-          for js in site/app.js site/i18n.js site/optics.js site/boot.js; do
-            node --check "$js"
-          done
+          node design/check-site.mjs
           python3 - <<'PY'
-          import pathlib
-          import re
-          import sys
-          import xml.etree.ElementTree as ET
-          from urllib.parse import unquote, urlsplit
-
-          site = pathlib.Path("site")
-          svg_files = sorted((site / "assets").glob("*.svg"))
+          import pathlib, sys, xml.etree.ElementTree as ET
+          svg_files = sorted((pathlib.Path("site") / "assets").glob("*.svg"))
           if not svg_files:
               print("No SVG files found under site/assets", file=sys.stderr)
               sys.exit(1)
           for svg in svg_files:
               ET.parse(svg)
-
-          index_html = (site / "index.html").read_text(encoding="utf-8")
-          missing = []
-          for rel in ("assets/og-cover.png", "boot.js"):
-              if not (site / rel).is_file():
-                  missing.append(rel)
-
-          for match in re.finditer(r'\b(?:src|href)\s*=\s*["\']([^"\']+)["\']', index_html, flags=re.IGNORECASE):
-              ref = match.group(1).strip()
-              if not ref or ref.startswith(("#", "//", "data:", "mailto:")):
-                  continue
-              parsed = urlsplit(ref)
-              if parsed.scheme or parsed.netloc:
-                  continue
-              decoded = unquote(parsed.path).lstrip("/")
-              if decoded and not (site / decoded).is_file():
-                  missing.append(decoded)
-
-          if missing:
-              print("Missing site static assets:", ", ".join(sorted(set(missing))), file=sys.stderr)
-              sys.exit(1)
-          print(f"Verified {len(svg_files)} SVG(s) and all local assets referenced by site/index.html.")
+          ET.parse(pathlib.Path("site") / "sitemap.xml")
+          print(f"XML parsed {len(svg_files)} SVG(s) + sitemap.xml.")
           PY
           node design/sync-tokens.mjs --check
+
+  deploy:
+    needs: verify
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "24.13.0"
+
+      - name: Stamp asset versions & sitemap lastmod
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const fs = require('node:fs');
+          const sha = (process.env.GITHUB_SHA || 'dev').slice(0, 8);
+          const today = new Date().toISOString().slice(0, 10);
+
+          const indexPath = 'site/index.html';
+          let html = fs.readFileSync(indexPath, 'utf8');
+          html = html.replace(
+            /(href|src)="(\.\/(?:optics\.css|styles\.css|boot\.js|app\.js|optics\.js|i18n\.js))"/g,
+            `$1="$2?v=${sha}"`
+          );
+          fs.writeFileSync(indexPath, html, 'utf8');
+
+          const appPath = 'site/app.js';
+          let appJs = fs.readFileSync(appPath, 'utf8');
+          appJs = appJs.replace(
+            /from\s+'(\.\/(?:i18n|optics)\.js)'/g,
+            `from '$1?v=${sha}'`
+          );
+          fs.writeFileSync(appPath, appJs, 'utf8');
+
+          const sitemapPath = 'site/sitemap.xml';
+          let xml = fs.readFileSync(sitemapPath, 'utf8');
+          if (xml.includes('<lastmod>')) {
+            xml = xml.replace(/<lastmod>[^<]*<\/lastmod>/, `<lastmod>${today}</lastmod>`);
+          } else {
+            xml = xml.replace('</loc>', `</loc>\n    <lastmod>${today}</lastmod>`);
+          }
+          fs.writeFileSync(sitemapPath, xml, 'utf8');
+          console.log(`Stamped ?v=${sha} and sitemap lastmod=${today}`);
+          JS
 
       - name: Setup Pages
         uses: actions/configure-pages@v6.0.0

@@ -139,12 +139,14 @@ html[data-theme="light"] {
   opacity: var(--specular-opacity, 0);
   transition: opacity 300ms cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
-  z-index: 2;
+  z-index: 0;
 }
 
-/* Keep foreground content inside specular surfaces crisp & above sheen */
-:where([data-specular] > :not(.optics-specular-sheen):not([aria-hidden="true"])) {
+/* Keep foreground content inside specular / magnetic surfaces crisp & above sheen (0) and glow (1) */
+:where([data-specular] > :not(.optics-specular-sheen):not([aria-hidden="true"])),
+:where([data-magnetic] > :not(.optics-specular-sheen):not([aria-hidden="true"])) {
   position: relative;
+  z-index: 2;
 }
 
 /* ---------------- 3. Magnetic Luminous Buttons ---------------- */

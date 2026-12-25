@@ -454,12 +454,12 @@ processDualMarkerFile(
   true
 );
 
-// 5: site/optics.css (optional marker-gated in both modes)
+// 5: site/optics.css (required in --check; marker-gated on write)
 processDualMarkerFile(
   path.join(coreRoot, 'site', 'optics.css'),
   buildSiteOpticsBlock(d, DARK_START, DARK_END),
   buildSiteOpticsBlock(l, LIGHT_START, LIGHT_END),
-  false
+  true
 );
 
 if (driftErrors.length > 0) {
