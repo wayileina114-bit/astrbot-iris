@@ -207,14 +207,15 @@ if ($SchannelNoRevoke) {
 }
 
 $currentBranch = ((Invoke-Git -Args @("rev-parse", "--abbrev-ref", "HEAD") -Quiet) -join "").Trim()
+$fetchRefspec = "+refs/heads/${Branch}:refs/remotes/${Remote}/${Branch}"
 if ($Force) {
     Write-Host "[AstrBot-Iris] Fetching $Remote/$Branch..." -ForegroundColor Cyan
-    Invoke-Git -Args ($gitNetPrefix + @("fetch", $Remote, $Branch, "--depth=1")) -AllowNetworkHints | Out-Null
-    Invoke-Git -Args @("checkout", "-B", $Branch, "$Remote/$Branch") | Out-Null
+    Invoke-Git -Args ($gitNetPrefix + @("fetch", $Remote, $fetchRefspec, "--depth=1")) -AllowNetworkHints | Out-Null
+    Invoke-Git -Args @("checkout", "-f", "-B", $Branch, "$Remote/$Branch") | Out-Null
     Invoke-Git -Args @("reset", "--hard", "$Remote/$Branch") | Out-Null
 } elseif ($currentBranch -ne $Branch) {
     Write-Host "[AstrBot-Iris] Fetching $Remote/$Branch..." -ForegroundColor Cyan
-    Invoke-Git -Args ($gitNetPrefix + @("fetch", $Remote, $Branch, "--depth=1")) -AllowNetworkHints | Out-Null
+    Invoke-Git -Args ($gitNetPrefix + @("fetch", $Remote, $fetchRefspec, "--depth=1")) -AllowNetworkHints | Out-Null
     Invoke-Git -Args @("checkout", "-B", $Branch, "$Remote/$Branch") | Out-Null
 } else {
     Write-Host "[AstrBot-Iris] Pulling $Remote/$Branch (fast-forward only)..." -ForegroundColor Cyan

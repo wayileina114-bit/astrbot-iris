@@ -85,7 +85,7 @@ jobs:
           mkdir -p astrbot/dashboard
           cp -R dashboard/dist astrbot/dashboard/dist
           mkdir -p /tmp/iris-release-pkg
-          rm -rf /tmp/iris-release-pkg/dist
+          rm -rf /tmp/iris-release-pkg/dist /tmp/astrbot-iris-webui-dist.zip /tmp/astrbot-iris-webui-dist.zip.sha256
           cp -R dashboard/dist /tmp/iris-release-pkg/dist
           (cd /tmp/iris-release-pkg && zip -qr /tmp/astrbot-iris-webui-dist.zip dist)
           (cd /tmp && sha256sum astrbot-iris-webui-dist.zip > astrbot-iris-webui-dist.zip.sha256)
