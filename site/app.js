@@ -1,4 +1,4 @@
-import { I18N } from './i18n.js';
+import { I18N, REPO_URL } from './i18n.js';
 import {
   initOptics,
   mountObservatory,
@@ -6,39 +6,18 @@ import {
   animateNumber,
   emitSparkles,
   refreshOptics,
+  bindSpecular,
 } from './optics.js';
 
 const STORAGE_LANG_KEY = 'astrbot_iris_lang';
 const STORAGE_THEME_KEY = 'astrbot_iris_theme';
 
-const state = {
-  lang: readStorage(STORAGE_LANG_KEY) === 'en' ? 'en' : 'zh',
-  theme: readStorage(STORAGE_THEME_KEY) === 'light' ? 'light' : 'dark',
-  consoleTab: 'memory',
-  selectedMemoryId: 'mem-1',
-  showVerify: true,
-  highlightDelta: false,
-  deskFilter: 'all',
-  openedCapsules: new Set(),
-  mriLens: 'resonance',
-  selectedNodeId: 'n1',
-  simulateOutage: false,
-  cooldownSec: 0,
-  cooldownTimer: null,
-  routeTiers: {
-    chat: 'flagship',
-    recall: 'balanced',
-    diary: 'balanced',
-    media: 'local',
-  },
-  selectedLayerId: 'layer-soul',
-  pluginFilter: 'all',
-  installTab: 'release',
-  updateOs: 'win',
-  lastFocusBeforeLightbox: null,
-};
-
-let observatory = null;
+const VALID_LANGS = new Set(['zh', 'en']);
+const VALID_THEMES = new Set(['dark', 'light']);
+const VALID_TABS = new Set(['memory', 'desk', 'mri', 'routing']);
+const VALID_LENSES = new Set(['resonance', 'associative', 'sleep']);
+const VALID_INSTALL_TABS = new Set(['release', 'update', 'source']);
+const VALID_OS = new Set(['win', 'unix']);
 
 function readStorage(key) {
   try {
@@ -56,8 +35,98 @@ function writeStorage(key, value) {
   }
 }
 
+function sniffLang() {
+  const navLang = (navigator.language || (navigator.languages && navigator.languages[0]) || '').toLowerCase();
+  return navLang.startsWith('zh') ? 'zh' : navLang ? 'en' : 'zh';
+}
+
+function sniffTheme() {
+  if (window.matchMedia?.('(prefers-color-scheme: light)').matches) return 'light';
+  return 'dark';
+}
+
+function sniffOs() {
+  const raw = (
+    navigator.userAgentData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    ''
+  ).toLowerCase();
+  return raw.includes('win') ? 'win' : 'unix';
+}
+
+function resolveInitialState() {
+  const params = new URLSearchParams(window.location.search);
+  const qLang = params.get('lang');
+  const qTheme = params.get('theme');
+  const qTab = params.get('tab');
+  const qLens = params.get('lens');
+  const qInstall = params.get('install');
+  const qOs = params.get('os');
+
+  const storedLang = readStorage(STORAGE_LANG_KEY);
+  const storedTheme = readStorage(STORAGE_THEME_KEY);
+
+  return {
+    lang: VALID_LANGS.has(qLang) ? qLang : VALID_LANGS.has(storedLang) ? storedLang : sniffLang(),
+    theme: VALID_THEMES.has(qTheme) ? qTheme : VALID_THEMES.has(storedTheme) ? storedTheme : sniffTheme(),
+    consoleTab: VALID_TABS.has(qTab) ? qTab : 'memory',
+    mriLens: VALID_LENSES.has(qLens) ? qLens : 'resonance',
+    installTab: VALID_INSTALL_TABS.has(qInstall) ? qInstall : 'release',
+    updateOs: VALID_OS.has(qOs) ? qOs : sniffOs(),
+  };
+}
+
+const initial = resolveInitialState();
+
+const state = {
+  lang: initial.lang,
+  theme: initial.theme,
+  consoleTab: initial.consoleTab,
+  selectedMemoryId: 'mem-1',
+  showVerify: true,
+  highlightDelta: false,
+  deskFilter: 'all',
+  selectedDeskId: 'desk-3',
+  openedCapsules: new Set(),
+  mriLens: initial.mriLens,
+  selectedNodeId: 'n1',
+  simulateOutage: false,
+  cooldownSec: 0,
+  cooldownTimer: null,
+  activeRouteLane: null,
+  routeTiers: {
+    chat: 'flagship',
+    recall: 'balanced',
+    diary: 'balanced',
+    media: 'local',
+  },
+  selectedLayerId: 'layer-core',
+  pluginFilter: 'all',
+  installTab: initial.installTab,
+  updateOs: initial.updateOs,
+  lastFocusBeforeLightbox: null,
+};
+
+let observatory = null;
+
+/* Cached DOM refs built once per language for zero-jank in-place patching */
+const dom = {
+  dock: null,
+  memory: null,
+  desk: null,
+  mri: null,
+  routing: null,
+  arch: null,
+  plugins: null,
+};
+
 function getByPath(obj, path) {
   return path.split('.').reduce((acc, part) => (acc && part in acc ? acc[part] : undefined), obj);
+}
+
+function formatTemplate(str, vars = {}) {
+  return String(str).replace(/\{(\w+)\}/g, (_, key) => (key in vars ? String(vars[key]) : `{${key}}`));
 }
 
 function el(tag, attrs = {}, children = []) {
@@ -92,12 +161,47 @@ function dict() {
   return I18N[state.lang] || I18N.zh;
 }
 
+function announce(message) {
+  const region = document.getElementById('live-announcer');
+  if (!region || !message) return;
+  region.textContent = '';
+  requestAnimationFrame(() => {
+    region.textContent = message;
+  });
+}
+
+function buildViewUrl() {
+  const url = new URL(window.location.href);
+  const params = new URLSearchParams();
+  params.set('lang', state.lang);
+  params.set('theme', state.theme);
+  params.set('tab', state.consoleTab);
+  if (state.consoleTab === 'mri' || state.mriLens !== 'resonance') {
+    params.set('lens', state.mriLens);
+  }
+  if (state.installTab !== 'release') {
+    params.set('install', state.installTab);
+  }
+  params.set('os', state.updateOs);
+  url.search = params.toString();
+  return url;
+}
+
+function syncUrlState() {
+  try {
+    const nextUrl = buildViewUrl();
+    window.history.replaceState(null, '', nextUrl.toString());
+  } catch {
+    // Ignore history API restrictions in opaque file:// contexts.
+  }
+}
+
 function getArchAssetPath() {
   const langSuffix = state.lang === 'en' ? '-en' : '';
   return `./assets/architecture${langSuffix}-${state.theme}.svg`;
 }
 
-function syncThemeAndAssets() {
+function syncThemeAndAssets({ immediate = false } = {}) {
   const t = dict();
   document.documentElement.setAttribute('data-theme', state.theme);
   document.documentElement.setAttribute('lang', state.lang === 'en' ? 'en' : 'zh-CN');
@@ -124,6 +228,11 @@ function syncThemeAndAssets() {
     themeBtn.setAttribute('aria-label', isLight ? t.nav.themeToDark : t.nav.themeToLight);
   }
 
+  const winTitle = document.getElementById('console-win-title');
+  if (winTitle) {
+    winTitle.textContent = isLight ? t.console.winTitleLight : t.console.winTitleDark;
+  }
+
   const langZh = document.getElementById('lang-zh');
   const langEn = document.getElementById('lang-en');
   if (langZh && langEn) {
@@ -148,7 +257,7 @@ function syncThemeAndAssets() {
   }
 
   if (observatory) {
-    observatory.setTheme(state.theme);
+    observatory.setTheme(state.theme, immediate ? { immediate: true } : undefined);
   }
 }
 
@@ -163,6 +272,14 @@ function applyStaticI18n() {
     const val = getByPath(t, key);
     if (typeof val === 'string') {
       node.textContent = val;
+    }
+  });
+
+  document.querySelectorAll('[data-i18n-aria]').forEach((node) => {
+    const key = node.getAttribute('data-i18n-aria');
+    const val = getByPath(t, key);
+    if (typeof val === 'string') {
+      node.setAttribute('aria-label', val);
     }
   });
 
@@ -183,6 +300,14 @@ function applyStaticI18n() {
     const expanded = menuBtn.getAttribute('aria-expanded') === 'true';
     menuBtn.setAttribute('aria-label', expanded ? t.nav.menuClose : t.nav.menuOpen);
   }
+
+  const zoomBtn = document.getElementById('arch-lightbox-zoom');
+  const lightboxImg = document.getElementById('arch-lightbox-img');
+  if (zoomBtn && lightboxImg) {
+    const zoomed = lightboxImg.classList.contains('is-zoomed');
+    zoomBtn.textContent = zoomed ? t.arch.zoomOut : t.arch.zoomIn;
+    zoomBtn.setAttribute('aria-pressed', String(zoomed));
+  }
 }
 
 function updateTabIndicator(tablistId, indicatorId) {
@@ -199,72 +324,161 @@ function updateTabIndicator(tablistId, indicatorId) {
   indicator.style.transform = `translateX(${Math.max(0, offsetX)}px)`;
 }
 
-/* ---------------- Hero Live Telemetry Dock ---------------- */
+function selectTabGroup(tablistId, indicatorId, attrName, value, panelPrefix) {
+  const list = document.getElementById(tablistId);
+  if (!list) return;
+  list.querySelectorAll('[role="tab"]').forEach((tab) => {
+    const selected = tab.getAttribute(attrName) === value;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.setAttribute('tabindex', selected ? '0' : '-1');
+    const panel = document.getElementById(`${panelPrefix}${tab.getAttribute(attrName)}`);
+    if (panel) panel.hidden = !selected;
+  });
+  updateTabIndicator(tablistId, indicatorId);
+}
 
-function renderHeroDock() {
+function focusConsoleHeading(tabName) {
+  const heading = document.getElementById(`panel-${tabName}-heading`);
+  if (!heading) return;
+  requestAnimationFrame(() => {
+    heading.focus({ preventScroll: true });
+  });
+}
+
+function navigateToConsoleTab(tabName, { scroll = true, focusHeading = true } = {}) {
+  state.consoleTab = tabName;
+  selectTabGroup('console-tablist', 'console-tab-indicator', 'data-console-tab', tabName, 'panel-');
+  syncCooldownTimerState();
+  syncUrlState();
+  if (scroll) {
+    document.getElementById('console')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  if (focusHeading) {
+    focusConsoleHeading(tabName);
+  }
+}
+
+function locateMriNode(nodeId) {
+  state.selectedNodeId = nodeId;
+  navigateToConsoleTab('mri', { scroll: true, focusHeading: false });
+  patchMri();
+  patchHeroDock();
+  requestAnimationFrame(() => {
+    const ref = dom.mri?.nodeRefs.get(nodeId);
+    ref?.g?.focus({ preventScroll: true });
+  });
+}
+
+/* ---------------- Hero Live Telemetry Dock (build once per lang, patch live) ---------------- */
+
+function buildHeroDock() {
   const t = dict().hero;
   const grid = document.getElementById('hero-dock-grid');
   if (!grid) return;
+
   grid.textContent = '';
+  const tiles = new Map();
 
   for (const item of t.dockItems) {
+    const metricEl = el('span', { className: `tone-pill ${item.tone} tabular mono`, textContent: item.metric });
+    const subEl = el('span', { className: 'dock-tile-sub', textContent: item.sub });
     const tile = el(
       'button',
       {
         type: 'button',
         className: `dock-tile tone-${item.tone}`,
         'data-specular': '',
-        onClick: (e) => {
-          emitSparkles(e.currentTarget, item.tone);
-          state.consoleTab = item.tab;
-          selectTabGroup('console-tablist', 'console-tab-indicator', 'data-console-tab', item.tab, 'panel-');
-          document.getElementById('console')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        onClick: () => {
+          navigateToConsoleTab(item.tab, { scroll: true, focusHeading: true });
         },
       },
       [
         el('div', { className: 'dock-tile-top' }, [
           el('span', { className: 'dock-tile-title', textContent: item.label }),
-          el('span', { className: `tone-pill ${item.tone} tabular mono`, textContent: item.metric }),
+          metricEl,
         ]),
         el('div', { className: 'dock-tile-foot' }, [
-          el('span', { className: 'dock-tile-sub', textContent: item.sub }),
+          subEl,
           el('span', { className: 'dock-tile-arrow', 'aria-hidden': 'true', textContent: '↗' }),
         ]),
         el('span', { className: 'dock-tile-bar', 'aria-hidden': 'true' }),
       ],
     );
     grid.appendChild(tile);
+    bindSpecular?.(tile);
+    tiles.set(item.tab, { tile, metricEl, subEl, baseItem: item });
+  }
+
+  dom.dock = { tiles };
+  patchHeroDock();
+}
+
+function patchHeroDock() {
+  if (!dom.dock) return;
+  const t = dict();
+  const h = t.hero;
+
+  const memTile = dom.dock.tiles.get('memory');
+  if (memTile) {
+    const activeMem = t.console.memory.items.find((x) => x.id === state.selectedMemoryId) || t.console.memory.items[0];
+    memTile.subEl.textContent = formatTemplate(h.dockMemorySub, { score: activeMem.confidenceScore });
+  }
+
+  const deskTile = dom.dock.tiles.get('desk');
+  if (deskTile) {
+    const totalCapsules = t.console.desk.items.filter((i) => i.type === 'capsule').length;
+    const openedCount = state.openedCapsules.size;
+    deskTile.metricEl.textContent = formatTemplate(h.dockCapsuleMetric, { opened: openedCount, total: totalCapsules });
+    deskTile.metricEl.className = `tone-pill ${openedCount > 0 ? 'ok' : 'gold'} tabular mono`;
+  }
+
+  const mriTile = dom.dock.tiles.get('mri');
+  if (mriTile) {
+    const lensName = t.console.mri.lenses[state.mriLens] || t.console.mri.lenses.resonance;
+    mriTile.subEl.textContent = formatTemplate(h.dockMriSub, { lens: lensName });
+  }
+
+  const routingTile = dom.dock.tiles.get('routing');
+  if (routingTile) {
+    if (state.simulateOutage) {
+      routingTile.tile.className = 'dock-tile tone-warn';
+      routingTile.metricEl.className = 'tone-pill warn tabular mono';
+      routingTile.metricEl.textContent = formatTemplate(h.dockRoutingFallback, { sec: state.cooldownSec });
+      routingTile.subEl.textContent = h.dockRoutingSubFallback;
+    } else {
+      routingTile.tile.className = 'dock-tile tone-ok';
+      routingTile.metricEl.className = 'tone-pill ok tabular mono';
+      routingTile.metricEl.textContent = h.dockRoutingHealthy;
+      routingTile.subEl.textContent = h.dockRoutingSubHealthy;
+    }
   }
 }
 
-/* ---------------- Console: Memory Trace ---------------- */
+/* ---------------- Console: Memory Trace (in-place patch) ---------------- */
 
-function renderMemory(shouldAnimateMetrics = false) {
+function buildMemory() {
   const t = dict().console.memory;
   const list = document.getElementById('memory-list');
   const inspector = document.getElementById('memory-inspector');
   if (!list || !inspector) return;
 
   list.textContent = '';
-  for (const item of t.items) {
-    const isSelected = item.id === state.selectedMemoryId;
-    const deltaTone = item.delta === 'updated' ? 'gold' : item.delta === 'compressed' ? 'cyan' : 'ok';
-    const cls = ['memory-item'];
-    if (isSelected) cls.push('is-selected');
-    if (state.highlightDelta) cls.push('is-delta-highlight');
+  const items = new Map();
 
+  for (const item of t.items) {
+    const deltaTone = item.delta === 'updated' ? 'gold' : item.delta === 'compressed' ? 'cyan' : 'ok';
     const card = el(
       'button',
       {
         type: 'button',
-        className: cls.join(' '),
+        className: 'memory-item',
         'data-delta': item.delta,
         'data-specular': '',
-        'aria-pressed': String(isSelected),
+        'aria-pressed': 'false',
         onClick: () => {
           state.selectedMemoryId = item.id;
-          renderMemory(true);
-          refreshOptics();
+          patchMemory(true);
+          patchHeroDock();
         },
       },
       [
@@ -281,95 +495,142 @@ function renderMemory(shouldAnimateMetrics = false) {
       ],
     );
     list.appendChild(card);
-  }
-
-  const active = t.items.find((x) => x.id === state.selectedMemoryId) || t.items[0];
-  const confEl = document.getElementById('mem-metric-confidence');
-  const redEl = document.getElementById('mem-metric-reduction');
-  const offEl = document.getElementById('mem-metric-verified');
-
-  if (shouldAnimateMetrics) {
-    if (confEl) animateNumber(confEl, active.confidenceScore);
-    if (redEl) animateNumber(redEl, active.reduction);
-    if (offEl) animateNumber(offEl, active.offsets);
-  } else {
-    if (confEl) confEl.textContent = active.confidenceScore;
-    if (redEl) redEl.textContent = active.reduction;
-    if (offEl) offEl.textContent = active.offsets;
+    bindSpecular?.(card);
+    items.set(item.id, { card, data: item });
   }
 
   inspector.textContent = '';
-  inspector.appendChild(el('h4', { className: 'inspector-title', textContent: t.inspectorTitle }));
-
-  if (state.showVerify && Array.isArray(t.chainSteps)) {
-    const chainNodes = [];
+  const chainNodes = [];
+  if (Array.isArray(t.chainSteps)) {
     t.chainSteps.forEach((step, idx) => {
       if (idx > 0) {
         chainNodes.push(el('span', { className: 'chain-arrow', 'aria-hidden': 'true', textContent: '→' }));
       }
       chainNodes.push(el('span', { className: `chain-step is-step-${idx + 1}`, textContent: step }));
     });
-    inspector.appendChild(
-      el('div', { className: 'provenance-chain', 'aria-label': t.inspectorTitle }, chainNodes),
-    );
   }
+  const chainEl = el('div', { className: 'provenance-chain', 'aria-label': t.inspectorTitle }, chainNodes);
+  const authorityDd = el('dd');
+  const sourceDd = el('dd', { className: 'mono' });
+  const moduleDd = el('dd', { className: 'mono' });
+  const snapshotDd = el('dd');
+  const quoteDd = el('dd', { className: 'quote-box' });
+  const quoteWrap = el('div', {}, [el('dt', { textContent: t.quoteLabel }), quoteDd]);
 
-  const dl = el('dl', { className: 'inspector-kv' }, [
-    el('div', {}, [
-      el('dt', { textContent: t.authorityLabel }),
-      el('dd', { textContent: `${active.confidence} · ${active.deltaText}` }),
-    ]),
-    el('div', {}, [
-      el('dt', { textContent: t.sourceLabel }),
-      el('dd', { className: 'mono', textContent: active.source }),
-    ]),
-    el('div', {}, [
-      el('dt', { textContent: t.moduleLabel }),
-      el('dd', { className: 'mono', textContent: active.module }),
-    ]),
-    el('div', {}, [
-      el('dt', { textContent: t.snapshotLabel }),
-      el('dd', { textContent: active.snapshot }),
-    ]),
-  ]);
-
-  if (state.showVerify) {
-    dl.appendChild(
-      el('div', {}, [
-        el('dt', { textContent: t.quoteLabel }),
-        el('dd', { className: 'quote-box', textContent: active.quote }),
-      ]),
-    );
-  }
-
-  inspector.appendChild(dl);
-}
-
-/* ---------------- Console: Shared Desk ---------------- */
-
-function renderDesk() {
-  const t = dict().console.desk;
-  const grid = document.getElementById('desk-grid');
-  if (!grid) return;
-
-  document.querySelectorAll('[data-desk-filter]').forEach((btn) => {
-    btn.setAttribute('aria-pressed', String(btn.getAttribute('data-desk-filter') === state.deskFilter));
+  const jumpBtn = el('button', {
+    type: 'button',
+    className: 'inspector-jump-btn',
+    textContent: `↗ ${t.jumpToMri}`,
+    onClick: () => {
+      const targetId = jumpBtn.getAttribute('data-mri-node') || 'n1';
+      locateMriNode(targetId);
+    },
   });
 
-  grid.textContent = '';
-  const visible = t.items.filter((item) => state.deskFilter === 'all' || item.type === state.deskFilter);
+  inspector.appendChild(el('h4', { className: 'inspector-title', textContent: t.inspectorTitle }));
+  inspector.appendChild(chainEl);
+  inspector.appendChild(
+    el('dl', { className: 'inspector-kv' }, [
+      el('div', {}, [el('dt', { textContent: t.authorityLabel }), authorityDd]),
+      el('div', {}, [el('dt', { textContent: t.sourceLabel }), sourceDd]),
+      el('div', {}, [el('dt', { textContent: t.moduleLabel }), moduleDd]),
+      el('div', {}, [el('dt', { textContent: t.snapshotLabel }), snapshotDd]),
+      quoteWrap,
+    ]),
+  );
+  inspector.appendChild(jumpBtn);
 
-  for (const item of visible) {
+  dom.memory = {
+    items,
+    chainEl,
+    authorityDd,
+    sourceDd,
+    moduleDd,
+    snapshotDd,
+    quoteWrap,
+    quoteDd,
+    jumpBtn,
+    confEl: document.getElementById('mem-metric-confidence'),
+    redEl: document.getElementById('mem-metric-reduction'),
+    offEl: document.getElementById('mem-metric-verified'),
+  };
+
+  patchMemory(false);
+}
+
+function patchMemory(shouldAnimateMetrics = false) {
+  if (!dom.memory) return;
+  const t = dict().console.memory;
+
+  for (const [id, ref] of dom.memory.items.entries()) {
+    const isSelected = id === state.selectedMemoryId;
+    ref.card.classList.toggle('is-selected', isSelected);
+    ref.card.classList.toggle('is-delta-highlight', state.highlightDelta);
+    ref.card.setAttribute('aria-pressed', String(isSelected));
+  }
+
+  const active = t.items.find((x) => x.id === state.selectedMemoryId) || t.items[0];
+  if (shouldAnimateMetrics) {
+    if (dom.memory.confEl) animateNumber(dom.memory.confEl, active.confidenceScore);
+    if (dom.memory.redEl) animateNumber(dom.memory.redEl, active.reduction);
+    if (dom.memory.offEl) animateNumber(dom.memory.offEl, active.offsets);
+  } else {
+    if (dom.memory.confEl) dom.memory.confEl.textContent = active.confidenceScore;
+    if (dom.memory.redEl) dom.memory.redEl.textContent = active.reduction;
+    if (dom.memory.offEl) dom.memory.offEl.textContent = active.offsets;
+  }
+
+  dom.memory.chainEl.hidden = !state.showVerify;
+  dom.memory.quoteWrap.hidden = !state.showVerify;
+  dom.memory.authorityDd.textContent = `${active.confidence} · ${active.deltaText}`;
+  dom.memory.sourceDd.textContent = active.source;
+  dom.memory.moduleDd.textContent = active.module;
+  dom.memory.snapshotDd.textContent = active.snapshot;
+  dom.memory.quoteDd.textContent = active.quote;
+  dom.memory.jumpBtn.setAttribute('data-mri-node', active.mriNodeId || 'n1');
+}
+
+/* ---------------- Console: Shared Desk (in-place patch, no nested buttons) ---------------- */
+
+function buildDesk() {
+  const t = dict().console.desk;
+  const grid = document.getElementById('desk-grid');
+  const mriBar = document.getElementById('desk-mri-bar');
+  if (!grid || !mriBar) return;
+
+  grid.textContent = '';
+  const cards = new Map();
+
+  for (const item of t.items) {
     if (item.type === 'capsule') {
-      const opened = state.openedCapsules.has(item.id);
+      const badgePill = el('span', { className: `tone-pill ${item.accent}`, textContent: item.tag });
+      const stateTag = el('span', {
+        className: 'mono',
+        style: 'font-size:0.78rem;color:var(--text-muted);',
+        textContent: t.badgeSealed,
+      });
+      const openBody = el('p', { className: 'desk-card-body', textContent: item.body, hidden: '' });
+      const sealedWrap = el('div', { className: 'desk-card-body is-sealed' }, [
+        el('span', { className: 'wax-seal', 'aria-hidden': 'true' }, [
+          el('span', { className: 'wax-seal-core' }),
+        ]),
+        el('span', { className: 'sealed-text', textContent: t.sealed }),
+      ]);
+      const metaEl = el('div', { className: 'desk-card-meta', textContent: item.meta });
+
       const card = el(
         'button',
         {
           type: 'button',
-          className: `desk-card is-capsule${opened ? ' is-opened' : ''}`,
+          className: 'desk-card is-capsule',
           'data-specular': '',
-          'aria-expanded': String(opened),
+          'aria-expanded': 'false',
+          onFocus: () => {
+            state.selectedDeskId = item.id;
+            patchDeskMriBar();
+          },
           onClick: (e) => {
+            state.selectedDeskId = item.id;
             const wasOpened = state.openedCapsules.has(item.id);
             if (wasOpened) {
               state.openedCapsules.delete(item.id);
@@ -377,43 +638,108 @@ function renderDesk() {
               state.openedCapsules.add(item.id);
               emitSparkles(e.currentTarget, 'gold');
             }
-            renderDesk();
-            refreshOptics();
+            patchDesk();
+            patchHeroDock();
+          },
+        },
+        [
+          el('div', { className: 'desk-card-head' }, [badgePill, stateTag]),
+          el('h4', { className: 'desk-card-title', textContent: item.title }),
+          sealedWrap,
+          openBody,
+          metaEl,
+        ],
+      );
+      grid.appendChild(card);
+      bindSpecular?.(card);
+      cards.set(item.id, { type: 'capsule', item, card, badgePill, stateTag, sealedWrap, openBody, metaEl });
+    } else {
+      const jumpBtn = el('button', {
+        type: 'button',
+        className: 'inspector-jump-btn',
+        textContent: `↗ ${t.jumpToMri}`,
+        onClick: () => locateMriNode(item.mriNodeId || 'n1'),
+      });
+      const card = el(
+        'article',
+        {
+          className: 'desk-card',
+          'data-specular': '',
+          onClick: () => {
+            state.selectedDeskId = item.id;
+            patchDeskMriBar();
           },
         },
         [
           el('div', { className: 'desk-card-head' }, [
-            el('span', { className: `tone-pill ${opened ? 'ok' : item.accent}`, textContent: opened ? t.opened : item.tag }),
-            el('span', { className: 'mono', style: 'font-size:0.78rem;color:var(--text-muted);', textContent: opened ? 'OPEN' : 'SEALED' }),
+            el('span', { className: `tone-pill ${item.accent}`, textContent: item.tag }),
           ]),
           el('h4', { className: 'desk-card-title', textContent: item.title }),
-          opened
-            ? el('p', { className: 'desk-card-body', textContent: item.body })
-            : el('div', { className: 'desk-card-body is-sealed' }, [
-                el('span', { className: 'wax-seal', 'aria-hidden': 'true' }, [
-                  el('span', { className: 'wax-seal-core' }),
-                ]),
-                el('span', { className: 'sealed-text', textContent: t.sealed }),
-              ]),
-          el('div', { className: 'desk-card-meta', textContent: opened ? t.openHint : item.meta }),
+          el('p', { className: 'desk-card-body', textContent: item.body }),
+          el('div', { className: 'desk-card-meta', textContent: item.meta }),
+          jumpBtn,
         ],
       );
       grid.appendChild(card);
-    } else {
-      const card = el('article', { className: 'desk-card', 'data-specular': '' }, [
-        el('div', { className: 'desk-card-head' }, [
-          el('span', { className: `tone-pill ${item.accent}`, textContent: item.tag }),
-        ]),
-        el('h4', { className: 'desk-card-title', textContent: item.title }),
-        el('p', { className: 'desk-card-body', textContent: item.body }),
-        el('div', { className: 'desk-card-meta', textContent: item.meta }),
-      ]);
-      grid.appendChild(card);
+      bindSpecular?.(card);
+      cards.set(item.id, { type: 'note', item, card });
     }
   }
+
+  mriBar.textContent = '';
+  const barLabel = el('span', { className: 'desk-mri-label' });
+  const barJump = el('button', {
+    type: 'button',
+    className: 'inspector-jump-btn',
+    textContent: `↗ ${t.jumpToMri}`,
+    onClick: () => {
+      const targetId = barJump.getAttribute('data-mri-node') || 'n5';
+      locateMriNode(targetId);
+    },
+  });
+  mriBar.appendChild(barLabel);
+  mriBar.appendChild(barJump);
+
+  dom.desk = { cards, barLabel, barJump };
+  patchDesk();
 }
 
-/* ---------------- Console: Subconscious MRI ---------------- */
+function patchDeskMriBar() {
+  if (!dom.desk) return;
+  const t = dict();
+  const deskItem = t.console.desk.items.find((i) => i.id === state.selectedDeskId) || t.console.desk.items[0];
+  const node = t.console.mri.nodes.find((n) => n.id === deskItem.mriNodeId) || t.console.mri.nodes[0];
+  dom.desk.barLabel.textContent = `${t.console.desk.mriBarPrefix} ${deskItem.title} → ${node.label}`;
+  dom.desk.barJump.setAttribute('data-mri-node', node.id);
+}
+
+function patchDesk() {
+  if (!dom.desk) return;
+  const t = dict().console.desk;
+
+  document.querySelectorAll('[data-desk-filter]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(btn.getAttribute('data-desk-filter') === state.deskFilter));
+  });
+
+  for (const ref of dom.desk.cards.values()) {
+    ref.card.hidden = !(state.deskFilter === 'all' || ref.item.type === state.deskFilter);
+    if (ref.type === 'capsule') {
+      const opened = state.openedCapsules.has(ref.item.id);
+      ref.card.classList.toggle('is-opened', opened);
+      ref.card.setAttribute('aria-expanded', String(opened));
+      ref.badgePill.className = `tone-pill ${opened ? 'ok' : ref.item.accent}`;
+      ref.badgePill.textContent = opened ? t.opened : ref.item.tag;
+      ref.stateTag.textContent = opened ? t.badgeOpen : t.badgeSealed;
+      ref.sealedWrap.hidden = opened;
+      ref.openBody.hidden = !opened;
+      ref.metaEl.textContent = opened ? t.openHint : ref.item.meta;
+    }
+  }
+
+  patchDeskMriBar();
+}
+
+/* ---------------- Console: Subconscious MRI (build SVG once, patch in-place) ---------------- */
 
 const MRI_TONE_HEX = {
   indigo: '#8B96FF',
@@ -424,21 +750,15 @@ const MRI_TONE_HEX = {
   rose: '#F472B6',
 };
 
-function renderMri() {
+function buildMri() {
   const t = dict().console.mri;
   const svg = document.getElementById('mri-svg');
   const noteBar = document.getElementById('mri-lens-note');
   const inspector = document.getElementById('mri-inspector');
   if (!svg || !noteBar || !inspector) return;
 
-  document.querySelectorAll('[data-mri-lens]').forEach((btn) => {
-    btn.setAttribute('aria-pressed', String(btn.getAttribute('data-mri-lens') === state.mriLens));
-  });
-
-  noteBar.textContent = t.lensNote[state.mriLens] || t.lensNote.resonance;
   svg.textContent = '';
 
-  // Optical darkroom defs & subtle radial reticle background
   const defs = svgEl('defs');
   const glowFilter = svgEl('filter', { id: 'mri-soft-glow', x: '-60%', y: '-60%', width: '220%', height: '220%' });
   glowFilter.appendChild(svgEl('feGaussianBlur', { stdDeviation: '6', result: 'blur' }));
@@ -473,14 +793,15 @@ function renderMri() {
     'font-family': '"Cascadia Code", "JetBrains Mono", ui-monospace, monospace',
     'letter-spacing': '0.08em',
   });
-  bayTag.textContent = 'MRI BAY · 0B0E17';
+  bayTag.textContent = t.bayTag;
   bgGroup.appendChild(bayTag);
   svg.appendChild(bgGroup);
 
   const nodeMap = new Map(t.nodes.map((n) => [n.id, n]));
-  const selected = nodeMap.get(state.selectedNodeId) || t.nodes[0];
   const coords = (node) => ({ cx: (node.x / 100) * 600, cy: (node.y / 100) * 280 });
 
+  // Base structural edges
+  const edgeEls = [];
   const seenEdges = new Set();
   for (const node of t.nodes) {
     const a = coords(node);
@@ -491,41 +812,60 @@ function renderMri() {
       const target = nodeMap.get(targetId);
       if (!target) continue;
       const b = coords(target);
-      const isActive =
-        node.id === selected.id ||
-        target.id === selected.id ||
-        (state.mriLens === 'sleep' && (node.id === 'n3' || target.id === 'n3'));
-
-      svg.appendChild(
-        svgEl('line', {
-          x1: a.cx,
-          y1: a.cy,
-          x2: b.cx,
-          y2: b.cy,
-          class: `mri-edge${isActive ? ' is-active' : ''}`,
-        }),
-      );
+      const line = svgEl('line', {
+        x1: a.cx,
+        y1: a.cy,
+        x2: b.cx,
+        y2: b.cy,
+        class: 'mri-edge',
+      });
+      svg.appendChild(line);
+      edgeEls.push({ line, from: node.id, to: target.id });
     }
   }
 
+  // Associative cross-diary dashed curved echo arcs
+  const echoEls = [];
+  for (const echo of t.echoes || []) {
+    const aNode = nodeMap.get(echo.from);
+    const bNode = nodeMap.get(echo.to);
+    if (!aNode || !bNode) continue;
+    const a = coords(aNode);
+    const b = coords(bNode);
+    const mx = (a.cx + b.cx) / 2;
+    const my = (a.cy + b.cy) / 2 + echo.curve;
+    const path = svgEl('path', {
+      d: `M ${a.cx} ${a.cy} Q ${mx} ${my} ${b.cx} ${b.cy}`,
+      fill: 'none',
+      stroke: '#63E6F0',
+      'stroke-width': '1.6',
+      'stroke-dasharray': '5 5',
+      'stroke-linecap': 'round',
+      opacity: '0',
+      class: 'mri-echo-arc',
+      'aria-hidden': 'true',
+    });
+    svg.appendChild(path);
+    echoEls.push({ path, from: echo.from, to: echo.to });
+  }
+
+  // 7 star nodes — each ALWAYS carries a permanent transparent focus ring!
+  const nodeRefs = new Map();
   for (const node of t.nodes) {
     const { cx, cy } = coords(node);
-    const isSelected = node.id === selected.id;
-    const isLinked = selected.links.includes(node.id);
     const color = MRI_TONE_HEX[node.tone] || '#8B96FF';
-    const radius = state.mriLens === 'resonance' ? 8 + node.weight * 8 : 11;
 
     const g = svgEl('g', {
       class: 'mri-node-btn',
       role: 'button',
       tabindex: '0',
       'aria-label': node.label,
-      'aria-pressed': String(isSelected),
+      'aria-pressed': 'false',
     });
 
     const selectNode = () => {
       state.selectedNodeId = node.id;
-      renderMri();
+      patchMri();
     };
     g.addEventListener('click', selectNode);
     g.addEventListener('keydown', (e) => {
@@ -535,94 +875,176 @@ function renderMri() {
       }
     });
 
-    if (isSelected || isLinked) {
-      if (isSelected) {
-        g.appendChild(
-          svgEl('circle', {
-            cx,
-            cy,
-            r: radius + 12,
-            fill: color,
-            'fill-opacity': '0.32',
-            filter: 'url(#mri-soft-glow)',
-          }),
-        );
-      }
-      g.appendChild(
-        svgEl('circle', {
-          cx,
-          cy,
-          r: radius + 9,
-          fill: color,
-          'fill-opacity': isSelected ? '0.2' : '0.09',
-          stroke: color,
-          'stroke-opacity': isSelected ? '0.95' : '0.35',
-          'stroke-width': isSelected ? '1.8' : '1',
-          class: `mri-ring${isSelected ? ' is-selected-ring' : ''}`,
-        }),
-      );
-    }
-
-    g.appendChild(
-      svgEl('circle', {
-        cx,
-        cy,
-        r: radius,
-        fill: color,
-        'fill-opacity': isSelected ? '1' : isLinked ? '0.88' : '0.64',
-        stroke: '#0B0E17',
-        'stroke-width': '2',
-      }),
-    );
-
-    const ringOffset = isSelected || isLinked ? 9 : 0;
-    const text = svgEl('text', {
+    // Permanent transparent focus ring so ALL 7 nodes show crisp keyboard focus
+    const focusRing = svgEl('circle', {
+      cx,
+      cy,
+      r: '26',
+      fill: 'none',
+      stroke: 'transparent',
+      'stroke-width': '2',
+      class: 'mri-ring mri-focus-ring',
+    });
+    const glowCircle = svgEl('circle', {
+      cx,
+      cy,
+      r: '24',
+      fill: color,
+      'fill-opacity': '0',
+      filter: 'url(#mri-soft-glow)',
+      'aria-hidden': 'true',
+    });
+    const ringCircle = svgEl('circle', {
+      cx,
+      cy,
+      r: '20',
+      fill: color,
+      'fill-opacity': '0',
+      stroke: color,
+      'stroke-opacity': '0',
+      'stroke-width': '1',
+      class: 'mri-ring',
+    });
+    const coreCircle = svgEl('circle', {
+      cx,
+      cy,
+      r: '11',
+      fill: color,
+      'fill-opacity': '0.64',
+      stroke: '#0B0E17',
+      'stroke-width': '2',
+    });
+    const labelText = svgEl('text', {
       x: cx,
-      y: cy + radius + ringOffset + 19,
+      y: cy + 32,
       'text-anchor': 'middle',
-      fill: isSelected ? '#FFFFFF' : '#CBD2E6',
+      fill: '#CBD2E6',
       'font-size': '12',
-      'font-weight': isSelected ? '650' : '500',
+      'font-weight': '500',
       stroke: '#0B0E17',
       'stroke-width': '4',
       'stroke-linejoin': 'round',
       'paint-order': 'stroke',
     });
-    text.textContent = node.label;
-    g.appendChild(text);
+    labelText.textContent = node.label;
 
+    g.appendChild(focusRing);
+    g.appendChild(glowCircle);
+    g.appendChild(ringCircle);
+    g.appendChild(coreCircle);
+    g.appendChild(labelText);
     svg.appendChild(g);
+
+    nodeRefs.set(node.id, { node, g, focusRing, glowCircle, ringCircle, coreCircle, labelText, cx, cy, color });
   }
 
   inspector.textContent = '';
-  inspector.appendChild(el('h4', { className: 'inspector-title', textContent: `${t.inspectorTitle}: ${selected.label}` }));
+  const titleEl = el('h4', { className: 'inspector-title' });
+  const weightText = el('span', { className: 'tabular mono' });
+  const weightFill = el('div', { className: 'weight-bar-fill' });
+  const layerDd = el('dd', { className: 'mono' });
+  const linksDd = el('dd', { className: 'tabular' });
+  const descDd = el('dd', { style: 'color:var(--text-secondary);' });
+
+  inspector.appendChild(titleEl);
   inspector.appendChild(
     el('dl', { className: 'inspector-kv' }, [
       el('div', {}, [
         el('dt', { textContent: t.nodeWeight }),
         el('dd', {}, [
-          el('span', { className: 'tabular mono', textContent: `${Math.round(selected.weight * 100)}%` }),
-          el('div', { className: 'weight-bar' }, [
-            el('div', { className: 'weight-bar-fill', style: `width:${Math.round(selected.weight * 100)}%` }),
-          ]),
+          weightText,
+          el('div', { className: 'weight-bar' }, [weightFill]),
         ]),
       ]),
-      el('div', {}, [
-        el('dt', { textContent: t.nodeLayer }),
-        el('dd', { className: 'mono', textContent: `astrbot/core/companion/${selected.layer}` }),
-      ]),
-      el('div', {}, [
-        el('dt', { textContent: t.nodeLinks }),
-        el('dd', { className: 'tabular', textContent: String(selected.links.length) }),
-      ]),
-      el('div', {}, [
-        el('dd', { style: 'color:var(--text-secondary);', textContent: selected.desc }),
-      ]),
+      el('div', {}, [el('dt', { textContent: t.nodeLayer }), layerDd]),
+      el('div', {}, [el('dt', { textContent: t.nodeLinks }), linksDd]),
+      el('div', {}, [descDd]),
     ]),
   );
+
+  dom.mri = { noteBar, edgeEls, echoEls, nodeRefs, titleEl, weightText, weightFill, layerDd, linksDd, descDd };
+  patchMri();
 }
 
-/* ---------------- Console: Model Routing & Live Signal Pipeline ---------------- */
+function patchMri() {
+  if (!dom.mri) return;
+  const t = dict().console.mri;
+  const lens = state.mriLens;
+
+  document.querySelectorAll('[data-mri-lens]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(btn.getAttribute('data-mri-lens') === lens));
+  });
+
+  dom.mri.noteBar.textContent = t.lensNote[lens] || t.lensNote.resonance;
+
+  const selected = t.nodes.find((n) => n.id === state.selectedNodeId) || t.nodes[0];
+
+  for (const edge of dom.mri.edgeEls) {
+    const isActive =
+      edge.from === selected.id ||
+      edge.to === selected.id ||
+      (lens === 'sleep' && (edge.from === 'n3' || edge.to === 'n3'));
+    edge.line.classList.toggle('is-active', isActive);
+  }
+
+  // Show real cross-diary dashed arcs on associative lens!
+  for (const echo of dom.mri.echoEls) {
+    const touchesSelected = echo.from === selected.id || echo.to === selected.id;
+    const opacity = lens === 'associative' ? (touchesSelected ? '0.92' : '0.45') : '0';
+    echo.path.setAttribute('opacity', opacity);
+    echo.path.setAttribute('stroke-width', touchesSelected ? '2.2' : '1.4');
+    echo.path.classList.toggle('is-active', lens === 'associative' && touchesSelected);
+  }
+
+  for (const [id, ref] of dom.mri.nodeRefs.entries()) {
+    const isSelected = id === selected.id;
+    const isLinked = selected.links.includes(id);
+    const echoLinked =
+      lens === 'associative' &&
+      dom.mri.echoEls.some(
+        (e) => (e.from === selected.id && e.to === id) || (e.to === selected.id && e.from === id),
+      );
+
+    let radius = 11;
+    if (lens === 'resonance') radius = 8 + ref.node.weight * 8;
+    else if (lens === 'associative') radius = isSelected || echoLinked ? 13.5 : 10;
+    else if (lens === 'sleep') radius = id === 'n3' || ref.node.links.includes('n3') ? 14 : 9.5;
+
+    ref.g.setAttribute('aria-pressed', String(isSelected));
+    ref.focusRing.setAttribute('r', String(radius + 14));
+    ref.glowCircle.setAttribute('r', String(radius + 12));
+    ref.glowCircle.setAttribute('fill-opacity', isSelected ? '0.32' : echoLinked ? '0.16' : '0');
+
+    const showRing = isSelected || isLinked || echoLinked;
+    ref.ringCircle.setAttribute('r', String(radius + 9));
+    ref.ringCircle.setAttribute('fill-opacity', isSelected ? '0.2' : showRing ? '0.09' : '0');
+    ref.ringCircle.setAttribute('stroke-opacity', isSelected ? '0.95' : echoLinked ? '0.72' : isLinked ? '0.35' : '0');
+    ref.ringCircle.setAttribute('stroke-width', isSelected ? '1.8' : '1');
+    ref.ringCircle.classList.toggle('is-selected-ring', isSelected);
+
+    ref.coreCircle.setAttribute('r', String(radius));
+    ref.coreCircle.setAttribute('fill-opacity', isSelected ? '1' : isLinked || echoLinked ? '0.9' : '0.6');
+
+    const ringOffset = showRing ? 9 : 0;
+    ref.labelText.setAttribute('y', String(ref.cy + radius + ringOffset + 19));
+    ref.labelText.setAttribute('fill', isSelected ? '#FFFFFF' : '#CBD2E6');
+    ref.labelText.setAttribute('font-weight', isSelected ? '650' : '500');
+  }
+
+  const pct = Math.round(
+    selected.weight * 100 * (lens === 'associative' ? 0.94 : lens === 'sleep' && selected.id === 'n3' ? 1.06 : 1),
+  );
+  const clampedPct = Math.min(100, Math.max(10, pct));
+
+  dom.mri.titleEl.textContent = `${t.inspectorTitle}: ${selected.label}`;
+  dom.mri.weightText.textContent = `${clampedPct}%`;
+  dom.mri.weightFill.style.width = `${clampedPct}%`;
+  dom.mri.layerDd.textContent = `astrbot/core/companion/${selected.layer}`;
+  dom.mri.linksDd.textContent = String(selected.links.length);
+  dom.mri.descDd.textContent = selected.desc;
+}
+
+/* ---------------- Console: Model Routing & Live 4-Lane Pipeline (in-place patch) ---------------- */
 
 const COOLDOWN_MAX = 18;
 const RING_CIRCUMFERENCE = 56.55;
@@ -634,411 +1056,656 @@ function stopCooldownTimer() {
   }
 }
 
-function updateCooldownVisual() {
-  const t = dict().console.routing;
-  const badge = document.getElementById('pipeline-cooldown-badge');
-  const textEl = document.getElementById('cooldown-text');
-  const arc = document.getElementById('cooldown-arc');
-  if (!badge || !textEl || !arc) return;
+function shouldRunCooldownTimer() {
+  return state.simulateOutage && state.consoleTab === 'routing' && !document.hidden;
+}
 
-  if (state.simulateOutage) {
-    badge.classList.add('is-cooling');
-    textEl.textContent = `${t.pipelineCooldownLabel} ${state.cooldownSec}s`;
-    const ratio = Math.max(0, Math.min(1, state.cooldownSec / COOLDOWN_MAX));
-    arc.setAttribute('stroke-dashoffset', String((1 - ratio) * RING_CIRCUMFERENCE));
+function syncCooldownTimerState() {
+  if (shouldRunCooldownTimer()) {
+    if (state.cooldownTimer === null) {
+      state.cooldownTimer = setInterval(tickCooldown, 1000);
+    }
   } else {
-    badge.classList.remove('is-cooling');
-    textEl.textContent = t.pipelineReadyLabel;
-    arc.setAttribute('stroke-dashoffset', '0');
+    stopCooldownTimer();
   }
 }
 
-function renderPipelineSvg() {
+function tickCooldown() {
+  if (!state.simulateOutage) {
+    stopCooldownTimer();
+    return;
+  }
+  state.cooldownSec -= 1;
+  if (state.cooldownSec <= 0) {
+    // Auto-recover cleanly to primary route!
+    state.cooldownSec = 0;
+    state.simulateOutage = false;
+    stopCooldownTimer();
+    const toggle = document.getElementById('toggle-outage');
+    if (toggle) toggle.checked = false;
+    patchRouting(true, { recovered: true });
+    patchHeroDock();
+    announce(dict().console.routing.recoveredNotice);
+    return;
+  }
+  // Tick updates ONLY countdown text + arc offset (zero SVG rebuild!)
+  patchCooldownTickOnly();
+  patchHeroDock();
+}
+
+function patchCooldownTickOnly() {
+  const t = dict().console.routing;
+  const textEl = document.getElementById('cooldown-text');
+  const arc = document.getElementById('cooldown-arc');
+  const coreSub = document.getElementById('pipe-core-sub');
+  if (textEl) {
+    textEl.textContent = `${t.pipelineCooldownLabel} ${state.cooldownSec}s`;
+  }
+  if (arc) {
+    const ratio = Math.max(0, Math.min(1, state.cooldownSec / COOLDOWN_MAX));
+    arc.setAttribute('stroke-dashoffset', String((1 - ratio) * RING_CIRCUMFERENCE));
+  }
+  if (coreSub) {
+    coreSub.textContent = `${t.pipelineCooldownLabel} (${state.cooldownSec}s)`;
+  }
+}
+
+function computeEstimatedLatencyMs() {
+  const t = dict().console.routing;
+  const tierMs = t.tierLatencyMs || { flagship: 520, balanced: 320, local: 165 };
+  let total = 0;
+  for (const ch of t.channels) {
+    const tier = state.routeTiers[ch.id] || ch.tier;
+    total += tierMs[tier] || 320;
+  }
+  let avg = total / Math.max(1, t.channels.length);
+  if (state.simulateOutage) {
+    avg *= t.fallbackLatencyFactor || 0.82;
+  }
+  return Math.round(avg);
+}
+
+function getPipelinePalette() {
+  const isLight = state.theme === 'light';
+  return {
+    isLight,
+    nodeFill: isLight ? '#FFFFFF' : '#151826',
+    textMain: isLight ? '#15171C' : '#E8EBF4',
+    textSub: isLight ? '#555B68' : '#8D94A8',
+    strokeSoft: isLight ? 'rgba(20,22,28,0.14)' : 'rgba(200,210,255,0.20)',
+    primaryColor: isLight ? '#0C6E36' : '#3DD68C',
+    warnColor: isLight ? '#8A4F10' : '#F5A524',
+    errColor: isLight ? '#B03219' : '#FF7A59',
+    indigoColor: isLight ? '#3F4BD8' : '#8B96FF',
+    cyanColor: isLight ? '#076E84' : '#63E6F0',
+    violetColor: isLight ? '#6D28D9' : '#B392FF',
+  };
+}
+
+function buildRouting() {
   const t = dict().console.routing;
   const svg = document.getElementById('pipeline-svg');
-  if (!svg) return;
-  svg.textContent = '';
+  const list = document.getElementById('routing-list');
+  if (!svg || !list) return;
 
-  const isDown = state.simulateOutage;
-  const isLight = state.theme === 'light';
-  const nodeFill = isLight ? '#FFFFFF' : '#151826';
-  const textMain = isLight ? '#15171C' : '#E8EBF4';
-  const textSub = isLight ? '#555B68' : '#8D94A8';
-  const strokeSoft = isLight ? 'rgba(20,22,28,0.14)' : 'rgba(200,210,255,0.20)';
-  const primaryColor = isLight ? '#0F8241' : '#3DD68C';
-  const warnColor = isLight ? '#9A5B14' : '#F5A524';
-  const errColor = isLight ? '#C03A20' : '#FF7A59';
-  const indigoColor = isLight ? '#3F4BD8' : '#8B96FF';
-  const cyanColor = isLight ? '#0A8AA3' : '#63E6F0';
+  svg.textContent = '';
+  const pal = getPipelinePalette();
 
   const defs = svgEl('defs');
   const cardShadow = svgEl('filter', { id: 'pipe-card-shadow', x: '-12%', y: '-20%', width: '124%', height: '150%' });
   cardShadow.appendChild(
     svgEl('feDropShadow', {
       dx: '0',
-      dy: isLight ? '3' : '4',
-      stdDeviation: isLight ? '3.5' : '5',
-      'flood-color': isLight ? 'rgba(20,22,28,0.09)' : 'rgba(0,0,0,0.45)',
+      dy: pal.isLight ? '3' : '4',
+      stdDeviation: pal.isLight ? '3.5' : '5',
+      'flood-color': pal.isLight ? 'rgba(20,22,28,0.09)' : 'rgba(0,0,0,0.45)',
     }),
   );
   defs.appendChild(cardShadow);
   svg.appendChild(defs);
 
-  const lanes = [
-    { label: t.pipelineLanes[0], y: 34, color: indigoColor },
-    { label: t.pipelineLanes[1], y: 85, color: cyanColor },
-    { label: t.pipelineLanes[2], y: 136, color: warnColor },
-  ];
+  // 4 input lanes mapped 1:1 to the 4 routing cards
+  const laneYs = [32, 82, 132, 182];
+  const laneColors = ['indigoColor', 'cyanColor', 'warnColor', 'violetColor'];
+  const coreY = 107;
+  const laneRefs = new Map();
 
-  const drawPin = (cx, cy, color, active = true) => {
-    svg.appendChild(
-      svgEl('circle', {
-        cx,
-        cy,
-        r: active ? '3.2' : '2.4',
-        fill: active ? color : strokeSoft,
-        stroke: nodeFill,
-        'stroke-width': '1.4',
-      }),
-    );
+  const makePin = (cx, cy, color) => {
+    const pin = svgEl('circle', {
+      cx,
+      cy,
+      r: '3.2',
+      fill: color,
+      stroke: pal.nodeFill,
+      'stroke-width': '1.4',
+    });
+    svg.appendChild(pin);
+    return pin;
   };
 
-  // Input lane dual-layer optical traces into central Route Core
-  for (const lane of lanes) {
-    const d = `M 164 ${lane.y} C 232 ${lane.y}, 244 85, 314 85`;
-    svg.appendChild(
-      svgEl('path', {
-        d,
-        fill: 'none',
-        stroke: lane.color,
-        'stroke-width': '3.5',
-        'stroke-opacity': isLight ? '0.12' : '0.16',
-      }),
-    );
-    svg.appendChild(
-      svgEl('path', {
-        d,
-        fill: 'none',
-        stroke: lane.color,
-        'stroke-width': '1.9',
-        'stroke-opacity': '0.88',
-        class: 'pipe-flow',
-      }),
-    );
+  t.channels.forEach((ch, idx) => {
+    const y = laneYs[idx];
+    const colorKey = laneColors[idx];
+    const color = pal[colorKey];
+    const d = `M 176 ${y} C 238 ${y}, 248 ${coreY}, 314 ${coreY}`;
 
-    svg.appendChild(
-      svgEl('rect', {
-        x: 16,
-        y: lane.y - 16,
-        width: 148,
-        height: 32,
-        rx: 8,
-        fill: nodeFill,
-        stroke: strokeSoft,
-        'stroke-width': '1',
-        filter: 'url(#pipe-card-shadow)',
-      }),
-    );
-    const lbl = svgEl('text', {
-      x: 90,
-      y: lane.y + 4.5,
+    const group = svgEl('g', { class: 'pipe-lane', 'data-lane-id': ch.id });
+    const traceBase = svgEl('path', {
+      d,
+      fill: 'none',
+      stroke: color,
+      'stroke-width': '3.5',
+      'stroke-opacity': '0.14',
+    });
+    const traceFlow = svgEl('path', {
+      d,
+      fill: 'none',
+      stroke: color,
+      'stroke-width': '1.9',
+      'stroke-opacity': '0.88',
+      class: 'pipe-flow',
+    });
+    const rect = svgEl('rect', {
+      x: 16,
+      y: y - 16,
+      width: 160,
+      height: 32,
+      rx: 8,
+      fill: pal.nodeFill,
+      stroke: pal.strokeSoft,
+      'stroke-width': '1',
+      filter: 'url(#pipe-card-shadow)',
+    });
+    const label = svgEl('text', {
+      x: 84,
+      y: y + 4,
       'text-anchor': 'middle',
-      fill: textMain,
-      'font-size': '12',
+      fill: pal.textMain,
+      'font-size': '11.5',
       'font-weight': '600',
     });
-    lbl.textContent = lane.label;
-    svg.appendChild(lbl);
-    drawPin(164, lane.y, lane.color, true);
-  }
+    label.textContent = t.pipelineLanes[idx] || ch.name;
+    const tierTag = svgEl('text', {
+      x: 158,
+      y: y + 3.5,
+      'text-anchor': 'end',
+      fill: color,
+      'font-size': '9.5',
+      'font-weight': '650',
+      'font-family': '"Cascadia Code", "JetBrains Mono", ui-monospace, monospace',
+    });
+    const pin = svgEl('circle', {
+      cx: 176,
+      cy: y,
+      r: '3.2',
+      fill: color,
+      stroke: pal.nodeFill,
+      'stroke-width': '1.4',
+    });
 
-  // Output path to Primary node (base rail + animated stream)
-  const dPrimary = 'M 456 85 C 504 85, 514 48, 562 48';
-  svg.appendChild(
-    svgEl('path', {
-      d: dPrimary,
-      fill: 'none',
-      stroke: isDown ? errColor : primaryColor,
-      'stroke-width': isDown ? '1.5' : '4.5',
-      'stroke-opacity': isDown ? '0.16' : isLight ? '0.16' : '0.2',
-    }),
-  );
-  svg.appendChild(
-    svgEl('path', {
-      d: dPrimary,
-      fill: 'none',
-      stroke: isDown ? errColor : primaryColor,
-      'stroke-width': isDown ? '1.5' : '2.2',
-      class: `pipe-flow${isDown ? ' is-idle' : ''}`,
-    }),
-  );
+    group.appendChild(traceBase);
+    group.appendChild(traceFlow);
+    group.appendChild(rect);
+    group.appendChild(label);
+    group.appendChild(tierTag);
+    group.appendChild(pin);
+    svg.appendChild(group);
 
-  // Output path to Fallback node (base rail + animated stream)
-  const dFallback = 'M 456 85 C 504 85, 514 122, 562 122';
-  svg.appendChild(
-    svgEl('path', {
-      d: dFallback,
-      fill: 'none',
-      stroke: isDown ? warnColor : strokeSoft,
-      'stroke-width': isDown ? '5' : '1.4',
-      'stroke-opacity': isDown ? (isLight ? '0.18' : '0.24') : '0.35',
-    }),
-  );
-  svg.appendChild(
-    svgEl('path', {
-      d: dFallback,
-      fill: 'none',
-      stroke: isDown ? warnColor : strokeSoft,
-      'stroke-width': isDown ? '2.4' : '1.3',
-      class: `pipe-flow${isDown ? '' : ' is-idle'}`,
-    }),
-  );
+    laneRefs.set(ch.id, { group, traceBase, traceFlow, rect, label, tierTag, pin, colorKey });
+  });
 
-  // Central Route Core (+ subtle warm pulse aura during 429 cooldown)
-  if (isDown) {
-    svg.appendChild(
-      svgEl('rect', {
-        x: 309,
-        y: 52,
-        width: 152,
-        height: 66,
-        rx: 15,
-        fill: 'none',
-        stroke: warnColor,
-        'stroke-opacity': isLight ? '0.26' : '0.35',
-        'stroke-width': '2',
-        class: 'pipe-core-pulse',
-      }),
-    );
-  }
-  svg.appendChild(
-    svgEl('rect', {
-      x: 314,
-      y: 57,
-      width: 142,
-      height: 56,
-      rx: 12,
-      fill: nodeFill,
-      stroke: isDown ? warnColor : indigoColor,
-      'stroke-width': '1.8',
-      filter: 'url(#pipe-card-shadow)',
-    }),
-  );
-  drawPin(314, 85, isDown ? warnColor : indigoColor, true);
-  drawPin(456, 85, isDown ? warnColor : primaryColor, true);
+  // Output paths
+  const dPrimary = `M 456 ${coreY} C 504 ${coreY}, 514 64, 562 64`;
+  const dFallback = `M 456 ${coreY} C 504 ${coreY}, 514 150, 562 150`;
+  const primaryEdgeBase = svgEl('path', { d: dPrimary, fill: 'none', stroke: pal.primaryColor, 'stroke-width': '4.5', 'stroke-opacity': '0.18' });
+  const primaryEdgeFlow = svgEl('path', { d: dPrimary, fill: 'none', stroke: pal.primaryColor, 'stroke-width': '2.2', class: 'pipe-flow' });
+  const fallbackEdgeBase = svgEl('path', { d: dFallback, fill: 'none', stroke: pal.strokeSoft, 'stroke-width': '1.4', 'stroke-opacity': '0.35' });
+  const fallbackEdgeFlow = svgEl('path', { d: dFallback, fill: 'none', stroke: pal.strokeSoft, 'stroke-width': '1.3', class: 'pipe-flow is-idle' });
+  svg.appendChild(primaryEdgeBase);
+  svg.appendChild(primaryEdgeFlow);
+  svg.appendChild(fallbackEdgeBase);
+  svg.appendChild(fallbackEdgeFlow);
+
+  // Route Core
+  const corePulse = svgEl('rect', {
+    x: 309,
+    y: coreY - 33,
+    width: 152,
+    height: 66,
+    rx: 15,
+    fill: 'none',
+    stroke: pal.warnColor,
+    'stroke-opacity': '0',
+    'stroke-width': '2',
+    class: 'pipe-core-pulse',
+  });
+  const coreRect = svgEl('rect', {
+    x: 314,
+    y: coreY - 28,
+    width: 142,
+    height: 56,
+    rx: 12,
+    fill: pal.nodeFill,
+    stroke: pal.indigoColor,
+    'stroke-width': '1.8',
+    filter: 'url(#pipe-card-shadow)',
+  });
+  svg.appendChild(corePulse);
+  svg.appendChild(coreRect);
+  const corePinIn = makePin(314, coreY, pal.indigoColor);
+  const corePinOut = makePin(456, coreY, pal.primaryColor);
   const coreText = svgEl('text', {
     x: 385,
-    y: 82,
+    y: coreY - 3,
     'text-anchor': 'middle',
-    fill: textMain,
+    fill: pal.textMain,
     'font-size': '13',
     'font-weight': '700',
   });
   coreText.textContent = t.pipelineCore;
-  svg.appendChild(coreText);
   const coreSub = svgEl('text', {
+    id: 'pipe-core-sub',
     x: 385,
-    y: 99,
+    y: coreY + 14,
     'text-anchor': 'middle',
-    fill: isDown ? warnColor : primaryColor,
+    fill: pal.primaryColor,
     'font-size': '10.5',
     'font-weight': '600',
   });
-  coreSub.textContent = isDown ? `${t.pipelineCooldownLabel} (${state.cooldownSec}s)` : t.statusActive;
+  svg.appendChild(coreText);
   svg.appendChild(coreSub);
 
   // Primary Node box
-  svg.appendChild(
-    svgEl('rect', {
-      x: 562,
-      y: 24,
-      width: 182,
-      height: 48,
-      rx: 10,
-      fill: nodeFill,
-      stroke: isDown ? errColor : primaryColor,
-      'stroke-width': isDown ? '1.3' : '1.8',
-      'fill-opacity': isDown ? '0.68' : '1',
-      filter: 'url(#pipe-card-shadow)',
-    }),
-  );
-  drawPin(562, 48, isDown ? errColor : primaryColor, !isDown);
-  const pTxt = svgEl('text', {
-    x: 653,
-    y: 45,
-    'text-anchor': 'middle',
-    fill: isDown ? textSub : textMain,
-    'font-size': '12.5',
-    'font-weight': '650',
+  const primaryBox = svgEl('rect', {
+    x: 562,
+    y: 40,
+    width: 182,
+    height: 48,
+    rx: 10,
+    fill: pal.nodeFill,
+    stroke: pal.primaryColor,
+    'stroke-width': '1.8',
+    filter: 'url(#pipe-card-shadow)',
   });
-  pTxt.textContent = t.pipelinePrimaryNode;
-  svg.appendChild(pTxt);
-  const pSub = svgEl('text', {
+  svg.appendChild(primaryBox);
+  const primaryPin = makePin(562, 64, pal.primaryColor);
+  const primaryTitle = svgEl('text', {
     x: 653,
     y: 61,
     'text-anchor': 'middle',
-    fill: isDown ? errColor : primaryColor,
-    'font-size': '10.5',
-    'font-weight': '600',
-  });
-  pSub.textContent = isDown ? 'HTTP 429' : 'OK · 200';
-  svg.appendChild(pSub);
-
-  // Fallback Node box
-  svg.appendChild(
-    svgEl('rect', {
-      x: 562,
-      y: 98,
-      width: 182,
-      height: 48,
-      rx: 10,
-      fill: nodeFill,
-      stroke: isDown ? warnColor : strokeSoft,
-      'stroke-width': isDown ? '2' : '1.2',
-      filter: 'url(#pipe-card-shadow)',
-    }),
-  );
-  drawPin(562, 122, warnColor, isDown);
-  const fTxt = svgEl('text', {
-    x: 653,
-    y: 119,
-    'text-anchor': 'middle',
-    fill: isDown ? textMain : textSub,
+    fill: pal.textMain,
     'font-size': '12.5',
     'font-weight': '650',
   });
-  fTxt.textContent = t.pipelineFallbackNode;
-  svg.appendChild(fTxt);
-  const fSub = svgEl('text', {
+  primaryTitle.textContent = t.pipelinePrimaryNode;
+  const primarySub = svgEl('text', {
     x: 653,
-    y: 135,
+    y: 77,
     'text-anchor': 'middle',
-    fill: isDown ? warnColor : textSub,
+    fill: pal.primaryColor,
     'font-size': '10.5',
     'font-weight': '600',
   });
-  fSub.textContent = isDown ? 'ACTIVE · TAKEOVER' : 'STANDBY';
-  svg.appendChild(fSub);
-}
+  svg.appendChild(primaryTitle);
+  svg.appendChild(primarySub);
 
-function renderRouting(animateLatency = false) {
-  const t = dict().console.routing;
-  const list = document.getElementById('routing-list');
-  const latencyEl = document.getElementById('pipeline-latency');
-  if (!list) return;
+  // Fallback Node box
+  const fallbackBox = svgEl('rect', {
+    x: 562,
+    y: 126,
+    width: 182,
+    height: 48,
+    rx: 10,
+    fill: pal.nodeFill,
+    stroke: pal.strokeSoft,
+    'stroke-width': '1.2',
+    filter: 'url(#pipe-card-shadow)',
+  });
+  svg.appendChild(fallbackBox);
+  const fallbackPin = makePin(562, 150, pal.warnColor);
+  const fallbackTitle = svgEl('text', {
+    x: 653,
+    y: 147,
+    'text-anchor': 'middle',
+    fill: pal.textSub,
+    'font-size': '12.5',
+    'font-weight': '650',
+  });
+  fallbackTitle.textContent = t.pipelineFallbackNode;
+  const fallbackSub = svgEl('text', {
+    x: 653,
+    y: 163,
+    'text-anchor': 'middle',
+    fill: pal.textSub,
+    'font-size': '10.5',
+    'font-weight': '600',
+  });
+  svg.appendChild(fallbackTitle);
+  svg.appendChild(fallbackSub);
 
-  const nextLatency = state.simulateOutage ? t.latencyFallback : t.latencyPrimary;
-  if (latencyEl) {
-    if (animateLatency) animateNumber(latencyEl, nextLatency);
-    else latencyEl.textContent = nextLatency;
-  }
-
-  updateCooldownVisual();
-  renderPipelineSvg();
-
+  // 4 routing cards built once per language
   list.textContent = '';
+  const cards = new Map();
   for (const ch of t.channels) {
-    const activeTier = state.routeTiers[ch.id] || ch.tier;
-    const isDown = state.simulateOutage;
-    const tierSuffix = activeTier === 'flagship' ? 'Pro' : activeTier === 'balanced' ? 'Std' : 'Lite';
-    const primaryName = `${ch.primary} (${tierSuffix})`;
+    const statusPill = el('span', { className: 'tone-pill ok', textContent: t.statusActive });
+    const primaryNodeEl = el('div', { className: 'route-node is-live' });
+    const primaryModelEl = el('span', { className: 'route-node-model mono' });
+    primaryNodeEl.appendChild(el('span', { className: 'route-node-label', textContent: t.primaryLabel }));
+    primaryNodeEl.appendChild(primaryModelEl);
 
-    const card = el('div', { className: `route-card${isDown ? ' is-fallback' : ''}`, 'data-specular': '' }, [
-      el('div', { className: 'route-top' }, [
-        el('div', {}, [
-          el('h4', { className: 'route-name', textContent: ch.name }),
-          el('span', { className: 'route-file mono', textContent: ch.file }),
-        ]),
-        el('span', {
-          className: `tone-pill ${isDown ? 'warn' : 'ok'}`,
-          textContent: isDown ? t.statusFallback : t.statusActive,
-        }),
-      ]),
-      el('p', { className: 'route-note', textContent: ch.note }),
-      el('div', { className: 'route-chain' }, [
-        el('div', { className: `route-node${isDown ? ' is-down' : ' is-live'}` }, [
-          el('span', { className: 'route-node-label', textContent: t.primaryLabel }),
-          el('span', { className: 'route-node-model mono', textContent: primaryName }),
-        ]),
-        el('span', { className: 'route-arrow', 'aria-hidden': 'true', textContent: '->' }),
-        el('div', { className: `route-node${isDown ? ' is-takeover' : ''}` }, [
-          el('span', { className: 'route-node-label', textContent: t.fallbackLabel }),
-          el('span', { className: 'route-node-model mono', textContent: ch.fallback }),
-        ]),
-      ]),
-      el(
-        'div',
-        { className: 'tier-select', role: 'group', 'aria-label': ch.name },
-        Object.entries(t.tierLabels).map(([tierKey, label]) =>
-          el('button', {
-            type: 'button',
-            className: 'tier-btn',
-            'aria-pressed': String(activeTier === tierKey),
-            textContent: label,
-            onClick: () => {
-              state.routeTiers[ch.id] = tierKey;
-              renderRouting(false);
-              refreshOptics();
-            },
-          }),
-        ),
-      ),
+    const fallbackNodeEl = el('div', { className: 'route-node' }, [
+      el('span', { className: 'route-node-label', textContent: t.fallbackLabel }),
+      el('span', { className: 'route-node-model mono', textContent: ch.fallback }),
     ]);
+
+    const tierButtons = new Map();
+    const tierGroup = el(
+      'div',
+      { className: 'tier-select', role: 'group', 'aria-label': ch.name },
+      Object.entries(t.tierLabels).map(([tierKey, label]) => {
+        const btn = el('button', {
+          type: 'button',
+          className: 'tier-btn',
+          'aria-pressed': 'false',
+          textContent: label,
+          onClick: () => {
+            state.routeTiers[ch.id] = tierKey;
+            state.activeRouteLane = ch.id;
+            patchRouting(true);
+          },
+        });
+        tierButtons.set(tierKey, btn);
+        return btn;
+      }),
+    );
+
+    const setActiveLane = () => {
+      if (state.activeRouteLane === ch.id) return;
+      state.activeRouteLane = ch.id;
+      patchPipelineLanesOnly();
+    };
+    const clearActiveLane = () => {
+      if (state.activeRouteLane !== ch.id) return;
+      state.activeRouteLane = null;
+      patchPipelineLanesOnly();
+    };
+
+    const card = el(
+      'div',
+      {
+        className: 'route-card',
+        'data-specular': '',
+        'data-route-id': ch.id,
+        onMouseenter: setActiveLane,
+        onMouseleave: clearActiveLane,
+        onFocusin: setActiveLane,
+        onFocusout: clearActiveLane,
+      },
+      [
+        el('div', { className: 'route-top' }, [
+          el('div', {}, [
+            el('h4', { className: 'route-name', textContent: ch.name }),
+            el('span', { className: 'route-file mono', textContent: ch.file }),
+          ]),
+          statusPill,
+        ]),
+        el('p', { className: 'route-note', textContent: ch.note }),
+        el('div', { className: 'route-chain' }, [
+          primaryNodeEl,
+          el('span', { className: 'route-arrow', 'aria-hidden': 'true', textContent: '->' }),
+          fallbackNodeEl,
+        ]),
+        tierGroup,
+      ],
+    );
     list.appendChild(card);
+    bindSpecular?.(card);
+    cards.set(ch.id, { ch, card, statusPill, primaryNodeEl, primaryModelEl, fallbackNodeEl, tierButtons });
+  }
+
+  dom.routing = {
+    laneRefs,
+    primaryEdgeBase,
+    primaryEdgeFlow,
+    fallbackEdgeBase,
+    fallbackEdgeFlow,
+    corePulse,
+    coreRect,
+    corePinIn,
+    corePinOut,
+    coreText,
+    coreSub,
+    primaryBox,
+    primaryPin,
+    primaryTitle,
+    primarySub,
+    fallbackBox,
+    fallbackPin,
+    fallbackTitle,
+    fallbackSub,
+    cards,
+    latencyEl: document.getElementById('pipeline-latency'),
+    badge: document.getElementById('pipeline-cooldown-badge'),
+    cooldownText: document.getElementById('cooldown-text'),
+    cooldownArc: document.getElementById('cooldown-arc'),
+  };
+
+  patchRouting(false);
+}
+
+function patchPipelineLanesOnly() {
+  if (!dom.routing) return;
+  const t = dict().console.routing;
+  const pal = getPipelinePalette();
+  const hasFocus = Boolean(state.activeRouteLane);
+
+  for (const [id, ref] of dom.routing.laneRefs.entries()) {
+    const color = pal[ref.colorKey];
+    const isActive = state.activeRouteLane === id;
+    const tier = state.routeTiers[id] || 'balanced';
+    const suffix = t.tierSuffixes?.[tier] || tier;
+
+    ref.group.classList.toggle('is-active', isActive);
+    ref.traceBase.setAttribute('stroke', color);
+    ref.traceBase.setAttribute('stroke-width', isActive ? '6' : '3.5');
+    ref.traceBase.setAttribute('stroke-opacity', isActive ? '0.28' : hasFocus ? '0.06' : '0.14');
+    ref.traceFlow.setAttribute('stroke', color);
+    ref.traceFlow.setAttribute('stroke-width', isActive ? '2.6' : '1.9');
+    ref.traceFlow.setAttribute('stroke-opacity', isActive ? '1' : hasFocus ? '0.35' : '0.88');
+    ref.rect.setAttribute('fill', pal.nodeFill);
+    ref.rect.setAttribute('stroke', isActive ? color : pal.strokeSoft);
+    ref.rect.setAttribute('stroke-width', isActive ? '1.8' : '1');
+    ref.label.setAttribute('fill', pal.textMain);
+    ref.tierTag.setAttribute('fill', color);
+    ref.tierTag.textContent = suffix;
+    ref.pin.setAttribute('fill', color);
+    ref.pin.setAttribute('stroke', pal.nodeFill);
   }
 }
 
-/* ---------------- Architecture Probes ---------------- */
+function patchRouting(animateLatency = false, { recovered = false } = {}) {
+  if (!dom.routing) return;
+  const t = dict().console.routing;
+  const pal = getPipelinePalette();
+  const isDown = state.simulateOutage;
 
-function renderArchitecture() {
+  const latencyMs = `${computeEstimatedLatencyMs()} ms`;
+  if (dom.routing.latencyEl) {
+    if (animateLatency) animateNumber(dom.routing.latencyEl, latencyMs);
+    else dom.routing.latencyEl.textContent = latencyMs;
+  }
+
+  if (dom.routing.badge && dom.routing.cooldownText && dom.routing.cooldownArc) {
+    if (isDown) {
+      dom.routing.badge.classList.add('is-cooling');
+      dom.routing.cooldownText.textContent = `${t.pipelineCooldownLabel} ${state.cooldownSec}s`;
+      const ratio = Math.max(0, Math.min(1, state.cooldownSec / COOLDOWN_MAX));
+      dom.routing.cooldownArc.setAttribute('stroke-dashoffset', String((1 - ratio) * RING_CIRCUMFERENCE));
+    } else {
+      dom.routing.badge.classList.remove('is-cooling');
+      dom.routing.cooldownText.textContent = recovered ? t.recoveredNotice : t.pipelineReadyLabel;
+      dom.routing.cooldownArc.setAttribute('stroke-dashoffset', '0');
+    }
+  }
+
+  patchPipelineLanesOnly();
+
+  dom.routing.primaryEdgeBase.setAttribute('stroke', isDown ? pal.errColor : pal.primaryColor);
+  dom.routing.primaryEdgeBase.setAttribute('stroke-width', isDown ? '1.5' : '4.5');
+  dom.routing.primaryEdgeBase.setAttribute('stroke-opacity', isDown ? '0.16' : pal.isLight ? '0.16' : '0.2');
+  dom.routing.primaryEdgeFlow.setAttribute('stroke', isDown ? pal.errColor : pal.primaryColor);
+  dom.routing.primaryEdgeFlow.setAttribute('stroke-width', isDown ? '1.5' : '2.2');
+  dom.routing.primaryEdgeFlow.classList.toggle('is-idle', isDown);
+
+  dom.routing.fallbackEdgeBase.setAttribute('stroke', isDown ? pal.warnColor : pal.strokeSoft);
+  dom.routing.fallbackEdgeBase.setAttribute('stroke-width', isDown ? '5' : '1.4');
+  dom.routing.fallbackEdgeBase.setAttribute('stroke-opacity', isDown ? (pal.isLight ? '0.18' : '0.24') : '0.35');
+  dom.routing.fallbackEdgeFlow.setAttribute('stroke', isDown ? pal.warnColor : pal.strokeSoft);
+  dom.routing.fallbackEdgeFlow.setAttribute('stroke-width', isDown ? '2.4' : '1.3');
+  dom.routing.fallbackEdgeFlow.classList.toggle('is-idle', !isDown);
+
+  dom.routing.corePulse.setAttribute('stroke', pal.warnColor);
+  dom.routing.corePulse.setAttribute('stroke-opacity', isDown ? (pal.isLight ? '0.26' : '0.35') : '0');
+  dom.routing.coreRect.setAttribute('fill', pal.nodeFill);
+  dom.routing.coreRect.setAttribute('stroke', isDown ? pal.warnColor : pal.indigoColor);
+  dom.routing.corePinIn.setAttribute('fill', isDown ? pal.warnColor : pal.indigoColor);
+  dom.routing.corePinIn.setAttribute('stroke', pal.nodeFill);
+  dom.routing.corePinOut.setAttribute('fill', isDown ? pal.warnColor : pal.primaryColor);
+  dom.routing.corePinOut.setAttribute('stroke', pal.nodeFill);
+  dom.routing.coreText.setAttribute('fill', pal.textMain);
+  dom.routing.coreSub.setAttribute('fill', isDown ? pal.warnColor : pal.primaryColor);
+  dom.routing.coreSub.textContent = isDown ? `${t.pipelineCooldownLabel} (${state.cooldownSec}s)` : t.statusActive;
+
+  dom.routing.primaryBox.setAttribute('fill', pal.nodeFill);
+  dom.routing.primaryBox.setAttribute('stroke', isDown ? pal.errColor : pal.primaryColor);
+  dom.routing.primaryBox.setAttribute('stroke-width', isDown ? '1.3' : '1.8');
+  dom.routing.primaryBox.setAttribute('fill-opacity', isDown ? '0.68' : '1');
+  dom.routing.primaryPin.setAttribute('fill', isDown ? pal.errColor : pal.primaryColor);
+  dom.routing.primaryPin.setAttribute('stroke', pal.nodeFill);
+  dom.routing.primaryTitle.setAttribute('fill', isDown ? pal.textSub : pal.textMain);
+  dom.routing.primarySub.setAttribute('fill', isDown ? pal.errColor : pal.primaryColor);
+  dom.routing.primarySub.textContent = isDown ? t.http429 : t.httpOk;
+
+  dom.routing.fallbackBox.setAttribute('fill', pal.nodeFill);
+  dom.routing.fallbackBox.setAttribute('stroke', isDown ? pal.warnColor : pal.strokeSoft);
+  dom.routing.fallbackBox.setAttribute('stroke-width', isDown ? '2' : '1.2');
+  dom.routing.fallbackPin.setAttribute('fill', isDown ? pal.warnColor : pal.strokeSoft);
+  dom.routing.fallbackPin.setAttribute('stroke', pal.nodeFill);
+  dom.routing.fallbackTitle.setAttribute('fill', isDown ? pal.textMain : pal.textSub);
+  dom.routing.fallbackSub.setAttribute('fill', isDown ? pal.warnColor : pal.textSub);
+  dom.routing.fallbackSub.textContent = isDown ? t.nodeTakeover : t.nodeStandby;
+
+  for (const [id, ref] of dom.routing.cards.entries()) {
+    const activeTier = state.routeTiers[id] || ref.ch.tier;
+    const tierSuffix = t.tierSuffixes?.[activeTier] || activeTier;
+
+    ref.card.classList.toggle('is-fallback', isDown);
+    ref.statusPill.className = `tone-pill ${isDown ? 'warn' : 'ok'}`;
+    ref.statusPill.textContent = isDown ? t.statusFallback : t.statusActive;
+    ref.primaryNodeEl.className = `route-node${isDown ? ' is-down' : ' is-live'}`;
+    ref.primaryModelEl.textContent = `${ref.ch.primary} (${tierSuffix})`;
+    ref.fallbackNodeEl.className = `route-node${isDown ? ' is-takeover' : ''}`;
+
+    for (const [tierKey, btn] of ref.tierButtons.entries()) {
+      btn.setAttribute('aria-pressed', String(activeTier === tierKey));
+    }
+  }
+}
+
+/* ---------------- Architecture 5-Layer Probes + Band Highlight (in-place patch) ---------------- */
+
+function buildRepoPathUrl(path) {
+  const clean = path.replace(/^\/+|\/+$/g, '');
+  const isDir = path.endsWith('/');
+  return `${REPO_URL}/${isDir ? 'tree' : 'blob'}/main/${clean}`;
+}
+
+function buildArchitecture() {
   const t = dict().arch;
   const probes = document.getElementById('layer-probes');
   const detail = document.getElementById('probe-detail');
   if (!probes || !detail) return;
 
   probes.textContent = '';
+  const buttons = new Map();
+
   for (const layer of t.layers) {
-    const isSelected = layer.id === state.selectedLayerId;
-    probes.appendChild(
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'probe-card',
-          'data-specular': '',
-          'aria-pressed': String(isSelected),
-          onClick: () => {
-            state.selectedLayerId = layer.id;
-            renderArchitecture();
-            refreshOptics();
-          },
+    const btn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'probe-card',
+        'data-specular': '',
+        'aria-pressed': 'false',
+        onClick: () => {
+          state.selectedLayerId = layer.id;
+          patchArchitecture();
         },
-        [
-          el('span', { className: `tone-pill ${layer.tone}`, style: 'align-self:flex-start;', textContent: layer.short }),
-          el('span', { className: 'probe-title', textContent: layer.name }),
-        ],
-      ),
+      },
+      [
+        el('span', { className: `tone-pill ${layer.tone}`, style: 'align-self:flex-start;', textContent: layer.short }),
+        el('span', { className: 'probe-title', textContent: layer.name }),
+      ],
     );
+    probes.appendChild(btn);
+    bindSpecular?.(btn);
+    buttons.set(layer.id, { layer, btn });
   }
 
-  const active = t.layers.find((l) => l.id === state.selectedLayerId) || t.layers[0];
   detail.textContent = '';
-  detail.appendChild(
-    el('div', {}, [
-      el('h3', { textContent: active.name }),
-      el('p', { textContent: active.summary }),
-    ]),
-  );
+  const headingEl = el('h3');
+  const summaryEl = el('p');
+  const pathList = el('div', { className: 'path-list' });
+  detail.appendChild(el('div', {}, [headingEl, summaryEl]));
   detail.appendChild(
     el('div', {}, [
       el('span', { className: 'probe-sub', style: 'font-weight:600;', textContent: t.pathLabel }),
-      el(
-        'div',
-        { className: 'path-list' },
-        active.paths.map((p) => el('code', { className: 'path-chip mono', textContent: p })),
-      ),
+      pathList,
     ]),
   );
+
+  dom.arch = {
+    buttons,
+    headingEl,
+    summaryEl,
+    pathList,
+    highlightEl: document.getElementById('arch-layer-highlight'),
+  };
+
+  patchArchitecture();
+}
+
+function patchArchitecture() {
+  if (!dom.arch) return;
+  const t = dict();
+  const layers = t.arch.layers;
+
+  for (const [id, ref] of dom.arch.buttons.entries()) {
+    ref.btn.setAttribute('aria-pressed', String(id === state.selectedLayerId));
+  }
+
+  const active = layers.find((l) => l.id === state.selectedLayerId) || layers[0];
+  dom.arch.headingEl.textContent = active.name;
+  dom.arch.summaryEl.textContent = active.summary;
+
+  dom.arch.pathList.textContent = '';
+  for (const p of active.paths) {
+    const link = el('a', {
+      className: 'path-chip mono',
+      href: buildRepoPathUrl(p),
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      'aria-label': formatTemplate(t.aria.openPath, { path: p }),
+      textContent: `${p} ↗`,
+    });
+    dom.arch.pathList.appendChild(link);
+  }
+
+  if (dom.arch.highlightEl && active.band) {
+    dom.arch.highlightEl.style.top = `${(active.band.top * 100).toFixed(2)}%`;
+    dom.arch.highlightEl.style.height = `${(active.band.height * 100).toFixed(2)}%`;
+    dom.arch.highlightEl.setAttribute('data-tone', active.tone);
+  }
 }
 
 /* ---------------- Comparison Table ---------------- */
@@ -1060,43 +1727,53 @@ function renderComparison() {
   }
 }
 
-/* ---------------- Plugins Matrix ---------------- */
+/* ---------------- Plugins Matrix (build once per lang, filter via hidden) ---------------- */
 
-function renderPlugins() {
+function buildPlugins() {
   const t = dict().plugins;
   const grid = document.getElementById('plugins-grid');
   if (!grid) return;
 
+  grid.textContent = '';
+  const cards = [];
+
+  for (const item of t.items) {
+    const isBuiltin = item.group === 'builtin';
+    const card = el('article', { className: 'plugin-card', 'data-specular': '' }, [
+      el('div', { className: 'plugin-top' }, [
+        el('span', { className: `tone-pill ${isBuiltin ? 'ok' : 'gold'}`, textContent: isBuiltin ? t.builtinBadge : t.optionalBadge }),
+        el('span', { className: 'mono tabular', style: 'font-size:0.8rem;color:var(--text-muted);', textContent: item.version }),
+      ]),
+      el('h3', { className: 'plugin-title', textContent: item.display }),
+      el('code', { className: 'plugin-id mono', textContent: item.name }),
+      el('p', { className: 'plugin-desc', textContent: item.desc }),
+      el('div', { className: 'plugin-foot' }, [
+        el('span', { textContent: item.origin }),
+        el('a', {
+          className: 'plugin-link',
+          href: item.url,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          textContent: t.viewSource,
+        }),
+      ]),
+    ]);
+    grid.appendChild(card);
+    bindSpecular?.(card);
+    cards.push({ group: item.group, card });
+  }
+
+  dom.plugins = { cards };
+  patchPlugins();
+}
+
+function patchPlugins() {
+  if (!dom.plugins) return;
   document.querySelectorAll('[data-plugin-filter]').forEach((btn) => {
     btn.setAttribute('aria-pressed', String(btn.getAttribute('data-plugin-filter') === state.pluginFilter));
   });
-
-  grid.textContent = '';
-  const items = t.items.filter((item) => state.pluginFilter === 'all' || item.group === state.pluginFilter);
-
-  for (const item of items) {
-    const isBuiltin = item.group === 'builtin';
-    grid.appendChild(
-      el('article', { className: 'plugin-card', 'data-specular': '' }, [
-        el('div', { className: 'plugin-top' }, [
-          el('span', { className: `tone-pill ${isBuiltin ? 'ok' : 'gold'}`, textContent: isBuiltin ? t.builtinBadge : t.optionalBadge }),
-          el('span', { className: 'mono tabular', style: 'font-size:0.8rem;color:var(--text-muted);', textContent: item.version }),
-        ]),
-        el('h3', { className: 'plugin-title', textContent: item.display }),
-        el('code', { className: 'plugin-id mono', textContent: item.name }),
-        el('p', { className: 'plugin-desc', textContent: item.desc }),
-        el('div', { className: 'plugin-foot' }, [
-          el('span', { textContent: item.origin }),
-          el('a', {
-            className: 'plugin-link',
-            href: item.url,
-            target: '_blank',
-            rel: 'noopener noreferrer',
-            textContent: t.viewSource,
-          }),
-        ]),
-      ]),
-    );
+  for (const ref of dom.plugins.cards) {
+    ref.card.hidden = !(state.pluginFilter === 'all' || ref.group === state.pluginFilter);
   }
 }
 
@@ -1136,19 +1813,6 @@ function renderInstall() {
   }
 }
 
-function selectTabGroup(tablistId, indicatorId, attrName, value, panelPrefix) {
-  const list = document.getElementById(tablistId);
-  if (!list) return;
-  list.querySelectorAll('[role="tab"]').forEach((tab) => {
-    const selected = tab.getAttribute(attrName) === value;
-    tab.setAttribute('aria-selected', String(selected));
-    tab.setAttribute('tabindex', selected ? '0' : '-1');
-    const panel = document.getElementById(`${panelPrefix}${tab.getAttribute(attrName)}`);
-    if (panel) panel.hidden = !selected;
-  });
-  updateTabIndicator(tablistId, indicatorId);
-}
-
 function bindKeyboardTabs(tablistId, onSelect) {
   const list = document.getElementById(tablistId);
   if (!list) return;
@@ -1166,6 +1830,19 @@ function bindKeyboardTabs(tablistId, onSelect) {
     tabs[next].focus();
     onSelect(tabs[next]);
   });
+}
+
+function selectNodeText(targetNode) {
+  if (!targetNode || !window.getSelection) return;
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(targetNode);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  } catch {
+    // Ignore selection API errors in restricted environments.
+  }
 }
 
 async function copyText(text) {
@@ -1196,16 +1873,18 @@ async function copyText(text) {
 
 function renderAll() {
   applyStaticI18n();
-  syncThemeAndAssets();
-  renderHeroDock();
-  renderMemory(false);
-  renderDesk();
-  renderMri();
-  renderRouting(false);
-  renderArchitecture();
+  syncThemeAndAssets({ immediate: true });
+  buildMemory();
+  buildDesk();
+  buildMri();
+  buildRouting();
+  buildHeroDock();
+  buildArchitecture();
   renderComparison();
-  renderPlugins();
+  buildPlugins();
   renderInstall();
+  selectTabGroup('console-tablist', 'console-tab-indicator', 'data-console-tab', state.consoleTab, 'panel-');
+  selectTabGroup('install-tablist', 'install-tab-indicator', 'data-install-tab', state.installTab, 'ipanel-');
   refreshOptics();
 
   requestAnimationFrame(() => {
@@ -1225,41 +1904,51 @@ function initEvents() {
   // Theme toggle with optical circular wave transition
   const themeBtn = document.getElementById('theme-toggle');
   themeBtn?.addEventListener('click', () => {
+    const nextTheme = state.theme === 'dark' ? 'light' : 'dark';
     animateThemeTransition(themeBtn, () => {
-      state.theme = state.theme === 'dark' ? 'light' : 'dark';
+      state.theme = nextTheme;
       writeStorage(STORAGE_THEME_KEY, state.theme);
-      syncThemeAndAssets();
-      renderPipelineSvg();
+      syncThemeAndAssets({ immediate: true });
+      patchPipelineLanesOnly();
+      patchRouting(false);
+      syncUrlState();
     });
   });
 
   // Language toggle
-  document.getElementById('lang-zh')?.addEventListener('click', () => {
-    if (state.lang === 'zh') return;
-    state.lang = 'zh';
-    writeStorage(STORAGE_LANG_KEY, 'zh');
+  const setLang = (nextLang) => {
+    if (state.lang === nextLang) return;
+    state.lang = nextLang;
+    writeStorage(STORAGE_LANG_KEY, nextLang);
+    syncUrlState();
     renderAll();
-  });
-  document.getElementById('lang-en')?.addEventListener('click', () => {
-    if (state.lang === 'en') return;
-    state.lang = 'en';
-    writeStorage(STORAGE_LANG_KEY, 'en');
-    renderAll();
-  });
+  };
+  document.getElementById('lang-zh')?.addEventListener('click', () => setLang('zh'));
+  document.getElementById('lang-en')?.addEventListener('click', () => setLang('en'));
 
-  // Mobile nav drawer
+  // Mobile nav drawer with focus management & backdrop close
   const menuBtn = document.getElementById('mobile-menu-btn');
   const drawer = document.getElementById('mobile-drawer');
-  const setDrawer = (open) => {
+  const backdrop = document.getElementById('mobile-drawer-backdrop');
+  const setDrawer = (open, { restoreFocus = false } = {}) => {
     if (!menuBtn || !drawer) return;
     drawer.classList.toggle('is-open', open);
+    if (backdrop) backdrop.hidden = !open;
     menuBtn.setAttribute('aria-expanded', String(open));
     const t = dict().nav;
     menuBtn.setAttribute('aria-label', open ? t.menuClose : t.menuOpen);
+    if (open) {
+      requestAnimationFrame(() => {
+        drawer.querySelector('a')?.focus();
+      });
+    } else if (restoreFocus) {
+      menuBtn.focus();
+    }
   };
   menuBtn?.addEventListener('click', () => {
     setDrawer(!drawer?.classList.contains('is-open'));
   });
+  backdrop?.addEventListener('click', () => setDrawer(false, { restoreFocus: true }));
   drawer?.querySelectorAll('a').forEach((a) => {
     a.addEventListener('click', () => setDrawer(false));
   });
@@ -1268,30 +1957,54 @@ function initEvents() {
   const setConsoleTab = (tabName) => {
     state.consoleTab = tabName;
     selectTabGroup('console-tablist', 'console-tab-indicator', 'data-console-tab', tabName, 'panel-');
+    syncCooldownTimerState();
+    syncUrlState();
   };
   document.querySelectorAll('[data-console-tab]').forEach((tab) => {
     tab.addEventListener('click', () => setConsoleTab(tab.getAttribute('data-console-tab')));
   });
   bindKeyboardTabs('console-tablist', (tab) => setConsoleTab(tab.getAttribute('data-console-tab')));
 
+  // Copy current deep-link view URL button
+  const copyLinkBtn = document.getElementById('copy-view-link-btn');
+  let copyLinkReset = null;
+  copyLinkBtn?.addEventListener('click', async () => {
+    syncUrlState();
+    const urlStr = buildViewUrl().toString();
+    const ok = await copyText(urlStr);
+    const label = copyLinkBtn.querySelector('span');
+    const t = dict().console;
+    if (ok) {
+      emitSparkles(copyLinkBtn, 'ok');
+      copyLinkBtn.classList.add('is-copied');
+      if (label) label.textContent = t.copiedViewLink;
+      announce(t.copiedViewLink);
+    } else {
+      if (label) label.textContent = t.copyLinkFallback;
+      announce(t.copyLinkFallback);
+    }
+    if (copyLinkReset) clearTimeout(copyLinkReset);
+    copyLinkReset = setTimeout(() => {
+      copyLinkBtn.classList.remove('is-copied');
+      if (label) label.textContent = dict().console.copyViewLink;
+    }, ok ? 1800 : 3200);
+  });
+
   // Memory switches
   document.getElementById('toggle-verify')?.addEventListener('change', (e) => {
     state.showVerify = Boolean(e.target.checked);
-    renderMemory(false);
-    refreshOptics();
+    patchMemory(false);
   });
   document.getElementById('toggle-delta')?.addEventListener('change', (e) => {
     state.highlightDelta = Boolean(e.target.checked);
-    renderMemory(false);
-    refreshOptics();
+    patchMemory(false);
   });
 
   // Desk filters
   document.querySelectorAll('[data-desk-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.deskFilter = btn.getAttribute('data-desk-filter');
-      renderDesk();
-      refreshOptics();
+      patchDesk();
     });
   });
 
@@ -1299,42 +2012,36 @@ function initEvents() {
   document.querySelectorAll('[data-mri-lens]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.mriLens = btn.getAttribute('data-mri-lens');
-      renderMri();
+      patchMri();
+      patchHeroDock();
+      syncUrlState();
     });
   });
 
-  // Routing 429 cooldown fallback switch
-  const outageWrap = document.getElementById('outage-switch-wrap');
+  // Routing 429 cooldown fallback switch (NO sparkles, pauses when hidden/off-tab, auto-recovers at 0)
   document.getElementById('toggle-outage')?.addEventListener('change', (e) => {
     state.simulateOutage = Boolean(e.target.checked);
     stopCooldownTimer();
-
     if (state.simulateOutage) {
       state.cooldownSec = COOLDOWN_MAX;
-      if (outageWrap) emitSparkles(outageWrap, 'gold');
-      state.cooldownTimer = setInterval(() => {
-        if (!state.simulateOutage) {
-          stopCooldownTimer();
-          return;
-        }
-        state.cooldownSec = state.cooldownSec > 1 ? state.cooldownSec - 1 : COOLDOWN_MAX;
-        updateCooldownVisual();
-        renderPipelineSvg();
-      }, 1000);
+      syncCooldownTimerState();
     } else {
       state.cooldownSec = 0;
     }
+    patchRouting(true);
+    patchHeroDock();
+  });
 
-    renderRouting(true);
-    refreshOptics();
+  // Pause/resume 429 timer on page visibility changes
+  document.addEventListener('visibilitychange', () => {
+    syncCooldownTimerState();
   });
 
   // Plugin filters
   document.querySelectorAll('[data-plugin-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.pluginFilter = btn.getAttribute('data-plugin-filter');
-      renderPlugins();
-      refreshOptics();
+      patchPlugins();
     });
   });
 
@@ -1342,6 +2049,7 @@ function initEvents() {
   const setInstallTab = (tabName) => {
     state.installTab = tabName;
     selectTabGroup('install-tablist', 'install-tab-indicator', 'data-install-tab', tabName, 'ipanel-');
+    syncUrlState();
   };
   document.querySelectorAll('[data-install-tab]').forEach((tab) => {
     tab.addEventListener('click', () => setInstallTab(tab.getAttribute('data-install-tab')));
@@ -1352,54 +2060,90 @@ function initEvents() {
     btn.addEventListener('click', () => {
       state.updateOs = btn.getAttribute('data-os');
       renderInstall();
+      syncUrlState();
     });
   });
 
-  // Copy buttons with optical sparkles
+  // Copy buttons with optical sparkles on success + manual Ctrl+C fallback on failure
   document.querySelectorAll('[data-copy-target]').forEach((btn) => {
     let resetTimer = null;
     btn.addEventListener('click', async () => {
       const targetId = btn.getAttribute('data-copy-target');
       const codeNode = document.getElementById(targetId);
       if (!codeNode) return;
-      const ok = await copyText(codeNode.textContent || '');
-      if (!ok) return;
-      emitSparkles(btn, 'ok');
+      const hint = codeNode.closest('.code-block')?.querySelector('.copy-fallback-hint');
       const label = btn.querySelector('span');
       const t = dict().install;
-      btn.classList.add('is-copied');
-      if (label) label.textContent = t.copiedBtn;
-      if (resetTimer) clearTimeout(resetTimer);
-      resetTimer = setTimeout(() => {
-        btn.classList.remove('is-copied');
-        if (label) label.textContent = dict().install.copyBtn;
-      }, 1800);
+      const ok = await copyText(codeNode.textContent || '');
+      if (ok) {
+        emitSparkles(btn, 'ok');
+        if (hint) {
+          hint.hidden = true;
+          hint.textContent = '';
+        }
+        btn.classList.add('is-copied');
+        if (label) label.textContent = t.copiedBtn;
+        announce(t.copiedBtn);
+        if (resetTimer) clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+          btn.classList.remove('is-copied');
+          if (label) label.textContent = dict().install.copyBtn;
+        }, 1800);
+      } else {
+        selectNodeText(codeNode);
+        if (hint) {
+          hint.hidden = false;
+          hint.textContent = t.copyFallback;
+        }
+        announce(t.copyFallback);
+      }
     });
   });
 
-  // Architecture lightbox
+  // Native <dialog> Architecture lightbox with 1x / 1.6x zoom & focus return
   const lightbox = document.getElementById('arch-lightbox');
+  const lightboxImg = document.getElementById('arch-lightbox-img');
+  const zoomToggleBtn = document.getElementById('arch-lightbox-zoom');
   const closeBtn = document.getElementById('arch-lightbox-close');
+
+  const setLightboxZoom = (zoomed) => {
+    if (!lightboxImg || !zoomToggleBtn) return;
+    lightboxImg.classList.toggle('is-zoomed', zoomed);
+    zoomToggleBtn.setAttribute('aria-pressed', String(zoomed));
+    const t = dict().arch;
+    zoomToggleBtn.textContent = zoomed ? t.zoomOut : t.zoomIn;
+  };
   const openLightbox = () => {
-    if (!lightbox) return;
+    if (!lightbox || typeof lightbox.showModal !== 'function') return;
     state.lastFocusBeforeLightbox = document.activeElement;
-    lightbox.hidden = false;
+    setLightboxZoom(false);
+    lightbox.showModal();
     closeBtn?.focus();
   };
   const closeLightbox = () => {
-    if (!lightbox || lightbox.hidden) return;
-    lightbox.hidden = true;
-    state.lastFocusBeforeLightbox?.focus?.();
+    if (!lightbox || !lightbox.open) return;
+    lightbox.close();
   };
+
   document.getElementById('arch-zoom-btn')?.addEventListener('click', openLightbox);
   closeBtn?.addEventListener('click', closeLightbox);
+  zoomToggleBtn?.addEventListener('click', () => {
+    setLightboxZoom(!lightboxImg?.classList.contains('is-zoomed'));
+  });
+  lightboxImg?.addEventListener('click', () => {
+    setLightboxZoom(!lightboxImg.classList.contains('is-zoomed'));
+  });
   lightbox?.addEventListener('click', (e) => {
     if (e.target === lightbox) closeLightbox();
   });
+  lightbox?.addEventListener('close', () => {
+    setLightboxZoom(false);
+    state.lastFocusBeforeLightbox?.focus?.();
+  });
+
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeLightbox();
-      setDrawer(false);
+    if (e.key === 'Escape' && drawer?.classList.contains('is-open')) {
+      setDrawer(false, { restoreFocus: true });
     }
   });
 

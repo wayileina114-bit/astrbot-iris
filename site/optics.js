@@ -1,5 +1,8 @@
 // AstrBot-Iris Optical Material & Physics Motion Engine
 // Zero dependencies, zero external URLs, strict GPU & reduced-motion discipline.
+// Refactor: compositor-only reveals, no 3D tilt, delegated read-before-write pointer
+// tracking, dt-independent exponential springs, token-guarded theme wave transition,
+// anchored slot number roll (no fixed ghosts, no blur), sprite-reused adaptive Observatory.
 
 const VOID_TAGS = new Set([
   'AREA', 'BASE', 'BR', 'COL', 'EMBED', 'HR', 'IMG',
@@ -23,10 +26,10 @@ const PALETTES = {
   },
   light: {
     indigo: [63, 75, 216],
-    gold: [178, 114, 34],
-    cyan: [10, 138, 163],
-    ok: [15, 130, 65],
-    warn: [154, 91, 20],
+    gold: [138, 79, 16],
+    cyan: [7, 110, 132],
+    ok: [12, 110, 54],
+    warn: [138, 79, 16],
     err: [192, 58, 32],
     violet: [109, 40, 217],
     rose: [190, 24, 93],
@@ -43,6 +46,10 @@ function clamp(v, min, max) {
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
+}
+
+function damp(current, target, k, dt) {
+  return lerp(current, target, 1 - Math.exp(-dt * k));
 }
 
 function lerpRgb(c1, c2, t) {
@@ -88,43 +95,48 @@ function allowSpatialMotion() {
   return !media.reduced() && media.fine() && window.innerWidth >= 768;
 }
 
-// ---------------- Singleton State for initOptics / refreshOptics ----------------
+// ---------------- Singleton State ----------------
 
 const state = {
   initialized: false,
   progressBar: null,
   scrollRaf: 0,
+  scrollLastTime: 0,
   scrollCurrent: 0,
   scrollTarget: 0,
 
   pointerX: -9999,
   pointerY: -9999,
+  pointerTarget: null,
   pointerDirty: false,
   pointerRaf: 0,
   hoveredSpeculars: new Set(),
 
-  tiltTargets: new Map(), // el -> { rx, ry, trx, try, scale, tScale }
-  tiltRaf: 0,
-
   magTargets: new Map(), // el -> { x, y, tx, ty }
   magRaf: 0,
+  magLastTime: 0,
 
   revealObserver: null,
   revealTimers: new WeakMap(),
 
-  numStates: new WeakMap(), // el -> { anims: Animation[], ghost: HTMLElement | null }
+  numStates: new WeakMap(), // el -> { anims: Animation[], target: string, cleanupTimer: number }
   activeSparkleLayers: new Set(),
+  themeTransitionToken: 0,
 };
 
-function updateProgressBarFrame() {
+function updateProgressBarFrame(now) {
   state.scrollRaf = 0;
   if (!state.progressBar) return;
 
+  const dt = state.scrollLastTime ? Math.min((now - state.scrollLastTime) / 1000, 0.05) : 0.016;
+  state.scrollLastTime = now;
+
   const diff = state.scrollTarget - state.scrollCurrent;
-  if (media.reduced() || Math.abs(diff) < 0.001) {
+  if (media.reduced() || Math.abs(diff) < 0.0008) {
     state.scrollCurrent = state.scrollTarget;
+    state.scrollLastTime = 0;
   } else {
-    state.scrollCurrent += diff * 0.22;
+    state.scrollCurrent = damp(state.scrollCurrent, state.scrollTarget, 15, dt);
     state.scrollRaf = window.requestAnimationFrame(updateProgressBarFrame);
   }
 
@@ -136,65 +148,15 @@ function scheduleScrollUpdate() {
   const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
   state.scrollTarget = maxScroll > 0 ? clamp(window.scrollY / maxScroll, 0, 1) : 0;
   if (!state.scrollRaf) {
+    state.scrollLastTime = 0;
     state.scrollRaf = window.requestAnimationFrame(updateProgressBarFrame);
   }
 }
 
-function runTiltLoop() {
-  state.tiltRaf = 0;
-  let keepGoing = false;
-  const allow = allowSpatialMotion();
-
-  state.tiltTargets.forEach((entry, el) => {
-    if (!el.isConnected || !allow) {
-      el.style.transform = '';
-      el.classList.remove('is-tilting');
-      state.tiltTargets.delete(el);
-      return;
-    }
-
-    entry.rx = lerp(entry.rx, entry.trx, 0.14);
-    entry.ry = lerp(entry.ry, entry.try, 0.14);
-    entry.scale = lerp(entry.scale, entry.tScale, 0.14);
-
-    const active =
-      Math.abs(entry.rx) > 0.015 ||
-      Math.abs(entry.ry) > 0.015 ||
-      Math.abs(entry.scale - 1) > 0.001 ||
-      Math.abs(entry.trx) > 0.015 ||
-      Math.abs(entry.try) > 0.015;
-
-    if (active) {
-      el.classList.add('is-tilting');
-      el.style.transform =
-        `perspective(1100px) rotateX(${entry.rx.toFixed(3)}deg) rotateY(${entry.ry.toFixed(3)}deg) translateZ(0) scale(${entry.scale.toFixed(4)})`;
-      if (
-        Math.abs(entry.rx - entry.trx) > 0.012 ||
-        Math.abs(entry.ry - entry.try) > 0.012 ||
-        Math.abs(entry.scale - entry.tScale) > 0.0008
-      ) {
-        keepGoing = true;
-      }
-    } else {
-      el.style.transform = '';
-      el.classList.remove('is-tilting');
-      state.tiltTargets.delete(el);
-    }
-  });
-
-  if (keepGoing) {
-    state.tiltRaf = window.requestAnimationFrame(runTiltLoop);
-  }
-}
-
-function ensureTiltLoop() {
-  if (!state.tiltRaf && state.tiltTargets.size > 0) {
-    state.tiltRaf = window.requestAnimationFrame(runTiltLoop);
-  }
-}
-
-function runMagneticLoop() {
+function runMagneticLoop(now) {
   state.magRaf = 0;
+  const dt = state.magLastTime ? Math.min((now - state.magLastTime) / 1000, 0.05) : 0.016;
+  state.magLastTime = now;
   let keepGoing = false;
   const allow = allowSpatialMotion();
 
@@ -206,8 +168,9 @@ function runMagneticLoop() {
       return;
     }
 
-    entry.x = lerp(entry.x, entry.tx, 0.2);
-    entry.y = lerp(entry.y, entry.ty, 0.2);
+    // Time-independent exponential spring: identical feel across 60Hz–240Hz
+    entry.x = damp(entry.x, entry.tx, 14, dt);
+    entry.y = damp(entry.y, entry.ty, 14, dt);
 
     const active =
       Math.abs(entry.x) > 0.05 ||
@@ -230,11 +193,14 @@ function runMagneticLoop() {
 
   if (keepGoing) {
     state.magRaf = window.requestAnimationFrame(runMagneticLoop);
+  } else {
+    state.magLastTime = 0;
   }
 }
 
 function ensureMagneticLoop() {
   if (!state.magRaf && state.magTargets.size > 0) {
+    state.magLastTime = 0;
     state.magRaf = window.requestAnimationFrame(runMagneticLoop);
   }
 }
@@ -250,14 +216,7 @@ function clearSpeculars(exceptSet) {
   });
 }
 
-function resetSpatialTargets(exceptTilt, exceptMag) {
-  state.tiltTargets.forEach((entry, el) => {
-    if (el !== exceptTilt) {
-      entry.trx = 0;
-      entry.try = 0;
-      entry.tScale = 1;
-    }
-  });
+function resetMagneticTargets(exceptMag) {
   state.magTargets.forEach((entry, el) => {
     if (el !== exceptMag) {
       entry.tx = 0;
@@ -267,10 +226,10 @@ function resetSpatialTargets(exceptTilt, exceptMag) {
       }
     }
   });
-  ensureTiltLoop();
   ensureMagneticLoop();
 }
 
+// Delegated pointer processing: zero elementFromPoint, strict read-before-write batching
 function processPointerFrame() {
   state.pointerRaf = 0;
   if (!state.pointerDirty) return;
@@ -278,94 +237,88 @@ function processPointerFrame() {
 
   if (media.reduced() || !media.fine()) {
     clearSpeculars(null);
-    resetSpatialTargets(null, null);
+    resetMagneticTargets(null);
     return;
   }
 
-  const target = document.elementFromPoint(state.pointerX, state.pointerY);
-  if (!target) {
+  const target = state.pointerTarget;
+  if (!target || !target.isConnected) {
     clearSpeculars(null);
-    resetSpatialTargets(null, null);
+    resetMagneticTargets(null);
     return;
   }
 
-  // 1. Specular tracking: support nested specular surfaces (e.g., card inside console shell)
-  const activeSpeculars = new Set();
+  // ---- PHASE 1: READ ALL GEOMETRY ----
+  const specReads = [];
   let cur = target.closest?.('[data-specular]') || null;
   let depth = 0;
   while (cur && depth < 2) {
-    activeSpeculars.add(cur);
     const rect = cur.getBoundingClientRect();
-    const lx = state.pointerX - rect.left;
-    const ly = state.pointerY - rect.top;
-    cur.style.setProperty('--mx', `${lx.toFixed(1)}px`);
-    cur.style.setProperty('--my', `${ly.toFixed(1)}px`);
-    cur.style.setProperty('--specular-opacity', depth === 0 ? '1' : '0.72');
-    state.hoveredSpeculars.add(cur);
+    specReads.push({
+      el: cur,
+      depth,
+      lx: state.pointerX - rect.left,
+      ly: state.pointerY - rect.top,
+    });
     cur = cur.parentElement?.closest?.('[data-specular]') || null;
     depth += 1;
   }
-  clearSpeculars(activeSpeculars);
 
-  // 2. Restrained 3D optical tilt (<= 3.5deg max)
-  let tiltEl = null;
+  let magRead = null;
   if (allowSpatialMotion()) {
-    tiltEl = target.closest?.('[data-tilt]') || null;
-    if (tiltEl) {
-      const rect = tiltEl.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const nx = clamp((state.pointerX - rect.left) / rect.width - 0.5, -0.5, 0.5) * 2;
-        const ny = clamp((state.pointerY - rect.top) / rect.height - 0.5, -0.5, 0.5) * 2;
-        const customMax = parseFloat(tiltEl.getAttribute('data-tilt-max') || '');
-        const maxDeg = Number.isFinite(customMax) ? clamp(customMax, 0.5, 3.5) : 3.0;
-        let entry = state.tiltTargets.get(tiltEl);
-        if (!entry) {
-          entry = { rx: 0, ry: 0, trx: 0, try: 0, scale: 1, tScale: 1 };
-          state.tiltTargets.set(tiltEl, entry);
-        }
-        entry.trx = -ny * maxDeg;
-        entry.try = nx * maxDeg;
-        entry.tScale = 1.006;
-      }
-    }
-  }
-
-  // 3. Magnetic luminous button (<= 6px max pull + pointer glow)
-  let magEl = null;
-  if (allowSpatialMotion()) {
-    magEl = target.closest?.('[data-magnetic]') || null;
+    const magEl = target.closest?.('[data-magnetic]') || null;
     if (magEl && !magEl.disabled) {
       const rect = magEl.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         const lx = state.pointerX - rect.left;
         const ly = state.pointerY - rect.top;
-        const nx = clamp((lx / rect.width - 0.5) * 2, -1, 1);
-        const ny = clamp((ly / rect.height - 0.5) * 2, -1, 1);
         const customPull = parseFloat(magEl.getAttribute('data-magnetic-max') || '');
         const maxPx = Number.isFinite(customPull) ? clamp(customPull, 1, 6) : 5;
-        let entry = state.magTargets.get(magEl);
-        if (!entry) {
-          entry = { x: 0, y: 0, tx: 0, ty: 0 };
-          state.magTargets.set(magEl, entry);
-        }
-        entry.tx = nx * maxPx;
-        entry.ty = ny * Math.min(maxPx, 4.5);
-        magEl.style.setProperty('--bx', `${lx.toFixed(1)}px`);
-        magEl.style.setProperty('--by', `${ly.toFixed(1)}px`);
-        magEl.style.setProperty('--btn-glow-o', '1');
+        magRead = {
+          el: magEl,
+          lx,
+          ly,
+          tx: clamp((lx / rect.width - 0.5) * 2, -1, 1) * maxPx,
+          ty: clamp((ly / rect.height - 0.5) * 2, -1, 1) * Math.min(maxPx, 4.5),
+        };
       }
-    } else {
-      magEl = null;
     }
   }
 
-  resetSpatialTargets(tiltEl, magEl);
+  // ---- PHASE 2: WRITE ALL STYLES ----
+  const activeSpeculars = new Set();
+  for (let i = 0; i < specReads.length; i += 1) {
+    const item = specReads[i];
+    activeSpeculars.add(item.el);
+    item.el.style.setProperty('--mx', `${item.lx.toFixed(1)}px`);
+    item.el.style.setProperty('--my', `${item.ly.toFixed(1)}px`);
+    item.el.style.setProperty('--specular-opacity', item.depth === 0 ? '1' : '0.72');
+    state.hoveredSpeculars.add(item.el);
+  }
+  clearSpeculars(activeSpeculars);
+
+  let magEl = null;
+  if (magRead) {
+    magEl = magRead.el;
+    let entry = state.magTargets.get(magEl);
+    if (!entry) {
+      entry = { x: 0, y: 0, tx: 0, ty: 0 };
+      state.magTargets.set(magEl, entry);
+    }
+    entry.tx = magRead.tx;
+    entry.ty = magRead.ty;
+    magEl.style.setProperty('--bx', `${magRead.lx.toFixed(1)}px`);
+    magEl.style.setProperty('--by', `${magRead.ly.toFixed(1)}px`);
+    magEl.style.setProperty('--btn-glow-o', '1');
+  }
+  resetMagneticTargets(magEl);
 }
 
 function handlePointerMove(e) {
   if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
   state.pointerX = e.clientX;
   state.pointerY = e.clientY;
+  state.pointerTarget = e.target instanceof Element ? e.target : null;
   state.pointerDirty = true;
   if (!state.pointerRaf) {
     state.pointerRaf = window.requestAnimationFrame(processPointerFrame);
@@ -375,8 +328,9 @@ function handlePointerMove(e) {
 function handlePointerLeave() {
   state.pointerX = -9999;
   state.pointerY = -9999;
+  state.pointerTarget = null;
   clearSpeculars(null);
-  resetSpatialTargets(null, null);
+  resetMagneticTargets(null);
 }
 
 function revealElement(el, immediate = false) {
@@ -417,7 +371,7 @@ function revealElement(el, immediate = false) {
   };
 
   el.addEventListener('transitionend', onEnd);
-  const timerId = window.setTimeout(cleanup, delayMs + 720);
+  const timerId = window.setTimeout(cleanup, delayMs + 620);
   state.revealTimers.set(el, timerId);
 
   window.requestAnimationFrame(() => {
@@ -443,34 +397,43 @@ function ensureRevealObserver() {
   );
 }
 
-function enhanceSpecularElement(el) {
-  if (!el || el.dataset.opticsSheen === '1') return;
+// ---------------- Exported API: bindSpecular ----------------
+
+export function bindSpecular(el) {
+  if (!el || el.nodeType !== 1) return;
+  if (el.dataset.opticsSheen === '1') return;
   if (VOID_TAGS.has(el.tagName)) return;
   el.dataset.opticsSheen = '1';
 
-  // Insert an unobtrusive specular sheen layer without disturbing existing ::before beams.
   const sheen = document.createElement('span');
   sheen.className = 'optics-specular-sheen';
   sheen.setAttribute('aria-hidden', 'true');
   el.insertBefore(sheen, el.firstChild);
 }
 
-// ---------------- Exported API 1: refreshOptics ----------------
+function collectMatches(root, selector) {
+  const scope = root && typeof root.querySelectorAll === 'function' ? root : document;
+  const nodes = [];
+  if (scope !== document && typeof scope.matches === 'function' && scope.matches(selector)) {
+    nodes.push(scope);
+  }
+  scope.querySelectorAll(selector).forEach((el) => nodes.push(el));
+  return nodes;
+}
 
-export function refreshOptics() {
+// ---------------- Exported API: refreshOptics ----------------
+
+export function refreshOptics(root = document) {
   if (typeof document === 'undefined') return;
 
-  // Bind specular sheen layers safely (skip already bound nodes).
-  document.querySelectorAll('[data-specular]').forEach(enhanceSpecularElement);
+  collectMatches(root, '[data-specular]').forEach(bindSpecular);
 
-  // Bind reveal observer safely (skip already observed/revealed nodes).
   ensureRevealObserver();
   const vh = window.innerHeight || 900;
   const reduced = media.reduced();
 
-  document.querySelectorAll('[data-reveal]').forEach((el) => {
+  collectMatches(root, '[data-reveal]').forEach((el) => {
     if (el.dataset.opticsRevealBound === '1' || el.classList.contains('is-revealed')) {
-      // If a hidden panel just became visible, reveal it cleanly.
       if (!el.classList.contains('is-revealed') && el.getClientRects().length > 0) {
         const rect = el.getBoundingClientRect();
         if (rect.top < vh * 0.96 && rect.bottom > 0) {
@@ -491,17 +454,18 @@ export function refreshOptics() {
     const rect = el.getBoundingClientRect();
     const isVisible = el.getClientRects().length > 0;
     if (isVisible && rect.top < vh * 0.94 && rect.bottom > 0) {
-      // Reveal above-the-fold or currently visible items smoothly on first pass.
       revealElement(el, false);
     } else {
       state.revealObserver.observe(el);
     }
   });
 
-  scheduleScrollUpdate();
+  if (root === document) {
+    scheduleScrollUpdate();
+  }
 }
 
-// ---------------- Exported API 2: initOptics ----------------
+// ---------------- Exported API: initOptics ----------------
 
 export function initOptics() {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -511,7 +475,6 @@ export function initOptics() {
   if (!state.initialized) {
     state.initialized = true;
 
-    // 1. Mount top 2px prism reading progress bar once.
     const existingBar = document.querySelector('.optics-progress-bar');
     if (existingBar) {
       state.progressBar = existingBar;
@@ -523,43 +486,43 @@ export function initOptics() {
       state.progressBar = bar;
     }
 
-    // 2. Global passive listeners.
     window.addEventListener('scroll', scheduleScrollUpdate, { passive: true });
     window.addEventListener('resize', scheduleScrollUpdate, { passive: true });
     document.addEventListener('pointermove', handlePointerMove, { passive: true });
     document.addEventListener('pointerleave', handlePointerLeave, { passive: true });
     window.addEventListener('blur', handlePointerLeave, { passive: true });
 
-    // 3. Respond live if user toggles prefers-reduced-motion.
     media.onReducedChange(() => {
       if (media.reduced()) {
         clearSpeculars(null);
-        resetSpatialTargets(null, null);
+        resetMagneticTargets(null);
         document.querySelectorAll('[data-reveal]').forEach((el) => revealElement(el, true));
       }
       scheduleScrollUpdate();
     });
   }
 
-  refreshOptics();
+  refreshOptics(document);
 }
 
-// ---------------- Exported API 3: animateThemeTransition ----------------
+// ---------------- Exported API: animateThemeTransition ----------------
 
-function suppressTransitionsTemporarily() {
-  const root = document.documentElement;
-  root.classList.add('optics-no-transitions');
-  return () => {
+function releaseTransitionsIfCurrent(token) {
+  window.requestAnimationFrame(() => {
     window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        root.classList.remove('optics-no-transitions');
-      });
+      if (state.themeTransitionToken === token) {
+        document.documentElement.classList.remove('optics-no-transitions');
+      }
     });
-  };
+  });
 }
 
 export function animateThemeTransition(originEl, applyThemeFn) {
   if (typeof applyThemeFn !== 'function') return;
+
+  const myToken = (state.themeTransitionToken += 1);
+  const root = document.documentElement;
+  root.classList.add('optics-no-transitions');
 
   const canTransition =
     typeof document !== 'undefined' &&
@@ -568,11 +531,9 @@ export function animateThemeTransition(originEl, applyThemeFn) {
     document.visibilityState === 'visible';
 
   if (!canTransition) {
-    const restore = suppressTransitionsTemporarily();
     applyThemeFn();
-    // Force style flush so colors commit crisply with zero smearing.
-    void document.documentElement.offsetHeight;
-    restore();
+    void root.offsetHeight;
+    releaseTransitionsIfCurrent(myToken);
     return;
   }
 
@@ -594,9 +555,6 @@ export function animateThemeTransition(originEl, applyThemeFn) {
     Math.max(cy, window.innerHeight - cy)
   );
 
-  const root = document.documentElement;
-  root.classList.add('optics-no-transitions');
-
   let vt;
   try {
     vt = document.startViewTransition(() => {
@@ -605,12 +563,13 @@ export function animateThemeTransition(originEl, applyThemeFn) {
     });
   } catch {
     applyThemeFn();
-    root.classList.remove('optics-no-transitions');
+    releaseTransitionsIfCurrent(myToken);
     return;
   }
 
   vt.ready
     .then(() => {
+      if (state.themeTransitionToken !== myToken) return;
       root.animate(
         {
           clipPath: [
@@ -619,7 +578,7 @@ export function animateThemeTransition(originEl, applyThemeFn) {
           ],
         },
         {
-          duration: 540,
+          duration: 520,
           easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
           pseudoElement: '::view-transition-new(root)',
         }
@@ -630,121 +589,105 @@ export function animateThemeTransition(originEl, applyThemeFn) {
   vt.finished
     .catch(() => {})
     .finally(() => {
-      window.requestAnimationFrame(() => {
-        root.classList.remove('optics-no-transitions');
-      });
+      releaseTransitionsIfCurrent(myToken);
     });
 }
 
-// ---------------- Exported API 4: animateNumber ----------------
+// ---------------- Exported API: animateNumber ----------------
+// Anchored relative slot-roll inside `el` itself: zero fixed ghosts, zero blur,
+// scrolls faithfully with the page.
 
-export function animateNumber(el, nextText) {
-  if (!el) return;
-  const target = String(nextText ?? '');
-  const prev = el.textContent ?? '';
-
-  // Always commit exact final text immediately for screen readers & rapid switching.
-  el.textContent = target;
-
-  if (prev === target || media.reduced() || typeof el.animate !== 'function') {
-    return;
-  }
-
-  // Cancel any in-flight roll animation on this element.
-  const prevState = state.numStates.get(el);
-  if (prevState) {
-    prevState.anims.forEach((a) => {
+function settleNumberSlot(el, finalText, expectedToken) {
+  const cur = state.numStates.get(el);
+  if (cur && cur.token !== expectedToken) return;
+  if (cur) {
+    if (cur.cleanupTimer) window.clearTimeout(cur.cleanupTimer);
+    cur.anims.forEach((a) => {
       try {
         a.cancel();
       } catch {
         /* ignore */
       }
     });
-    if (prevState.ghost && prevState.ghost.parentNode) {
-      prevState.ghost.remove();
-    }
     state.numStates.delete(el);
   }
+  el.classList.remove('optics-num-slot');
+  el.textContent = finalText;
+}
 
-  const rect = el.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) return;
+let numTokenSeq = 0;
 
-  const computed = window.getComputedStyle(el);
-  const wasInline = computed.display === 'inline';
-  if (wasInline) {
-    el.classList.add('optics-num-rolling');
+export function animateNumber(el, nextText) {
+  if (!el) return;
+  const target = String(nextText ?? '');
+
+  // Cancel any in-flight roll cleanly and read true committed text
+  const prevState = state.numStates.get(el);
+  const prev = prevState ? prevState.target : (el.textContent ?? '');
+  if (prevState) {
+    settleNumberSlot(el, prev, prevState.token);
   }
 
-  const anims = [];
-  let ghost = null;
-
-  // Render subtle outgoing ghost of previous text (aria-hidden) so cross-roll feels physical.
-  if (prev.trim().length > 0 && document.body) {
-    ghost = document.createElement('span');
-    ghost.className = 'optics-num-ghost';
-    ghost.setAttribute('aria-hidden', 'true');
-    ghost.textContent = prev;
-    ghost.style.left = `${rect.left}px`;
-    ghost.style.top = `${rect.top}px`;
-    ghost.style.width = `${rect.width}px`;
-    ghost.style.height = `${rect.height}px`;
-    ghost.style.fontFamily = computed.fontFamily;
-    ghost.style.fontSize = computed.fontSize;
-    ghost.style.fontWeight = computed.fontWeight;
-    ghost.style.fontVariantNumeric = computed.fontVariantNumeric || 'tabular-nums';
-    ghost.style.letterSpacing = computed.letterSpacing;
-    ghost.style.lineHeight = computed.lineHeight;
-    ghost.style.textAlign = computed.textAlign;
-    ghost.style.color = computed.color;
-    document.body.appendChild(ghost);
-
-    const outAnim = ghost.animate(
-      [
-        { opacity: 0.92, transform: 'translate3d(0, 0, 0)', filter: 'blur(0px)' },
-        { opacity: 0, transform: 'translate3d(0, -8px, 0)', filter: 'blur(2.5px)' },
-      ],
-      {
-        duration: 180,
-        easing: 'cubic-bezier(0.2, 0, 0, 1)',
-        fill: 'forwards',
-      }
-    );
-    anims.push(outAnim);
-    outAnim.finished
-      .catch(() => {})
-      .finally(() => {
-        if (ghost && ghost.parentNode) ghost.remove();
-      });
+  if (prev === target || media.reduced() || typeof el.animate !== 'function' || prev.trim().length === 0) {
+    el.textContent = target;
+    return;
   }
 
-  const inAnim = el.animate(
+  if (!el.getClientRects().length) {
+    el.textContent = target;
+    return;
+  }
+
+  const token = (numTokenSeq += 1);
+  el.classList.add('optics-num-slot');
+  el.textContent = '';
+
+  const outSpan = document.createElement('span');
+  outSpan.className = 'optics-num-out';
+  outSpan.setAttribute('aria-hidden', 'true');
+  outSpan.textContent = prev;
+
+  const inSpan = document.createElement('span');
+  inSpan.className = 'optics-num-in';
+  inSpan.textContent = target;
+
+  el.appendChild(outSpan);
+  el.appendChild(inSpan);
+
+  const outAnim = outSpan.animate(
     [
-      { opacity: 0.12, transform: 'translate3d(0, 8px, 0)', filter: 'blur(2.5px)' },
-      { opacity: 1, transform: 'translate3d(0, 0, 0)', filter: 'blur(0px)' },
+      { opacity: 0.9, transform: 'translate3d(0, 0%, 0)' },
+      { opacity: 0, transform: 'translate3d(0, -100%, 0)' },
     ],
     {
-      duration: 280,
-      easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      duration: 180,
+      easing: 'cubic-bezier(0.2, 0, 0, 1)',
+      fill: 'forwards',
     }
   );
-  anims.push(inAnim);
 
-  state.numStates.set(el, { anims, ghost });
+  const inAnim = inSpan.animate(
+    [
+      { opacity: 0.15, transform: 'translate3d(0, 100%, 0)' },
+      { opacity: 1, transform: 'translate3d(0, 0%, 0)' },
+    ],
+    {
+      duration: 240,
+      easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      fill: 'forwards',
+    }
+  );
+
+  const anims = [outAnim, inAnim];
+  const cleanupTimer = window.setTimeout(() => settleNumberSlot(el, target, token), 320);
+  state.numStates.set(el, { anims, target, token, cleanupTimer });
 
   inAnim.finished
     .catch(() => {})
-    .finally(() => {
-      if (wasInline) {
-        el.classList.remove('optics-num-rolling');
-      }
-      const cur = state.numStates.get(el);
-      if (cur && cur.anims === anims) {
-        state.numStates.delete(el);
-      }
-    });
+    .finally(() => settleNumberSlot(el, target, token));
 }
 
-// ---------------- Exported API 5: emitSparkles ----------------
+// ---------------- Exported API: emitSparkles ----------------
 
 export function emitSparkles(originEl, tone = 'indigo') {
   if (typeof document === 'undefined' || media.reduced()) return;
@@ -763,10 +706,11 @@ export function emitSparkles(originEl, tone = 'indigo') {
     return;
   }
 
-  const pal = PALETTES[getThemeName()];
+  const themeName = getThemeName();
+  const pal = PALETTES[themeName];
   const baseRgb = pal[tone] || pal.indigo;
   const accentRgb = tone === 'gold' ? pal.indigo : pal.gold;
-  const whiteRgb = getThemeName() === 'dark' ? [255, 255, 255] : baseRgb;
+  const whiteRgb = themeName === 'dark' ? [255, 255, 255] : baseRgb;
 
   const layer = document.createElement('div');
   layer.className = 'optics-sparkle-layer';
@@ -774,7 +718,6 @@ export function emitSparkles(originEl, tone = 'indigo') {
   document.body.appendChild(layer);
   state.activeSparkleLayers.add(layer);
 
-  // 9 restrained 4-point stars + fine luminous dust motes.
   const count = 9;
   for (let i = 0; i < count; i += 1) {
     const isDust = i % 3 === 2;
@@ -783,15 +726,14 @@ export function emitSparkles(originEl, tone = 'indigo') {
     const dx = Math.cos(angle) * distance;
     const dy = Math.sin(angle) * distance - (4 + Math.random() * 6);
     const size = isDust ? 3.5 + Math.random() * 2 : 8 + Math.random() * 4.5;
-    const color =
-      i % 4 === 0 ? whiteRgb : i % 3 === 1 ? accentRgb : baseRgb;
+    const color = i % 4 === 0 ? whiteRgb : i % 3 === 1 ? accentRgb : baseRgb;
 
     const p = document.createElement('span');
     p.className = isDust ? 'optics-sparkle is-dust' : 'optics-sparkle';
     p.style.width = `${size.toFixed(1)}px`;
     p.style.height = `${size.toFixed(1)}px`;
     p.style.background = rgba(color, isDust ? 0.9 : 0.95);
-    p.style.boxShadow = `0 0 ${isDust ? 6 : 10}px ${rgba(color, getThemeName() === 'dark' ? 0.65 : 0.35)}`;
+    p.style.boxShadow = `0 0 ${isDust ? 6 : 10}px ${rgba(color, themeName === 'dark' ? 0.65 : 0.35)}`;
     p.style.transform = `translate3d(${(cx - size * 0.5).toFixed(1)}px, ${(cy - size * 0.5).toFixed(1)}px, 0) scale(0.2)`;
     layer.appendChild(p);
 
@@ -833,7 +775,7 @@ export function emitSparkles(originEl, tone = 'indigo') {
   }, 620);
 }
 
-// ---------------- Exported API 6: mountObservatory ----------------
+// ---------------- Exported API: mountObservatory ----------------
 
 function createSeededRandom(seed) {
   let s = seed >>> 0;
@@ -857,6 +799,23 @@ function makeGlowSprite(size = 256) {
   grad.addColorStop(1, 'rgba(255,255,255,0)');
   gctx.fillStyle = grad;
   gctx.fillRect(0, 0, size, size);
+  return off;
+}
+
+function makeRingCrestSprite(size = 256) {
+  const off = document.createElement('canvas');
+  off.width = size;
+  off.height = size;
+  const rctx = off.getContext('2d');
+  if (!rctx) return null;
+  const half = size * 0.5;
+  const grad = rctx.createRadialGradient(half, half, half * 0.68, half, half, half);
+  grad.addColorStop(0, 'rgba(139,150,255,0)');
+  grad.addColorStop(0.45, 'rgba(99,230,240,0.42)');
+  grad.addColorStop(0.75, 'rgba(240,189,110,0.26)');
+  grad.addColorStop(1, 'rgba(139,150,255,0)');
+  rctx.fillStyle = grad;
+  rctx.fillRect(0, 0, size, size);
   return off;
 }
 
@@ -897,15 +856,24 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
   let pageVisible = document.visibilityState !== 'hidden';
   let rafId = 0;
   let lastTime = 0;
+  let lastDrawTime = 0;
   let simTime = 0;
 
   let width = 1280;
   let height = 720;
   let dpr = 1;
+  let canvasRect = null;
+  let rectDirty = true;
 
   // Theme interpolation (0 = dark, 1 = light)
   let themeTarget = initialTheme === 'light' ? 1 : 0;
   let themeBlend = themeTarget;
+
+  // Cached linear gradients (rebuilt only on resize or themeBlend shift)
+  let cachedBgGrad = null;
+  let cachedFeatherGrad = null;
+  let cachedGradTheme = -1;
+  let cachedGradH = -1;
 
   // Smoothly damped pointer parallax (-1..1)
   let pxTarget = 0;
@@ -913,10 +881,8 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
   let px = 0;
   let py = 0;
 
-  // Optical refraction ripples
   const ripples = [];
 
-  // Deterministic dust & orbital nodes for calm, balanced composition
   const rand = createSeededRandom(20260419);
   const dust = Array.from({ length: 48 }, () => ({
     x: rand(),
@@ -930,16 +896,17 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
   }));
 
   const orbitals = [
-    { ringIdx: 0, angle: 0.35, speed: 0.042, size: 3.1, tone: 'indigo', trail: 0.42 },
-    { ringIdx: 0, angle: 3.55, speed: 0.042, size: 2.3, tone: 'cyan', trail: 0.3 },
-    { ringIdx: 1, angle: 1.85, speed: -0.028, size: 3.5, tone: 'gold', trail: 0.5 },
-    { ringIdx: 1, angle: 5.05, speed: -0.028, size: 2.2, tone: 'indigo', trail: 0.28 },
-    { ringIdx: 2, angle: 2.65, speed: 0.019, size: 2.9, tone: 'cyan', trail: 0.38 },
-    { ringIdx: 3, angle: 0.95, speed: -0.014, size: 2.7, tone: 'gold', trail: 0.32 },
+    { ringIdx: 0, angle: 0.35, speed: 0.042, size: 3.1, tone: 'indigo', trail: 0.46 },
+    { ringIdx: 0, angle: 3.55, speed: 0.042, size: 2.3, tone: 'cyan', trail: 0.34 },
+    { ringIdx: 1, angle: 1.85, speed: -0.028, size: 3.5, tone: 'gold', trail: 0.54 },
+    { ringIdx: 1, angle: 5.05, speed: -0.028, size: 2.2, tone: 'indigo', trail: 0.32 },
+    { ringIdx: 2, angle: 2.65, speed: 0.019, size: 2.9, tone: 'cyan', trail: 0.42 },
+    { ringIdx: 3, angle: 0.95, speed: -0.014, size: 2.7, tone: 'gold', trail: 0.36 },
   ];
 
-  // Cached soft radial sprites (rebuilt only when theme settles/changes minimally)
+  // Pre-baked radial sprites (shared across aurora bands, orbital halos, and ripple crests)
   const baseGlow = makeGlowSprite(256);
+  const rippleCrestSprite = makeRingCrestSprite(256);
   const glows = {
     dark: {
       indigo: tintGlow(baseGlow, PALETTES.dark.indigo, 0.27),
@@ -952,6 +919,18 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       gold: tintGlow(baseGlow, PALETTES.light.gold, 0.085),
       cyan: tintGlow(baseGlow, PALETTES.light.cyan, 0.07),
       violet: tintGlow(baseGlow, PALETTES.light.violet, 0.055),
+    },
+  };
+  const nodeHalos = {
+    dark: {
+      indigo: tintGlow(baseGlow, PALETTES.dark.indigo, 0.46),
+      gold: tintGlow(baseGlow, PALETTES.dark.gold, 0.44),
+      cyan: tintGlow(baseGlow, PALETTES.dark.cyan, 0.44),
+    },
+    light: {
+      indigo: tintGlow(baseGlow, PALETTES.light.indigo, 0.28),
+      gold: tintGlow(baseGlow, PALETTES.light.gold, 0.26),
+      cyan: tintGlow(baseGlow, PALETTES.light.cyan, 0.26),
     },
   };
 
@@ -971,6 +950,37 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
     };
   }
 
+  function ensureLinearGradients(pal) {
+    if (
+      cachedBgGrad &&
+      cachedFeatherGrad &&
+      cachedGradH === height &&
+      Math.abs(cachedGradTheme - themeBlend) < 0.015
+    ) {
+      return;
+    }
+    const isLight = themeBlend;
+    const bg = ctx.createLinearGradient(0, 0, 0, height);
+    bg.addColorStop(0, rgba(pal.groundTop, lerp(0.45, 0.35, isLight)));
+    bg.addColorStop(0.55, rgba(pal.groundBottom, lerp(0.16, 0.12, isLight)));
+    bg.addColorStop(1, rgba(pal.groundBottom, lerp(0.92, 0.9, isLight)));
+    cachedBgGrad = bg;
+
+    const feather = ctx.createLinearGradient(0, height * 0.68, 0, height);
+    feather.addColorStop(0, rgba(pal.groundBottom, 0));
+    feather.addColorStop(1, rgba(pal.groundBottom, 0.96));
+    cachedFeatherGrad = feather;
+
+    cachedGradH = height;
+    cachedGradTheme = themeBlend;
+  }
+
+  function updateCachedRect() {
+    if (destroyed || !visible) return;
+    canvasRect = canvasEl.getBoundingClientRect();
+    rectDirty = false;
+  }
+
   function resize() {
     if (destroyed) return;
     const host = canvasEl.parentElement || canvasEl;
@@ -986,6 +996,9 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       canvasEl.height = backingH;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cachedGradH = -1;
+    canvasRect = canvasEl.getBoundingClientRect();
+    rectDirty = false;
     render(simTime);
   }
 
@@ -1051,20 +1064,17 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
     const isLight = themeBlend;
     const ringAlphaScale = lerp(1, 0.78, isLight);
 
+    ensureLinearGradients(pal);
     ctx.clearRect(0, 0, width, height);
 
-    // 1. Dual-temperature optical atmospheric ground wash
-    const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
-    bgGrad.addColorStop(0, rgba(pal.groundTop, lerp(0.45, 0.35, isLight)));
-    bgGrad.addColorStop(0.55, rgba(pal.groundBottom, lerp(0.16, 0.12, isLight)));
-    bgGrad.addColorStop(1, rgba(pal.groundBottom, lerp(0.92, 0.9, isLight)));
-    ctx.fillStyle = bgGrad;
+    // 1. Atmospheric ground wash (cached gradient)
+    ctx.fillStyle = cachedBgGrad;
     ctx.fillRect(0, 0, width, height);
 
-    // 2. Flowing dual-temperature aurora field
+    // 2. Flowing dual-temperature aurora field (pre-baked sprites)
     drawAurora(t, isLight);
 
-    // 3. Precision astrolabe concentric rings (offset slightly upward for hero framing)
+    // 3. Precision astrolabe concentric rings
     const cx = width * 0.5 + px * 10;
     const cy = height * 0.44 + py * 7;
     const minDim = Math.min(width, height);
@@ -1075,7 +1085,6 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       minDim * 0.73,
     ];
 
-    // Subtle hairline meridian crosshairs (broken near center so headline stays open)
     ctx.save();
     ctx.strokeStyle = rgba(pal.ring, 0.065 * ringAlphaScale);
     ctx.lineWidth = 1;
@@ -1093,7 +1102,6 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
     ctx.stroke();
     ctx.restore();
 
-    // Concentric rings
     radii.forEach((r, idx) => {
       const rx = r * (1 + idx * 0.015);
       const layerShiftX = px * (idx - 1.5) * 4.2;
@@ -1106,7 +1114,6 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       ctx.lineWidth = idx === 1 ? 1.1 : 0.85;
       ctx.stroke();
 
-      // Delicate rotating vernier calibration arcs + optical pointer needles
       if (idx === 1 || idx === 2) {
         const arcRot = t * (idx === 1 ? 0.032 : -0.022);
         const arcColor = idx === 1 ? pal.indigo : pal.gold;
@@ -1116,12 +1123,9 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
         ctx.lineWidth = 1.35;
         ctx.stroke();
 
-        // Vernier tip bead at leading end of arc
         const tipA = arcRot + 0.95;
-        const tipX = cx + layerShiftX + Math.cos(tipA) * rx;
-        const tipY = cy + layerShiftY + Math.sin(tipA) * rx;
         ctx.beginPath();
-        ctx.arc(tipX, tipY, 2.2, 0, Math.PI * 2);
+        ctx.arc(cx + layerShiftX + Math.cos(tipA) * rx, cy + layerShiftY + Math.sin(tipA) * rx, 2.2, 0, Math.PI * 2);
         ctx.fillStyle = rgba(arcColor, lerp(0.82, 0.62, isLight));
         ctx.fill();
 
@@ -1132,7 +1136,6 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
         ctx.stroke();
       }
 
-      // Secondary inner dashed optical track on ring 0
       if (idx === 0) {
         ctx.beginPath();
         ctx.setLineDash([2, 8]);
@@ -1143,7 +1146,6 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
         ctx.setLineDash([]);
       }
 
-      // Precision degree ticks on ring 2 (azimuth dial) + cardinal degree readouts
       if (idx === 2) {
         const tickCount = 72;
         const rot = t * 0.008;
@@ -1162,7 +1164,6 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
         ctx.lineWidth = 0.85;
         ctx.stroke();
 
-        // Ultra-subtle cardinal degree numerals on wide viewports
         if (width >= 900) {
           ctx.font = '500 9.5px "Cascadia Code", "JetBrains Mono", ui-monospace, monospace';
           ctx.fillStyle = rgba(pal.ring, lerp(0.22, 0.24, isLight));
@@ -1175,9 +1176,7 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
             { deg: '270°', a: rot + Math.PI },
           ];
           for (const c of cardinals) {
-            const lx = cx + layerShiftX + Math.cos(c.a) * (rx + 17);
-            const ly = cy + layerShiftY + Math.sin(c.a) * (rx + 17);
-            ctx.fillText(c.deg, lx, ly);
+            ctx.fillText(c.deg, cx + layerShiftX + Math.cos(c.a) * (rx + 17), cy + layerShiftY + Math.sin(c.a) * (rx + 17));
           }
         }
       }
@@ -1185,7 +1184,6 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       ctx.restore();
     });
 
-    // Subtle iris aperture micro-reticle at center
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, Math.max(4, radii[0] * 0.18), 0, Math.PI * 2);
@@ -1209,7 +1207,7 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       ctx.fill();
     }
 
-    // 5. Orbital iris nodes + constellation arcs + fading trails
+    // 5. Orbital iris nodes + constellation arcs + gradient-decay trails
     const nodePositions = orbitals.map((orb) => {
       const r = radii[orb.ringIdx] * (1 + orb.ringIdx * 0.015);
       const layerShiftX = px * (orb.ringIdx - 1.5) * 4.2;
@@ -1226,7 +1224,6 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       };
     });
 
-    // Delicate constellation connection arcs between close orbital nodes
     const maxArcDist = minDim * 0.72;
     for (let i = 0; i < nodePositions.length; i += 1) {
       for (let j = i + 1; j < nodePositions.length; j += 1) {
@@ -1247,41 +1244,46 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       }
     }
 
-    // Draw orbital trails & luminous nodes
+    const darkAlpha = 1 - isLight;
+    const trailSteps = 4;
     nodePositions.forEach(({ orb, a, r, ox, oy, x, y }) => {
       const rgb = pal[orb.tone] || pal.indigo;
       const trailDir = orb.speed >= 0 ? -1 : 1;
-      ctx.beginPath();
-      ctx.arc(
-        ox,
-        oy,
-        r,
-        a + trailDir * orb.trail,
-        a,
-        trailDir > 0
-      );
-      ctx.strokeStyle = rgba(rgb, lerp(0.32, 0.24, isLight));
-      ctx.lineWidth = 1.25;
-      ctx.stroke();
+      const peakTrailAlpha = lerp(0.38, 0.28, isLight);
 
-      // Soft optical halo
+      // Segmented gradient-decay tail (smooth taper, zero flat cut-off)
+      for (let s = 0; s < trailSteps; s += 1) {
+        const f0 = s / trailSteps;
+        const f1 = (s + 1) / trailSteps;
+        const segStart = a + trailDir * orb.trail * (1 - f0);
+        const segEnd = a + trailDir * orb.trail * (1 - f1);
+        ctx.beginPath();
+        ctx.arc(ox, oy, r, segStart, segEnd, trailDir > 0);
+        ctx.strokeStyle = rgba(rgb, peakTrailAlpha * f1 * f1);
+        ctx.lineWidth = lerp(0.55, 1.45, f1);
+        ctx.stroke();
+      }
+
+      // Reuse pre-baked glow sprite instead of per-frame createRadialGradient
       const haloR = orb.size * 5.2;
-      const hGrad = ctx.createRadialGradient(x, y, 0, x, y, haloR);
-      hGrad.addColorStop(0, rgba(rgb, lerp(0.45, 0.28, isLight)));
-      hGrad.addColorStop(1, rgba(rgb, 0));
-      ctx.fillStyle = hGrad;
-      ctx.beginPath();
-      ctx.arc(x, y, haloR, 0, Math.PI * 2);
-      ctx.fill();
+      if (darkAlpha > 0.02 && nodeHalos.dark[orb.tone]) {
+        ctx.globalAlpha = darkAlpha;
+        ctx.drawImage(nodeHalos.dark[orb.tone], x - haloR, y - haloR, haloR * 2, haloR * 2);
+      }
+      if (isLight > 0.02 && nodeHalos.light[orb.tone]) {
+        ctx.globalAlpha = isLight;
+        ctx.drawImage(nodeHalos.light[orb.tone], x - haloR, y - haloR, haloR * 2, haloR * 2);
+      }
+      ctx.globalAlpha = 1;
 
       // Crisp optical star core
       ctx.beginPath();
       ctx.arc(x, y, orb.size, 0, Math.PI * 2);
-      ctx.fillStyle = rgba(isLight ? rgb : [255, 255, 255], lerp(0.95, 0.9, isLight));
+      ctx.fillStyle = rgba(isLight > 0.5 ? rgb : [255, 255, 255], lerp(0.95, 0.9, isLight));
       ctx.fill();
     });
 
-    // 6. Interactive optical refraction ripples (from pulse())
+    // 6. Interactive optical refraction ripples (pre-baked crest sprite, zero createRadialGradient)
     for (let i = ripples.length - 1; i >= 0; i -= 1) {
       const rp = ripples[i];
       const progress = rp.age / rp.duration;
@@ -1293,28 +1295,19 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       const radius = 12 + eased * rp.maxRadius;
       const fade = (1 - progress) * (1 - progress);
 
-      // Soft inner glow crest
-      const rGrad = ctx.createRadialGradient(
-        rp.x, rp.y, Math.max(0, radius - 26),
-        rp.x, rp.y, radius + 14
-      );
-      rGrad.addColorStop(0, rgba(pal.indigo, 0));
-      rGrad.addColorStop(0.65, rgba(pal.cyan, fade * lerp(0.22, 0.16, isLight)));
-      rGrad.addColorStop(0.85, rgba(pal.gold, fade * lerp(0.14, 0.11, isLight)));
-      rGrad.addColorStop(1, rgba(pal.indigo, 0));
-      ctx.fillStyle = rGrad;
-      ctx.beginPath();
-      ctx.arc(rp.x, rp.y, radius + 14, 0, Math.PI * 2);
-      ctx.fill();
+      if (rippleCrestSprite) {
+        const crestR = radius + 14;
+        ctx.globalAlpha = fade * lerp(0.65, 0.45, isLight);
+        ctx.drawImage(rippleCrestSprite, rp.x - crestR, rp.y - crestR, crestR * 2, crestR * 2);
+        ctx.globalAlpha = 1;
+      }
 
-      // Primary crisp hairline wavefront
       ctx.beginPath();
       ctx.arc(rp.x, rp.y, radius, 0, Math.PI * 2);
       ctx.strokeStyle = rgba(pal.indigo, fade * lerp(0.55, 0.42, isLight));
       ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      // Subtle trailing secondary harmonic ring
       if (radius > 28) {
         ctx.beginPath();
         ctx.arc(rp.x, rp.y, radius * 0.78, 0, Math.PI * 2);
@@ -1324,27 +1317,41 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       }
     }
 
-    // 7. Gentle bottom atmospheric feather so observatory merges seamlessly into canvas
-    const featherGrad = ctx.createLinearGradient(0, height * 0.68, 0, height);
-    featherGrad.addColorStop(0, rgba(pal.groundBottom, 0));
-    featherGrad.addColorStop(1, rgba(pal.groundBottom, 0.96));
-    ctx.fillStyle = featherGrad;
+    // 7. Bottom atmospheric feather (cached gradient)
+    ctx.fillStyle = cachedFeatherGrad;
     ctx.fillRect(0, height * 0.68, width, height * 0.32);
+  }
+
+  function isInteractive() {
+    return (
+      ripples.length > 0 ||
+      Math.abs(px - pxTarget) > 0.008 ||
+      Math.abs(py - pyTarget) > 0.008 ||
+      Math.abs(themeBlend - themeTarget) > 0.002
+    );
   }
 
   function tick(now) {
     rafId = 0;
     if (destroyed || !visible || !pageVisible || media.reduced()) return;
 
+    // Adaptive frame pacing: ~36fps when calm/idle, full 60fps when interactive
+    const interactive = isInteractive();
+    const minInterval = interactive ? 0 : 27.5;
+    if (minInterval > 0 && lastDrawTime && (now - lastDrawTime) < minInterval) {
+      rafId = window.requestAnimationFrame(tick);
+      return;
+    }
+
     const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0.016;
     lastTime = now;
+    lastDrawTime = now;
     simTime += dt;
 
-    // Smooth parallax & theme blending
-    px = lerp(px, pxTarget, 1 - Math.exp(-dt * 4.5));
-    py = lerp(py, pyTarget, 1 - Math.exp(-dt * 4.5));
+    px = damp(px, pxTarget, 4.5, dt);
+    py = damp(py, pyTarget, 4.5, dt);
     if (Math.abs(themeBlend - themeTarget) > 0.002) {
-      themeBlend = lerp(themeBlend, themeTarget, 1 - Math.exp(-dt * 6));
+      themeBlend = damp(themeBlend, themeTarget, 6, dt);
     } else {
       themeBlend = themeTarget;
     }
@@ -1370,19 +1377,29 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
     }
   }
 
+  // Zero layout measurements when scrolled offscreen (!visible early return + cached canvasRect)
   function onPointerMove(e) {
+    if (!visible || !pageVisible) return;
     if (e.pointerType && e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
-    const rect = canvasEl.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const insideX = clamp((e.clientX - rect.left) / rect.width, 0, 1);
-    const insideY = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+    if (rectDirty || !canvasRect) {
+      updateCachedRect();
+    }
+    if (!canvasRect || canvasRect.width <= 0 || canvasRect.height <= 0) return;
+    const insideX = clamp((e.clientX - canvasRect.left) / canvasRect.width, 0, 1);
+    const insideY = clamp((e.clientY - canvasRect.top) / canvasRect.height, 0, 1);
     pxTarget = (insideX - 0.5) * 2;
     pyTarget = (insideY - 0.5) * 2;
+  }
+
+  function onScroll() {
+    if (!visible) return;
+    rectDirty = true;
   }
 
   function onVisibilityChange() {
     pageVisible = document.visibilityState !== 'hidden';
     if (pageVisible && visible && !media.reduced()) {
+      rectDirty = true;
       startLoop();
     } else {
       stopLoop();
@@ -1395,6 +1412,7 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
     : null;
   if (resizeObserver) resizeObserver.observe(host);
   window.addEventListener('resize', resize, { passive: true });
+  window.addEventListener('scroll', onScroll, { passive: true });
   window.addEventListener('pointermove', onPointerMove, { passive: true });
   document.addEventListener('visibilitychange', onVisibilityChange);
 
@@ -1404,6 +1422,7 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
         const entry = entries[0];
         visible = entry ? entry.isIntersecting : true;
         if (visible && pageVisible && !media.reduced()) {
+          rectDirty = true;
           startLoop();
         } else {
           stopLoop();
@@ -1425,24 +1444,28 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
     }
   });
 
-  // Initial sizing & crisp first frame
   resize();
   if (!media.reduced() && visible && pageVisible) {
     startLoop();
   }
 
   return {
-    setTheme(nextTheme) {
+    setTheme(nextTheme, opts = {}) {
       themeTarget = nextTheme === 'light' ? 1 : 0;
-      if (media.reduced() || !rafId) {
+      // Immediate sync redraw eliminates startViewTransition snapshot tearing
+      if (opts?.immediate === true || media.reduced() || !rafId) {
         themeBlend = themeTarget;
+        cachedGradTheme = -1;
         render(simTime);
       }
     },
     pulse(clientX, clientY) {
       if (destroyed || media.reduced()) return;
-      const rect = canvasEl.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
+      if (rectDirty || !canvasRect) {
+        updateCachedRect();
+      }
+      const rect = canvasRect;
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
       const lx = Number.isFinite(clientX) ? clientX - rect.left : width * 0.5;
       const ly = Number.isFinite(clientY) ? clientY - rect.top : height * 0.44;
       ripples.push({
@@ -1465,10 +1488,12 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       resizeObserver?.disconnect();
       visObserver?.disconnect();
       window.removeEventListener('resize', resize);
+      window.removeEventListener('scroll', onScroll);
       window.removeEventListener('pointermove', onPointerMove);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       unwatchReduced();
       ripples.length = 0;
+      canvasRect = null;
     },
   };
 }
