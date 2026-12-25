@@ -482,7 +482,8 @@ if (driftErrors.length > 0) {
     console.error(`  - ${err}`);
   }
   if (CHECK_MODE) {
-    console.error('[design] Run `node design/sync-tokens.mjs` to regenerate targets.');
+    const fixCmd = SITE_ONLY ? 'node design/sync-tokens.mjs --site-only' : 'node design/sync-tokens.mjs';
+    console.error(`[design] Run \`${fixCmd}\` to regenerate targets.`);
   }
   process.exit(1);
 }

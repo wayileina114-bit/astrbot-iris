@@ -88,7 +88,7 @@ jobs:
           node - <<'JS'
           const fs = require('node:fs');
           const { execFileSync } = require('node:child_process');
-          const sha = (process.env.GITHUB_SHA || 'dev').slice(0, 8);
+          const sha = ((process.env.GITHUB_SHA || '').trim() || 'dev').slice(0, 8);
           const gitLastMod = (() => {
             const siteDate = execFileSync('git', ['log', '-1', '--format=%cs', '--', 'site'], { encoding: 'utf8' }).trim();
             if (/^\d{4}-\d{2}-\d{2}$/.test(siteDate)) return siteDate;
@@ -121,13 +121,12 @@ jobs:
           if (ogStamped !== 2) {
             throw new Error(`Expected 2 og-cover.jpg stamps in ${indexPath}, got ${ogStamped}`);
           }
-          fs.writeFileSync(indexPath, html, 'utf8');
 
           const appPath = 'site/app.js';
           let appJs = fs.readFileSync(appPath, 'utf8');
           let importsStamped = 0;
           appJs = appJs.replace(
-            /(from\s+)(['"])(\.\/(?:i18n|optics)\.js)(?:\?v=[^'"]*)?\2/g,
+            /(from\s*)(['"])(\.\/(?:i18n|optics)\.js)(?:\?v=[^'"]*)?\2/g,
             (_, kw, q, mod) => {
               importsStamped += 1;
               return `${kw}${q}${mod}?v=${sha}${q}`;
@@ -136,18 +135,21 @@ jobs:
           if (importsStamped < 2) {
             throw new Error(`Expected >= 2 module import stamps in ${appPath}, got ${importsStamped}`);
           }
-          fs.writeFileSync(appPath, appJs, 'utf8');
 
           const sitemapPath = 'site/sitemap.xml';
           let xml = fs.readFileSync(sitemapPath, 'utf8');
+          const xmlEol = xml.includes('\r\n') ? '\r\n' : '\n';
           if (xml.includes('<lastmod>')) {
             xml = xml.replace(/<lastmod>[^<]*<\/lastmod>/, `<lastmod>${gitLastMod}</lastmod>`);
           } else {
-            xml = xml.replace('</loc>', `</loc>\n    <lastmod>${gitLastMod}</lastmod>`);
+            xml = xml.replace('</loc>', `</loc>${xmlEol}    <lastmod>${gitLastMod}</lastmod>`);
           }
           if (!xml.includes(`<lastmod>${gitLastMod}</lastmod>`)) {
             throw new Error(`Failed to stamp <lastmod>${gitLastMod}</lastmod> in ${sitemapPath}`);
           }
+
+          fs.writeFileSync(indexPath, html, 'utf8');
+          fs.writeFileSync(appPath, appJs, 'utf8');
           fs.writeFileSync(sitemapPath, xml, 'utf8');
           console.log(`Stamped ?v=${sha} (html=${htmlAssetsStamped}, og=${ogStamped}, imports=${importsStamped}) and sitemap lastmod=${gitLastMod}`);
           JS

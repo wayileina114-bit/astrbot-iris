@@ -10,7 +10,7 @@
 
   const resolveLocale = () => {
     const raw = safeGet(() => navigator.language || (navigator.languages && navigator.languages[0]) || '') || '';
-    const navLang = String(raw).toLowerCase();
+    const navLang = String(raw).trim().toLowerCase();
     return navLang.startsWith('zh') ? 'zh' : navLang ? 'en' : 'zh';
   };
 
@@ -23,8 +23,8 @@
   const normalizeLang = (raw) => {
     if (typeof raw !== 'string') return null;
     const val = raw.trim().toLowerCase();
-    if (/^zh(?:[-_]|$)/.test(val)) return 'zh';
-    if (/^en(?:[-_]|$)/.test(val)) return 'en';
+    if (/^zh(?:[-_][a-z0-9]+)*$/.test(val)) return 'zh';
+    if (/^en(?:[-_][a-z0-9]+)*$/.test(val)) return 'en';
     return null;
   };
 
