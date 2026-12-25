@@ -80,7 +80,7 @@ check('404.html CSP, local assets & zero external resources', () => {
   if (cspIdx === -1) throw new Error('missing CSP meta tag in 404.html');
   if (bootIdx === -1) throw new Error('missing boot.js in 404.html');
   if (cspIdx > bootIdx) throw new Error('CSP meta appears AFTER boot.js in 404.html');
-  const assetRe = /<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
+  const assetRe = /<(?:script|link|img)\b[^>]*(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
   let m;
   let localCount = 0;
   while ((m = assetRe.exec(nfHtml)) !== null) {
@@ -114,6 +114,23 @@ check('release-status.json valid JSON', () => {
   const parsed = JSON.parse(fs.readFileSync(rsPath, 'utf8'));
   if (typeof parsed !== 'object' || parsed === null) throw new Error('invalid JSON object');
   return `available=${Boolean(parsed.available)}`;
+});
+
+check('pages.yml embedded Node scripts syntax', () => {
+  const pagesPath = path.join(rootDir, '.github', 'workflows', 'pages.yml');
+  if (!fs.existsSync(pagesPath)) return 'pages.yml not present';
+  const yml = fs.readFileSync(pagesPath, 'utf8');
+  const blocks = [...yml.matchAll(/node - <<'JS'\r?\n([\s\S]*?)\r?\n\s*JS/g)];
+  if (!blocks.length) throw new Error('no embedded JS blocks found in pages.yml');
+  blocks.forEach((m, idx) => {
+    try {
+      // eslint-disable-next-line no-new-func
+      new Function(m[1]);
+    } catch (err) {
+      throw new Error(`block #${idx + 1}: ${err.message}`);
+    }
+  });
+  return `${blocks.length} embedded JS block(s) valid`;
 });
 
 // 3. SVG basic XML validity & deprecated light hex ban

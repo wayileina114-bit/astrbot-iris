@@ -498,11 +498,22 @@ function patchHeroDock() {
   const studioTile = dom.dock.tiles.get('studio');
   if (studioTile) {
     const modeObj = t.console.studio.modes.find((m) => m.id === state.studioMode) || t.console.studio.modes[0];
-    const draftLabel = state.qzoneDraftApproved
-      ? t.console.studio.social.qzoneStatusApproved
-      : t.console.studio.social.qzoneStatusHeld;
     studioTile.metricEl.textContent = formatTemplate(h.dockStudioMetric, { mode: modeObj.label });
-    studioTile.subEl.textContent = formatTemplate(h.dockStudioSub, { draft: draftLabel });
+    if (state.studioMode === 'card') {
+      const viewLabel = state.cardView === 'derivation'
+        ? t.console.studio.card.toggleDerivation
+        : t.console.studio.card.toggleTakeaway;
+      studioTile.subEl.textContent = formatTemplate(h.dockStudioSubCard, { view: viewLabel });
+    } else if (state.studioMode === 'meme') {
+      const sc = t.console.studio.meme.scenarios.find((x) => x.id === state.memeScenarioId)
+        || t.console.studio.meme.scenarios[0];
+      studioTile.subEl.textContent = formatTemplate(h.dockStudioSubMeme, { scene: sc.label });
+    } else {
+      const draftShort = state.qzoneDraftApproved
+        ? t.console.studio.social.qzoneShortApproved
+        : t.console.studio.social.qzoneShortHeld;
+      studioTile.subEl.textContent = formatTemplate(h.dockStudioSubSocial, { draft: draftShort });
+    }
   }
 }
 
@@ -1944,6 +1955,7 @@ function buildStudio() {
     onClick: () => {
       state.cardView = 'derivation';
       patchStudio();
+      patchHeroDock();
     },
   });
   const btnTake = el('button', {
@@ -1954,6 +1966,7 @@ function buildStudio() {
     onClick: () => {
       state.cardView = 'takeaway';
       patchStudio();
+      patchHeroDock();
     },
   });
 
@@ -2042,6 +2055,7 @@ function buildStudio() {
         onClick: () => {
           state.memeScenarioId = sc.id;
           patchStudio();
+          patchHeroDock();
         },
       });
       memeScenarioButtons.set(sc.id, btn);
@@ -2198,7 +2212,7 @@ function patchStudio() {
     const row = el('div', { className: 'meme-cand-row' }, [
       el('div', { className: 'meme-cand-top' }, [
         el('strong', { className: 'meme-cand-title', textContent: cand.title }),
-        el('span', { className: `tone-pill ${cand.tone} mono tabular`, textContent: `${t.meme.scoreLabel} 0.${cand.score}` }),
+        el('span', { className: `tone-pill ${cand.tone} mono tabular`, textContent: `${t.meme.scoreLabel} ${(cand.score / 100).toFixed(2)}` }),
       ]),
       el('div', { className: 'life-gauge-track' }, [
         el('div', { className: `meme-score-fill tone-${cand.tone}`, style: `width: ${cand.score}%` }),
@@ -2341,7 +2355,7 @@ function renderOneTurnCompare() {
 
 function formatReleaseDate(isoStr) {
   if (typeof isoStr !== 'string') return '';
-  const m = isoStr.trim().match(/^(d{4}-d{2}-d{2})T(d{2}:d{2})/);
+  const m = isoStr.trim().match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
   return m ? `${m[1]} ${m[2]} UTC` : isoStr.trim().slice(0, 16);
 }
 
@@ -2383,7 +2397,7 @@ async function hydrateReleaseStatus() {
     const rawSha = typeof data.git_sha === 'string' ? data.git_sha.trim() : '';
     const rawBuilt = typeof data.built_at === 'string' ? data.built_at.trim() : '';
     if (!/^[0-9a-f]{7,40}$/i.test(rawSha) || !rawBuilt) return;
-    const rawVer = typeof data.core_version === 'string' && /^[0-9]+.[0-9]+(?:.[0-9A-Za-z.-]+)?$/.test(data.core_version.trim())
+    const rawVer = typeof data.core_version === 'string' && /^[0-9]+\.[0-9]+(?:\.[0-9A-Za-z.-]+)?$/.test(data.core_version.trim())
       ? data.core_version.trim()
       : '4.29.4';
     state.releaseStatus = {

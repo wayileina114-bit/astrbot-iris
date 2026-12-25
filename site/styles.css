@@ -3109,6 +3109,10 @@ html[data-theme="light"] .arch-layer-highlight {
   background: var(--bg-active);
 }
 
+html[data-theme="light"] .probe-card[aria-pressed="true"] .tone-pill {
+  background: rgba(255, 255, 255, 0.88);
+}
+
 .probe-title {
   font-size: 0.92rem;
   font-weight: 650;
