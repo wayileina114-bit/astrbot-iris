@@ -35,7 +35,7 @@ const toggleExpanded = () => {
 .tool-call-line {
     font: inherit;
     line-height: inherit;
-    color: var(--v-theme-secondaryText);
+    color: rgb(var(--v-theme-secondaryText));
     opacity: 0.85;
     cursor: pointer;
     user-select: none;
@@ -46,14 +46,14 @@ const toggleExpanded = () => {
 }
 
 .tool-call-line:hover {
-    color: var(--v-theme-secondary);
+    color: rgb(var(--v-theme-secondary));
     opacity: 1;
 }
 
 .tool-call-inline-details {
     margin-top: 6px;
     padding: 8px 10px;
-    border-left: 2px solid var(--v-theme-border);
+    border-left: 2px solid rgba(var(--v-theme-border), 0.24);
     border-radius: 6px;
     background-color: rgba(0, 0, 0, 0.02);
     font-size: inherit;

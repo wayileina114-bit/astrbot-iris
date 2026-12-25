@@ -26,8 +26,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ life: []; sync: [] }>();
 function normUnit(v: number | null | undefined): number | null {
   if (v == null || !Number.isFinite(v)) return null;
-  const f = v > 1 ? v / 100 : v;
-  return Math.max(0, Math.min(1, f));
+  return Math.max(0, Math.min(1, v));
 }
 const rings = computed(() => [
   { label: '温暖', value: normUnit(props.warmth), r: 38, color: 'var(--accent-gold)' },
@@ -122,7 +121,13 @@ async function open(e: MouseEvent) {
   }
 }
 function close() { sheet.value?.close(); leave(); }
-watch(() => props.entries, () => { if (sheet.value?.open) close(); group.value = -1; });
+watch(() => props.entries, () => {
+  group.value = -1;
+  if (selected.value.length) {
+    const valid = new Set(entries.value.map(b => b.index));
+    selected.value = selected.value.filter(i => valid.has(i));
+  }
+});
 onBeforeUnmount(close);
 const CX = 60;
 const CY = 60;

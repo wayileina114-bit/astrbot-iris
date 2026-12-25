@@ -37,6 +37,7 @@ from .constants import (
     KB_METADATA_MODELS,
     MAIN_DB_MODELS,
     OPTIONAL_CONFIG_FILES,
+    OPTIONAL_DATA_FILES,
     get_backup_directories,
 )
 from .owned_media import relocate_owned_media_paths, validate_owned_media
@@ -514,6 +515,13 @@ class AstrBotImporter:
                         *(
                             (f"config/{name}", data_dir / name, label)
                             for name, label in OPTIONAL_CONFIG_FILES.items()
+                        ),
+                        *(
+                            (member, data_dir / rel_name, label)
+                            for rel_name, (
+                                member,
+                                label,
+                            ) in OPTIONAL_DATA_FILES.items()
                         ),
                     )
                     for member, _, label in config_files:

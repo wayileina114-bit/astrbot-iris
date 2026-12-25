@@ -97,10 +97,13 @@ class HostPokeTimer:
                         "configuration_hash": digest,
                     }
             for job_id, job in existing.items():
-                if job.status == "running":
+                status = job.status
+                if status == "running":
                     await self.cron.update_job(job_id, enabled=False, status="unknown")
-                if job_id not in desired and job.status != "unknown":
+                    status = "unknown"
+                if job_id not in desired and status != "unknown":
                     await self.cron.delete_job(job_id, cancel_running=False)
+                job.status = status
             for identity, payload in desired.items():
                 job = existing.get(identity)
                 if job is not None and job.status == "unknown":

@@ -132,6 +132,13 @@ OPTIONAL_CONFIG_FILES = {
     "skills.json": "skills_config",
 }
 
+OPTIONAL_DATA_FILES = {
+    "companion/attribution.json": (
+        "config/companion_attribution.json",
+        "companion_attribution",
+    ),
+}
+
 
 def get_backup_directories() -> dict[str, str]:
     """获取需要备份的目录列表
@@ -144,6 +151,7 @@ def get_backup_directories() -> dict[str, str]:
     data = Path(get_astrbot_data_path())
     return {
         "companion_media": str(data / "companion" / "media"),
+        "companion_soul": str(data / "companion_soul"),
         "workspaces": get_astrbot_workspaces_path(),
         "plugins": get_astrbot_plugin_path(),  # 插件本体
         "plugin_data": get_astrbot_plugin_data_path(),  # 插件数据

@@ -46,13 +46,11 @@ const emit = defineEmits<{
 
 const KIND_META: Record<string, { label: string; color: string }> = {
   all: { label: '全部', color: '#E8EBF4' },
-  memory: { label: '记忆', color: '#8B96FF' },
-  observation: { label: '观察', color: '#63E6F0' },
-  fact: { label: '事实', color: '#A3A9BC' },
-  aesthetic: { label: '审美', color: '#F472B6' },
-  obsession: { label: '执念', color: '#F0BD6E' },
-  dream: { label: '梦境', color: '#B392FF' },
-  mood: { label: '情绪', color: '#3DD68C' },
+  memory: { label: '记忆', color: '#7cb8ff' },
+  aesthetic: { label: '审美', color: '#e8a0d4' },
+  obsession: { label: '执念', color: '#ffbd75' },
+  dream: { label: '梦境', color: '#a99cff' },
+  mood: { label: '情绪', color: '#7be0bd' },
 };
 
 const KIND_ALIAS_LABELS: Record<string, string> = {
@@ -115,7 +113,7 @@ const SCREEN_LABEL_MAP: Partial<Record<ScreenId, string>> = {
   groups: '查看群聊与工具',
 };
 
-const FILTER_KEYS = ['all', 'memory', 'observation', 'fact', 'aesthetic', 'obsession', 'dream', 'mood'];
+const FILTER_KEYS = ['all', 'memory', 'aesthetic', 'obsession', 'dream', 'mood'];
 
 const stageRef = ref<HTMLElement | null>(null);
 const canvasRef = ref<HTMLCanvasElement | null>(null);
@@ -135,7 +133,25 @@ const hoveredId = ref<string | null>(null);
 const dreaming = ref(false);
 const ambientEnabled = ref(false);
 const whatifBusy = ref(false);
-const whatifResult = ref<{ summary: string; activated: number } | null>(null);
+interface WhatifAxisDelta {
+  key: string;
+  label: string;
+  before: number;
+  after: number;
+  delta: number;
+}
+interface WhatifResult {
+  summary: string;
+  activated: number;
+  modeText: string;
+  cacheDelta: number | null;
+  axes: WhatifAxisDelta[];
+  topNodes: Array<{ id: string; label: string; resonance: number }>;
+  blockedContent: string[];
+  firewallBlocked: boolean;
+  dynamicTail: string;
+}
+const whatifResult = ref<WhatifResult | null>(null);
 const whatifStrength = ref(0.6);
 
 // Camera state in normalized canvas space
@@ -231,9 +247,7 @@ function hasActiveSprings(): boolean {
 
 function needsAnimLoop(): boolean {
   if (document.hidden || !mriInView || mriReducedMotion) return false;
-  if (shockwaves.length > 0 || hasActiveSprings()) return true;
-  if (visibleNodes.value.length > 0) return true;
-  return false;
+  return shockwaves.length > 0 || hasActiveSprings();
 }
 
 function stopAnimLoop() {
@@ -598,7 +612,29 @@ const moodEntries = computed(() => {
 });
 
 function nodeColor(node: MriNode): string {
-  return node.color || KIND_META[node.kind]?.color || '#8B96FF';
+  const raw = node.color || KIND_META[node.kind]?.color || '#7cb8ff';
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : '#7cb8ff';
+}
+
+function colorWithAlpha(color: string, alpha: number): string {
+  const a = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+  const c = color.trim();
+  const hex6 = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(c);
+  if (hex6) {
+    return `rgba(${parseInt(hex6[1], 16)}, ${parseInt(hex6[2], 16)}, ${parseInt(hex6[3], 16)}, ${a})`;
+  }
+  const hex3 = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(c);
+  if (hex3) {
+    return `rgba(${parseInt(hex3[1] + hex3[1], 16)}, ${parseInt(hex3[2] + hex3[2], 16)}, ${parseInt(hex3[3] + hex3[3], 16)}, ${a})`;
+  }
+  const rgb = /^rgba?\(([^)]+)\)$/i.exec(c);
+  if (rgb) {
+    const parts = rgb[1].split(',').map((p) => Number.parseFloat(p.trim()));
+    if (parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite)) {
+      return `rgba(${parts[0]}, ${parts[1]}, ${parts[2]}, ${a})`;
+    }
+  }
+  return `rgba(124, 184, 255, ${a})`;
 }
 
 function getLayoutBox(w: number, h: number) {
@@ -867,8 +903,8 @@ function draw(frameMs = performance.now()) {
     // Halo
     const glowR = r * (isSel || isHov ? 3.4 : isNeighbor ? 2.6 : 2.2) * (1 + waveBoost * 0.75);
     const g = ctx.createRadialGradient(x, y, r * 0.2, x, y, glowR);
-    g.addColorStop(0, `${col}${isSel || isHov || isNeighbor ? '80' : '66'}`);
-    g.addColorStop(1, `${col}00`);
+    g.addColorStop(0, colorWithAlpha(col, isSel || isHov || isNeighbor ? 0.5 : 0.4));
+    g.addColorStop(1, colorWithAlpha(col, 0));
     ctx.fillStyle = g;
     ctx.beginPath();
     ctx.arc(x, y, glowR, 0, Math.PI * 2);
@@ -988,7 +1024,7 @@ function draw(frameMs = performance.now()) {
       ctx.fillText(rawText, textX, textY);
     } else if (isNeighbor) {
       ctx.fillStyle = 'rgba(11, 14, 22, 0.86)';
-      ctx.strokeStyle = `${nodeColor(item.node)}99`;
+      ctx.strokeStyle = colorWithAlpha(nodeColor(item.node), 0.6);
       ctx.lineWidth = 1;
       roundRect(ctx, pick.x1, pick.y1, bw, bh, 5);
       ctx.fill();
@@ -1358,10 +1394,53 @@ async function runWhatif() {
       reflective: '沉思', dreamy: '梦游', focused: '专注', alert: '警觉',
       resting: '小憩', resonance: '共鸣', associative: '联想', analytical: '解析', narrative: '叙事',
     };
+    const axisLabels: Record<string, string> = {
+      curiosity: '好奇',
+      warmth: '温暖',
+      restraint: '克制',
+      energy: '活力',
+      pout_level: '小脾气',
+      owner_fatigue_est: '疲惫感',
+    };
     const modeKey = String(res?.predicted_mode || '').trim().toLowerCase();
     const modeText = modeMap[modeKey] || modeKey;
+    const beforeObj = res?.before && typeof res.before === 'object' ? res.before : {};
+    const afterObj = res?.after && typeof res.after === 'object' ? res.after : {};
+    const axes: WhatifAxisDelta[] = Object.keys(axisLabels)
+      .filter((k) => Number.isFinite(Number(beforeObj[k])) && Number.isFinite(Number(afterObj[k])))
+      .map((k) => {
+        const b = Math.max(0, Math.min(1, Number(beforeObj[k])));
+        const a = Math.max(0, Math.min(1, Number(afterObj[k])));
+        return { key: k, label: axisLabels[k], before: b, after: a, delta: a - b };
+      });
+    const topNodes = nodes
+      .map((item: any) => {
+        const id = typeof item === 'string' ? item : String(item?.id || '');
+        const rawRes = typeof item === 'object' && item !== null ? Number(item.resonance) : NaN;
+        const resonance = Number.isFinite(rawRes) ? Math.max(0, Math.min(1, rawRes)) : 0;
+        const label = allNodeMap.value.get(id)?.label || id;
+        return { id, label, resonance };
+      })
+      .filter((n) => n.id)
+      .sort((a, b) => b.resonance - a.resonance)
+      .slice(0, 5);
+    const blockedContent = Array.isArray(res?.blocked_content)
+      ? res.blocked_content.map((x: unknown) => String(x || '').trim()).filter(Boolean).slice(0, 6)
+      : [];
+    const fw = res?.firewall && typeof res.firewall === 'object' ? res.firewall : null;
+    const firewallBlocked = Boolean(
+      fw && (fw.allowed === false || fw.blocked === true || blockedContent.length > 0),
+    );
+    const cacheRaw = Number(res?.estimated_cache_delta);
     whatifResult.value = {
       activated: act,
+      modeText,
+      cacheDelta: Number.isFinite(cacheRaw) ? cacheRaw : null,
+      axes,
+      topNodes,
+      blockedContent,
+      firewallBlocked,
+      dynamicTail: typeof res?.dynamic_tail === 'string' ? res.dynamic_tail.trim() : '',
       summary: modeText ? `模式 ${modeText} · 激活 ${act} 节点` : `共鸣激活 ${act} 颗节点`,
     };
     const focusNode = selectedId.value ? allNodeMap.value.get(selectedId.value) : null;
@@ -1815,19 +1894,19 @@ onBeforeUnmount(() => {
         <section v-if="snapshot" class="mri-kpi-grid">
           <div class="mri-mini-kpi" :title="cacheKpiTooltip">
             <span>{{ tokenCacheStat !== null ? '模型缓存命中率' : '前缀缓存命中率' }}</span>
-            <strong class="tabular"><span v-count="Math.round(tokenCacheStat ?? snapshot.stats.prefix_cache_hit ?? 0)">{{ Math.round(tokenCacheStat ?? snapshot.stats.prefix_cache_hit ?? 0) }}</span><span>%</span></strong>
+            <strong class="tabular"><span v-count="Math.round(tokenCacheStat ?? snapshot.stats?.prefix_cache_hit ?? 0)">{{ Math.round(tokenCacheStat ?? snapshot.stats?.prefix_cache_hit ?? 0) }}</span><span>%</span></strong>
           </div>
           <div class="mri-mini-kpi">
             <span>平均组装耗时</span>
-            <strong class="tabular"><span v-count="Math.round(snapshot.stats.avg_assembly_ms || 0)">{{ Math.round(snapshot.stats.avg_assembly_ms || 0) }}</span><span class="mri-unit">毫秒</span></strong>
+            <strong class="tabular"><span v-count="Math.round(snapshot.stats?.avg_assembly_ms || 0)">{{ Math.round(snapshot.stats?.avg_assembly_ms || 0) }}</span><span class="mri-unit">毫秒</span></strong>
           </div>
           <div class="mri-mini-kpi">
             <span>合并节省轮次</span>
-            <strong class="tabular"><span v-count="snapshot.stats.burst_turns_saved || 0">{{ snapshot.stats.burst_turns_saved || 0 }}</span></strong>
+            <strong class="tabular"><span v-count="snapshot.stats?.burst_turns_saved || 0">{{ snapshot.stats?.burst_turns_saved || 0 }}</span></strong>
           </div>
           <div class="mri-mini-kpi">
             <span>统计轮次</span>
-            <strong class="tabular"><span v-count="snapshot.stats.total_turns || 0">{{ snapshot.stats.total_turns || 0 }}</span></strong>
+            <strong class="tabular"><span v-count="snapshot.stats?.total_turns || 0">{{ snapshot.stats?.total_turns || 0 }}</span></strong>
           </div>
         </section>
 
@@ -1902,7 +1981,43 @@ onBeforeUnmount(() => {
           <button type="button" class="od-btn od-btn--sm" :disabled="whatifBusy || !bridgeReady" @click="runWhatif">
             {{ whatifBusy ? '推演中…' : '运行一次干跑推演' }}
           </button>
-          <p v-if="whatifResult" class="mri-muted mono">{{ whatifResult.summary }}</p>
+          <div v-if="whatifResult" class="mri-whatif-out">
+            <div class="mri-whatif-summary mono">
+              <span>{{ whatifResult.summary }}</span>
+              <span v-if="whatifResult.cacheDelta !== null" class="mri-whatif-cache">
+                Δ缓存 {{ whatifResult.cacheDelta >= 0 ? '+' : '' }}{{ whatifResult.cacheDelta.toFixed(1) }}%
+              </span>
+            </div>
+            <div v-if="whatifResult.axes.length" class="mri-whatif-axes">
+              <div v-for="ax in whatifResult.axes" :key="ax.key" class="mri-whatif-axis">
+                <span class="mri-whatif-axis-label">{{ ax.label }}</span>
+                <div class="mri-whatif-track" :title="`${Math.round(ax.before * 100)}% → ${Math.round(ax.after * 100)}%`">
+                  <i class="mri-whatif-bar-after" :style="{ width: `${Math.round(ax.after * 100)}%` }" />
+                  <i class="mri-whatif-bar-before" :style="{ left: `${Math.round(ax.before * 100)}%` }" />
+                </div>
+                <span class="mri-whatif-delta mono" :class="ax.delta > 0.004 ? 'is-up' : ax.delta < -0.004 ? 'is-down' : ''">
+                  {{ Math.round(ax.before * 100) }}→{{ Math.round(ax.after * 100) }}%
+                </span>
+              </div>
+            </div>
+            <div v-if="whatifResult.topNodes.length" class="mri-whatif-nodes">
+              <button
+                v-for="node in whatifResult.topNodes"
+                :key="node.id"
+                type="button"
+                class="mri-whatif-node-chip"
+                :title="`聚焦 ${node.label}`"
+                @click="focusNodeOnCanvas(node.id)"
+              >
+                <span class="truncate">{{ node.label }}</span>
+                <span v-if="node.resonance > 0" class="mono">{{ Math.round(node.resonance * 100) }}%</span>
+              </button>
+            </div>
+            <div v-if="whatifResult.firewallBlocked || whatifResult.blockedContent.length" class="mri-whatif-firewall mono">
+              <span>防火墙拦截{{ whatifResult.blockedContent.length ? ` · ${whatifResult.blockedContent.join(' / ')}` : '' }}</span>
+            </div>
+            <p v-if="whatifResult.dynamicTail" class="mri-whatif-tail">{{ whatifResult.dynamicTail }}</p>
+          </div>
         </section>
         </div>
       </Transition>
@@ -2840,5 +2955,96 @@ onBeforeUnmount(() => {
   .mri-tab-telemetry:has(.mri-mood-card) > .mri-spark-card {
     grid-row: auto;
   }
+}
+.mri-whatif-out {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.mri-whatif-summary {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.mri-whatif-cache {
+  color: var(--accent-cyan);
+}
+.mri-whatif-axes {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mri-whatif-axis {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 64px;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+}
+.mri-whatif-axis-label {
+  color: var(--text-muted);
+}
+.mri-whatif-track {
+  position: relative;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  overflow: visible;
+}
+.mri-whatif-bar-after {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-indigo), var(--accent-violet));
+}
+.mri-whatif-bar-before {
+  position: absolute;
+  top: -2px;
+  width: 2px;
+  height: 9px;
+  border-radius: 1px;
+  background: var(--accent-gold);
+  transform: translateX(-1px);
+}
+.mri-whatif-delta {
+  text-align: right;
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.mri-whatif-delta.is-up { color: var(--status-ok); }
+.mri-whatif-delta.is-down { color: var(--status-err); }
+.mri-whatif-nodes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.mri-whatif-node-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent-violet) 38%, transparent);
+  background: var(--accent-violet-soft);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.mri-whatif-firewall {
+  font-size: 10.5px;
+  color: var(--status-warn);
+}
+.mri-whatif-tail {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
 }
 </style>

@@ -1159,6 +1159,8 @@ class InternalAgentSubStage(Stage):
                                         result_content_type=ResultContentType.STREAMING_FINISH,
                                     ),
                                 )
+                                # Second yield lets ResultDecorateStage observe STREAMING_FINISH.
+                                yield
                     else:
                         async with aclosing(
                             run_agent(
@@ -1466,7 +1468,7 @@ class InternalAgentSubStage(Stage):
                         )
                     )
                     timing.mark("t_drained", overwrite=True)
-                    timing.emit_summary(logger.info)
+                    timing.emit_summary(logger.info, debug_log_fn=logger.debug)
                 except Exception:
                     pass
             current_turn_timing.reset(timing_token)

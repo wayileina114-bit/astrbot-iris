@@ -384,8 +384,56 @@ const selectedBaseline = computed(() => {
 
 const isEditDirty = computed(() => Boolean(selectedEditable.value) && editValue.value !== selectedBaseline.value);
 
-watch(selectedEditable, (meta) => {
+watch(selectedEditable, (meta, prev) => {
+  if (meta && prev && meta.fieldId === prev.fieldId && editValue.value !== String(prev.field?.value ?? prev.field?.current ?? '')) {
+    return;
+  }
   editValue.value = meta ? String(meta.field?.value ?? meta.field?.current ?? '') : '';
+});
+
+const participationDiag = computed(() => {
+  const d = snapshot.value?.participation_diagnostic;
+  if (!d || typeof d !== 'object') return null;
+  if (d.status !== 'observed') {
+    return { observed: false, tone: 'idle' as const, summary: '暂无最近群聊插话决策回执', detail: '' };
+  }
+  const decisionRaw = String(d.final_decision || d.outcome || d.decision || '').trim();
+  const decisionMap: Record<string, string> = {
+    reply: '插话回复',
+    speak: '插话回复',
+    join: '参与对话',
+    listen: '安静旁听',
+    skip: '保持安静',
+    silent: '保持安静',
+    abstain: '保持安静',
+    aborted: '判定中止',
+    decided: '已判定',
+    local_branch: '本地直判',
+    error: '判定异常',
+    timeout: '判定超时',
+  };
+  const reasonMap: Record<string, string> = {
+    decision: '决策模型',
+    llm: '主模型判定',
+    timeout: '超时',
+    aborted: '已中止',
+  };
+  const decisionLabel = decisionMap[decisionRaw.toLowerCase()] || decisionRaw || '已观测';
+  const err = String(d.abort_error_category || d.attempt_error_category || d.error_category || '').trim();
+  const tone: 'ok' | 'warn' | 'idle' = err || d.outcome === 'aborted' ? 'warn' : decisionRaw ? 'ok' : 'idle';
+  const ms = typeof d.elapsed_ms === 'number' && Number.isFinite(d.elapsed_ms) ? `${Math.round(d.elapsed_ms)}ms` : '';
+  const calls = `决策 ${Number(d.decision_calls || 0)} · 回退 ${Number(d.fallback_calls || 0)}`;
+  const modelText = String(d.final_model || d.model || '').trim();
+  const reasonRaw = String(d.final_reason || d.reason || '').trim();
+  const reasonText = reasonMap[reasonRaw.toLowerCase()] || reasonRaw.slice(0, 60);
+  const parts = [
+    modelText,
+    ms,
+    calls,
+    err ? `错误:${err}` : '',
+    reasonText,
+  ].filter(Boolean);
+  return { observed: true, tone, summary: `最近群聊判定：${decisionLabel}`, detail: parts.join(' · ') };
 });
 
 function fieldIdOf(f: any): string {
@@ -475,7 +523,6 @@ async function load(manual = false) {
         return;
       }
       snapshot.value = data;
-      editableIndex.value = {};
       await loadEditableIndex();
       if (manual) refreshed.confirm();
       isStale.value = false;
@@ -541,6 +588,14 @@ watch(
       </header>
 
       <p v-if="errorText" class="pb-err mono" :class="{ 'is-stale': isStale }">{{ errorText }}</p>
+
+      <div v-if="participationDiag" class="pb-diag" :class="`is-${participationDiag.tone}`" role="status">
+        <span class="pb-diag-dot" aria-hidden="true" />
+        <strong class="pb-diag-title">{{ participationDiag.summary }}</strong>
+        <span v-if="participationDiag.detail" class="pb-diag-detail mono truncate" :title="participationDiag.detail">
+          {{ participationDiag.detail }}
+        </span>
+      </div>
 
       <!-- Quick Reassign Dock when a route jack is selected -->
       <Transition name="pb-bar"><div v-if="selectedRoute" class="pb-fold"><div><div class="pb-quick-bar">
@@ -1108,4 +1163,28 @@ watch(
 .pb-fold>div {min-height:0}
 .pb-bar-enter-active,.pb-bar-leave-active {overflow:hidden;transition:grid-template-rows 220ms var(--spring-smooth),opacity 150ms}
 .pb-bar-enter-from,.pb-bar-leave-to {grid-template-rows:0fr;opacity:0}
+.pb-diag {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.pb-diag-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+.pb-diag.is-ok .pb-diag-dot { background: #3dd68c; }
+.pb-diag.is-warn .pb-diag-dot { background: #f5a524; }
+.pb-diag.is-warn { border-color: rgba(245, 165, 36, 0.35); }
+.pb-diag-title { color: var(--text-primary); font-weight: 600; }
+.pb-diag-detail { color: var(--text-muted); font-size: 10.5px; min-width: 0; flex: 1; }
 </style>

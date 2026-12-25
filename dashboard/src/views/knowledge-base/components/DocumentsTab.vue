@@ -47,8 +47,8 @@
         </template>
 
         <template #item.actions="{ item }">
-          <v-btn icon="mdi-eye" variant="text" size="small" color="info" @click="viewDocument(item)" />
-          <v-btn icon="mdi-delete" variant="text" size="small" color="error" @click="confirmDelete(item)" />
+          <v-btn icon="mdi-eye" variant="text" size="small" color="info" :disabled="Boolean(item.taskId)" @click="viewDocument(item)" />
+          <v-btn icon="mdi-delete" variant="text" size="small" color="error" :disabled="Boolean(item.taskId)" @click="confirmDelete(item)" />
         </template>
 
         <template #no-data>
@@ -277,7 +277,7 @@ const uploadMode = ref('file') // 'file' or 'url'
 const uploadUrl = ref('')
 const llmProviders = ref<any[]>([])
 const uploadingTasks = ref<Map<string, any>>(new Map())
-const progressPollingInterval = ref<number | null>(null)
+const progressPollingTimers = new Map<string, number>()
 const tavilyConfigStatus = ref('loading') // 'loading', 'configured', 'not_configured', 'error'
 const showTavilyDialog = ref(false)
 let documentsRequestId = 0
@@ -573,14 +573,14 @@ const uploadFromUrl = async () => {
   }
 }
 
-// 开始轮询进度
+// Start per-task polling with exponential backoff up to 4s so concurrent uploads do not cancel each other.
 const startProgressPolling = (taskId: string) => {
-  // 如果已经在轮询，先停止
-  if (progressPollingInterval.value) {
-    stopProgressPolling()
-  }
+  stopProgressPolling(taskId)
+  let delay = 500
+  let stopped = false
 
-  progressPollingInterval.value = window.setInterval(async () => {
+  const poll = async () => {
+    if (stopped) return
     try {
       const response = await knowledgeApi.task(taskId)
 
@@ -589,11 +589,10 @@ const startProgressPolling = (taskId: string) => {
         const status = data.status
 
         if (status === 'processing' && data.progress) {
-          // 更新进度
+          delay = 500
           const progress = data.progress
           const fileIndex = progress.file_index || 0
 
-          // 更新对应文件的进度
           documents.value = documents.value.map(doc => {
             if (doc.taskId === taskId) {
               const docIndex = parseInt(doc.doc_id.split('_').pop() || '0')
@@ -611,17 +610,15 @@ const startProgressPolling = (taskId: string) => {
             return doc
           })
         } else if (status === 'completed') {
-          // 任务完成
-          stopProgressPolling()
+          stopped = true
+          stopProgressPolling(taskId)
 
           const result = data.result
           const successCount = result?.success_count || 0
           const failedCount = result?.failed_count || 0
 
-          // 移除上传中的占位文档
           documents.value = documents.value.filter(doc => doc.taskId !== taskId)
 
-          // Reload current page
           await loadDocuments()
           emit('refresh')
 
@@ -630,33 +627,53 @@ const startProgressPolling = (taskId: string) => {
           } else {
             showSnackbar(`上传完成: ${successCount} 个成功, ${failedCount} 个失败`, 'warning')
           }
+          return
         } else if (status === 'failed') {
-          // 任务失败
-          stopProgressPolling()
+          stopped = true
+          stopProgressPolling(taskId)
 
-          // 移除上传中的占位文档
           documents.value = documents.value.filter(doc => doc.taskId !== taskId)
 
           showSnackbar(`上传失败: ${data.error || '未知错误'}`, 'error')
+          return
+        } else {
+          delay = Math.min(delay * 1.5, 4000)
         }
       } else {
-        // 任务不存在，停止轮询
-        stopProgressPolling()
+        stopped = true
+        stopProgressPolling(taskId)
         documents.value = documents.value.filter(doc => doc.taskId !== taskId)
+        return
       }
     } catch (error) {
       console.error('Failed to fetch progress:', error)
-      // 不立即停止，允许重试
+      delay = Math.min(delay * 1.5, 4000)
     }
-  }, 500) // 每500ms轮询一次
+
+    if (!stopped && progressPollingTimers.has(taskId)) {
+      const nextTimer = window.setTimeout(poll, delay)
+      progressPollingTimers.set(taskId, nextTimer)
+    }
+  }
+
+  const initialTimer = window.setTimeout(poll, delay)
+  progressPollingTimers.set(taskId, initialTimer)
 }
 
-// 停止轮询进度
-const stopProgressPolling = () => {
-  if (progressPollingInterval.value) {
-    clearInterval(progressPollingInterval.value)
-    progressPollingInterval.value = null
+// Stop polling for a single task, or all tasks when taskId is omitted.
+const stopProgressPolling = (taskId?: string) => {
+  if (taskId) {
+    const timer = progressPollingTimers.get(taskId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      progressPollingTimers.delete(taskId)
+    }
+    return
   }
+  for (const timer of progressPollingTimers.values()) {
+    clearTimeout(timer)
+  }
+  progressPollingTimers.clear()
 }
 
 // 获取上传百分比

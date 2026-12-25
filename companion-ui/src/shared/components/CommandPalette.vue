@@ -141,6 +141,7 @@ function onKeydown(e: KeyboardEvent) {
     e.preventDefault();
     if (entries.value.length) activeIndex.value = (activeIndex.value - 1 + entries.value.length) % entries.value.length;
   } else if (e.key === 'Enter') {
+    if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     runEntry(entries.value[activeIndex.value]);
   }

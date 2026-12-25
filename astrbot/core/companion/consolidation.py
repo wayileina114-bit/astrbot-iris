@@ -432,47 +432,18 @@ class CompanionConsolidator:
             .cte("accepted_refs")
             .prefix_with("MATERIALIZED")
         )
-        wm_reviewed = aliased(CompanionHead)
-        reviewed_watermarks = (
-            select(
-                accepted_refs.c.domain.label("domain"),
-                func.max(accepted_refs.c.created_at).label("watermark_at"),
-            )
-            .select_from(accepted_refs)
-            .join(
-                wm_reviewed,
-                (wm_reviewed.domain == accepted_refs.c.domain)
-                & (wm_reviewed.kind == "memory_reviewed")
-                & (
-                    wm_reviewed.entry_id
-                    == accepted_refs.c.source_id
-                    + literal(":")
-                    + accepted_refs.c.revision
-                ),
-            )
-            .group_by(accepted_refs.c.domain)
-            .cte("reviewed_watermarks")
-            .prefix_with("MATERIALIZED")
-        )
-        accepted_candidates = (
-            select(
-                accepted_refs.c.domain.label("domain"),
-                accepted_refs.c.entry_id.label("entry_id"),
-                accepted_refs.c.created_at.label("created_at"),
-                accepted_refs.c.scope.label("scope"),
-                accepted_refs.c.source_id.label("source_id"),
-                accepted_refs.c.revision.label("revision"),
-            )
-            .select_from(accepted_refs)
-            .outerjoin(
-                reviewed_watermarks,
-                reviewed_watermarks.c.domain == accepted_refs.c.domain,
-            )
-            .where(
-                reviewed_watermarks.c.watermark_at.is_(None)
-                | (accepted_refs.c.created_at > reviewed_watermarks.c.watermark_at)
-            )
-        )
+        # Do not prune accepted_input rows by MAX(created_at) watermark:
+        # order="newest" reviews newer turns first, so a high watermark would
+        # permanently hide older unreviewed accepted_input records. The
+        # unreviewed CTE filters reviewed markers directly via NOT EXISTS.
+        accepted_candidates = select(
+            accepted_refs.c.domain.label("domain"),
+            accepted_refs.c.entry_id.label("entry_id"),
+            accepted_refs.c.created_at.label("created_at"),
+            accepted_refs.c.scope.label("scope"),
+            accepted_refs.c.source_id.label("source_id"),
+            accepted_refs.c.revision.label("revision"),
+        ).select_from(accepted_refs)
         candidates = union_all(direct_candidates, accepted_candidates).cte("candidates")
         unreviewed = (
             select(
@@ -683,37 +654,16 @@ class CompanionConsolidator:
                 .cte("accepted_refs")
                 .prefix_with("MATERIALIZED")
             )
-            wm_reviewed = aliased(CompanionHead)
-            reviewed_watermark = (
-                select(func.max(accepted_refs.c.created_at))
-                .select_from(accepted_refs)
-                .join(
-                    wm_reviewed,
-                    (wm_reviewed.domain == domain)
-                    & (wm_reviewed.kind == "memory_reviewed")
-                    & (
-                        wm_reviewed.entry_id
-                        == accepted_refs.c.source_id
-                        + literal(":")
-                        + accepted_refs.c.revision
-                    ),
-                )
-                .scalar_subquery()
-            )
-            accepted_candidates = (
-                select(
-                    accepted_refs.c.entry_id.label("entry_id"),
-                    accepted_refs.c.created_at.label("created_at"),
-                    accepted_refs.c.source_id.label("source_id"),
-                    accepted_refs.c.revision.label("revision"),
-                    accepted_refs.c.ref_index.label("ref_index"),
-                )
-                .select_from(accepted_refs)
-                .where(
-                    reviewed_watermark.is_(None)
-                    | (accepted_refs.c.created_at > reviewed_watermark)
-                )
-            )
+            # Do not prune accepted_input rows by MAX(created_at) watermark:
+            # order="newest" reviews newer turns first, which would otherwise
+            # hide older unreviewed accepted_input rows permanently.
+            accepted_candidates = select(
+                accepted_refs.c.entry_id.label("entry_id"),
+                accepted_refs.c.created_at.label("created_at"),
+                accepted_refs.c.source_id.label("source_id"),
+                accepted_refs.c.revision.label("revision"),
+                accepted_refs.c.ref_index.label("ref_index"),
+            ).select_from(accepted_refs)
             candidates = union_all(direct_candidates, accepted_candidates).cte(
                 "candidates"
             )

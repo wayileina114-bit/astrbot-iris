@@ -117,7 +117,7 @@ export default {
 .refs-more {
   margin-left: 6px;
   font-size: 11px;
-  color: var(--v-theme-secondaryText);
+  color: rgb(var(--v-theme-secondaryText));
   opacity: 0.7;
   font-weight: 500;
 }

@@ -200,9 +200,17 @@ async function saveRow() {
       const priorOffset = Math.floor(Math.max(0, priorIndex) / PAGE_SIZE) * PAGE_SIZE;
       const same = () => selected.value === target && packId.value === pack;
       if (same() && res.revision) {
-        const row = { ...target, entry_id: id, revision: res.revision };
+        const row = {
+          ...target,
+          entry_id: id,
+          revision: res.revision,
+          caption: editCaption.value.trim(),
+          tags: parsedTags,
+          visible_text: editVisible.value,
+        };
         selected.value = row;
         items.value = items.value.map(item => item.entry_id === target.entry_id ? row : item);
+        return;
       }
       if (priorOffset && same() && !res.revision && props.bridge) {
         const params = { pack_id: pack, offset: priorOffset, limit: PAGE_SIZE,
@@ -210,10 +218,14 @@ async function saveRow() {
           ...(q.value.trim() ? { q: q.value.trim() } : {}) };
         const page = await props.bridge.apiGet<any>('page/memes/entries', params).catch(() => null);
         const match = page?.items?.find((item: any) => item.entry_id === id);
-        if (same() && match) selected.value = match;
+        if (same() && match) {
+          selected.value = match;
+          items.value = items.value.map(item => item.entry_id === target.entry_id ? match : item);
+          return;
+        }
       }
       if (packId.value !== pack || disposed) return;
-      await loadEntries();
+      await loadEntries(true);
       const latest = items.value.find(item => item.entry_id === id);
       if (same() && !res.revision && latest) selected.value = latest;
       else if (selected.value?.entry_id === id && latest && latest.revision !== selected.value.revision) {

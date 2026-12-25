@@ -8,6 +8,7 @@ import io
 import ipaddress
 import os
 import re
+import socket
 import tempfile
 import weakref
 from collections.abc import Mapping
@@ -51,6 +52,74 @@ _REDIRECT_STATUSES = frozenset((301, 302, 303, 307, 308))
 _SENSITIVE_REDIRECT_HEADERS = frozenset(
     ("cookie", "authorization", "proxy-authorization")
 )
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_public_resolved_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    # Allow DNS-only proxy fake-IP (198.18.0.0/15) for local TUN/proxy compatibility.
+    if isinstance(address, ipaddress.IPv4Address) and address in _FAKE_IP_NETWORK:
+        return True
+    return bool(
+        address.is_global
+        and not address.is_private
+        and not address.is_loopback
+        and not address.is_link_local
+        and not address.is_multicast
+        and not address.is_reserved
+        and not address.is_unspecified
+    )
+
+
+async def _ensure_public_http_target(
+    url: str, active_client: httpx.AsyncClient
+) -> None:
+    """Validate that an HTTP target URL and its resolved IPs are public."""
+    try:
+        parsed = urlsplit(url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("Original resource HTTP target is invalid") from exc
+    hostname = parsed.hostname or ""
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not hostname
+        or parsed.username
+        or parsed.password
+        or not _is_public_redirect_host(hostname)
+    ):
+        raise ValueError("Original resource HTTP target is not public")
+    host = hostname.strip().rstrip(".").lower()
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
+    if isinstance(getattr(active_client, "_transport", None), httpx.MockTransport):
+        return
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            host, None, type=socket.SOCK_STREAM
+        )
+    except OSError as exc:
+        raise ValueError("Original resource HTTP host could not be resolved") from exc
+    if not infos:
+        raise ValueError("Original resource HTTP host could not be resolved")
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = sockaddr[0].split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise ValueError("Original resource HTTP target is not public") from exc
+        if not _is_public_resolved_ip(resolved_ip):
+            raise ValueError("Original resource HTTP target is not public")
 
 
 def _is_public_redirect_host(hostname: str) -> bool:
@@ -975,9 +1044,14 @@ class SourceImages:
                                                 write=min(remaining, 30.0),
                                                 pool=min(remaining, 15.0),
                                             )
+                                            active_client = client or self.client
+                                            async with asyncio.timeout_at(deadline):
+                                                await _ensure_public_http_target(
+                                                    current_url, active_client
+                                                )
                                             async with (
                                                 asyncio.timeout_at(deadline),
-                                                (client or self.client).stream(
+                                                active_client.stream(
                                                     "GET",
                                                     current_url,
                                                     timeout=request_timeout,

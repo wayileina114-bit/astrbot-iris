@@ -329,10 +329,12 @@ def align_nai_character_tags(prompt: str) -> str:
     if not isinstance(prompt, str) or not prompt.strip():
         return prompt
     data = _index()
-    token_pattern = re.compile(f"({_QUOTED_TEXT.pattern})|([^\"'“‘「『《]+)")
+    token_pattern = re.compile(
+        f"(?P<quoted>{_QUOTED_TEXT.pattern})|([^\"'“‘「『《]+|[\"'“‘「『《])"
+    )
     out: list[str] = []
     for token in token_pattern.finditer(prompt):
-        if token.lastindex is not None and token.lastindex <= _QUOTED_TEXT.groups:
+        if token.group("quoted") is not None:
             out.append(token.group(0))
             continue
         segment = token.group(0)

@@ -1154,18 +1154,22 @@ export const useExtensionPage = (initialTab = "installed") => {
   const openExtensionConfig = async (extension_name) => {
     curr_namespace.value = extension_name;
     currentConfigPlugin.value = extension_name;
-    configDialog.value = true;
+    extension_config.metadata = null;
+    extension_config.config = {};
+    extension_config.i18n = {};
     extension_config.log_level = null;
+    configDialog.value = true;
     try {
       const res = await pluginApi.config(extension_name);
       // Discard the response if the user has already switched to another
       // plugin's config dialog while the request was in flight.
-      if (curr_namespace.value !== extension_name) return;
+      if (curr_namespace.value !== extension_name || !configDialog.value) return;
       extension_config.metadata = res.data.data.metadata;
       extension_config.config = res.data.data.config;
       extension_config.i18n = res.data.data.i18n || {};
       extension_config.log_level = res.data.data.log_level ?? null;
     } catch (err) {
+      if (curr_namespace.value !== extension_name) return;
       toast(err, "error");
     }
   };
@@ -1208,6 +1212,7 @@ export const useExtensionPage = (initialTab = "installed") => {
   };
 
   const updateConfig = async () => {
+    if (!curr_namespace.value || !extension_config.metadata) return;
     loadingDialog.title = tm("status.loading");
     loadingDialog.statusCode = 0;
     loadingDialog.result = "";
@@ -1238,6 +1243,17 @@ export const useExtensionPage = (initialTab = "installed") => {
       onLoadingDialogResult(2, errMsg, -1);
     }
   };
+
+  watch(configDialog, (open) => {
+    if (!open) {
+      curr_namespace.value = "";
+      currentConfigPlugin.value = "";
+      extension_config.metadata = null;
+      extension_config.config = {};
+      extension_config.i18n = {};
+      extension_config.log_level = null;
+    }
+  });
 
   const showPluginInfo = (plugin) => {
     if (!plugin?.name) return;

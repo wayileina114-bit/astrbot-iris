@@ -158,8 +158,11 @@
             </v-toolbar>
             <div class="flex-grow-1 preview-container">
               <iframe
+                :key="previewNonce"
                 ref="previewFrame"
                 :srcdoc="previewContent"
+                sandbox="allow-scripts"
+                referrerpolicy="no-referrer"
                 style="width: 100%; height: 100%; border: none; zoom: 0.6;"
               />
             </div>
@@ -277,6 +280,7 @@ const deleteDialog = ref(false)
 const applyAndCloseDialog = ref(false)
 
 const previewFrame = ref(null)
+const previewNonce = ref(0)
 
 // --- 编辑器配置 ---
 const editorTheme = computed(() => 'vs-light')
@@ -322,7 +326,12 @@ const injectShikiRuntime = (content) => {
   return `${runtimeScript}\n${content}`
 }
 
-const getShikiRuntimeScript = () => '<script id="astrbot-t2i-shiki-runtime" src="/t2i/shiki_runtime.iife.js"></scr' + 'ipt>'
+const getShikiRuntimeScript = () => {
+  const src = typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+    ? new URL('/t2i/shiki_runtime.iife.js', window.location.origin).href
+    : '/t2i/shiki_runtime.iife.js'
+  return `<script id="astrbot-t2i-shiki-runtime" src="${src}"></scr` + 'ipt>'
+}
 
 const hasMarkdownSource = (content) => /<[^>]+\bid=["']markdown-source["']/i.test(content)
 
@@ -379,7 +388,13 @@ const previewContent = computed(() => {
     })
     return usedExistingShikiPlaceholder ? content : injectShikiRuntime(content)
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error)
+    const rawMsg = error instanceof Error ? error.message : String(error)
+    const errorMessage = rawMsg
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
     return `<div style="color: red; padding: 20px;">模板渲染错误: ${errorMessage}</div>`
   }
 })
@@ -566,10 +581,8 @@ const confirmApplyAndClose = async () => {
 const refreshPreview = () => {
   previewLoading.value = true
   syncPreviewVersion()
+  previewNonce.value += 1
   nextTick(() => {
-    if (previewFrame.value) {
-      previewFrame.value.contentWindow.location.reload()
-    }
     setTimeout(() => previewLoading.value = false, 500)
   })
 }

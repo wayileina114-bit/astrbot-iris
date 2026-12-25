@@ -516,6 +516,7 @@ async def run_agent(
                 yield MessageChain(type="generation_error").message(err_msg)
             else:
                 astr_event.set_result(MessageEventResult().message(err_msg))
+                yield
             return
         finally:
             # Closing delivery must release the current step without advancing it.

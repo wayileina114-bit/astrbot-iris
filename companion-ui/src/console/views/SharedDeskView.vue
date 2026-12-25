@@ -434,7 +434,7 @@ async function loadMediaFor(item: DeskItem) {
     let apiPath = 'page/desk/media';
     let params: Record<string, any> = {};
     if (rawUrl.startsWith('/astrbot_plugin_cat_companion/page/')) {
-      const parsed = new URL(rawUrl, window.location.origin);
+      const parsed = new URL(rawUrl, 'http://companion.local');
       apiPath = parsed.pathname.slice('/astrbot_plugin_cat_companion/'.length);
       const allowed = apiPath === 'page/life/artifact'
         ? ['entry_id', 'index', 'sha256', 'format']

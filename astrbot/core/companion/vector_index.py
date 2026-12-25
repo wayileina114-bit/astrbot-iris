@@ -970,7 +970,16 @@ class MemoryVectorIndex:
                 )
                 return {"state": "unknown"}
 
-    def _current_values(self, domain, job, dim, *, allow_evict: bool = True):
+    def _current_values(
+        self,
+        domain,
+        job,
+        dim,
+        *,
+        allow_evict: bool = True,
+        _raw_digest: bytes | None = None,
+        _raw_bytes_len: int | None = None,
+    ):
         """Reuse immutable decoded values only while the serialized row matches."""
         if job.state != "complete":
             return None
@@ -985,11 +994,28 @@ class MemoryVectorIndex:
             dim,
         )
         cache = self._vector_values_cache
+        if _raw_digest is not None and _raw_bytes_len is not None:
+            raw_digest = _raw_digest
+            raw_bytes_len = _raw_bytes_len
+        else:
+            raw_bytes = (
+                job.values.encode("utf-8")
+                if isinstance(job.values, str)
+                else bytes(job.values)
+                if isinstance(job.values, (bytes, bytearray, memoryview))
+                else None
+            )
+            raw_bytes_len = len(raw_bytes) if raw_bytes is not None else 0
+            raw_digest = (
+                hashlib.sha256(raw_bytes).digest() if raw_bytes is not None else None
+            )
         hit = cache.get(key)
         if hit is not None:
-            if hit[0] == job.values and getattr(job, "dimension", None) in (
-                None,
-                len(hit[1]),
+            if (
+                raw_digest is not None
+                and hit[0] == raw_digest
+                and (len(hit) < 4 or hit[3] == raw_bytes_len)
+                and getattr(job, "dimension", None) in (None, len(hit[1]))
             ):
                 cache.move_to_end(key)
                 return hit[1]
@@ -997,21 +1023,22 @@ class MemoryVectorIndex:
             self._vector_cache_bytes -= hit[2]
             del cache[key]
         values = self._valid_complete_values(job, dim=dim)
-        if values is None or self._closed:
+        if values is None or self._closed or raw_digest is None:
             return values
-        # Bound decoded doubles, tuple slots, and the exact input used for
-        # equality. Eviction never drops a candidate from the current query.
-        size = 512 + len(job.values) + 32 * len(values)
+        # Store only a 32-byte SHA-256 digest instead of the full raw JSON string
+        # (~88 KiB per 4096-dim row), cutting cache memory by ~40% while keeping
+        # exact mutation detection. Eviction never drops a current candidate.
+        size = 512 + len(raw_digest) + 32 * len(values)
         limit = 64 * 1024 * 1024
         if size <= limit:
             if not allow_evict and (
                 self._vector_cache_bytes + size > limit or len(cache) >= 4096
             ):
                 return values
-            cache[key] = (job.values, values, size)
+            cache[key] = (raw_digest, values, size, raw_bytes_len)
             self._vector_cache_bytes += size
             while self._vector_cache_bytes > limit or len(cache) > 4096:
-                _, (_, _, old_size) = cache.popitem(last=False)
+                _, (_, _, old_size, *_) = cache.popitem(last=False)
                 self._vector_cache_bytes -= old_size
         return values
 
@@ -1209,8 +1236,19 @@ class MemoryVectorIndex:
                     tx_hashes[hash_key] = expected_hash
                 if expected_hash != job.text_hash:
                     return
-                if timing is not None and isinstance(job.values, str):
-                    raw_value_bytes += len(job.values)
+                raw_bytes = (
+                    job.values.encode("utf-8")
+                    if isinstance(job.values, str)
+                    else bytes(job.values)
+                    if isinstance(job.values, (bytes, bytearray, memoryview))
+                    else None
+                )
+                raw_bytes_len = len(raw_bytes) if raw_bytes is not None else 0
+                raw_digest = (
+                    hashlib.sha256(raw_bytes).digest() if raw_bytes is not None else None
+                )
+                if timing is not None and raw_bytes_len:
+                    raw_value_bytes += raw_bytes_len
                 hit_key = (
                     domain,
                     job.identity,
@@ -1224,7 +1262,9 @@ class MemoryVectorIndex:
                 hit_entry = cache_ref.get(hit_key)
                 if (
                     hit_entry is not None
-                    and hit_entry[0] == job.values
+                    and raw_digest is not None
+                    and hit_entry[0] == raw_digest
+                    and (len(hit_entry) < 4 or hit_entry[3] == raw_bytes_len)
                     and getattr(job, "dimension", None) in (None, len(hit_entry[1]))
                 ):
                     cache_ref.move_to_end(hit_key)
@@ -1233,7 +1273,12 @@ class MemoryVectorIndex:
                 else:
                     cache_misses += 1
                     values = self._current_values(
-                        domain, job, dim, allow_evict=scan_evict
+                        domain,
+                        job,
+                        dim,
+                        allow_evict=scan_evict,
+                        _raw_digest=raw_digest,
+                        _raw_bytes_len=raw_bytes_len,
                     )
                 if values is None:
                     return

@@ -470,8 +470,16 @@ class FunctionToolManager:
         ``_default_permission``."""
         try:
             perms_raw = await sp.global_get("tool_permissions", {})
-        except Exception:
-            perms_raw = {}
+        except Exception as exc:
+            logger.warning(
+                "Tool permission lookup failed for '%s' (%s); denying execution.",
+                tool_name,
+                type(exc).__name__,
+            )
+            return (
+                f"error: Permission check unavailable for tool '{tool_name}'. "
+                "Execution denied."
+            )
         defaults = perms_raw.get("_default", {}) if isinstance(perms_raw, dict) else {}
         effective = defaults.get(tool_name)
         if effective is None:

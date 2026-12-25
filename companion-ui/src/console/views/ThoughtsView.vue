@@ -175,6 +175,11 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   color: var(--text-muted);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.th-search:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--border-focus) 24%, transparent);
 }
 .th-search input {
   width: 120px;

@@ -66,7 +66,12 @@
             <div v-if="showSourcesProgress" class="iris-load-bar" role="progressbar" aria-busy="true" :aria-label="tm('providerSources.selectHint')" />
             <template v-if="selectedProviderType === 'chat_completion'">
             <Transition name="motion-settle">
-            <div v-if="selectedProviderSource" :key="selectedProviderSource.id" class="provider-config-shell">
+            <div
+              v-if="selectedProviderSource"
+              :key="selectedProviderSource.id"
+              class="provider-config-shell"
+              :class="{ 'is-highlighted': highlightedProviderId === selectedProviderSource.id }"
+            >
               <div class="provider-config-header">
                 <div class="provider-config-headline">
                   <div class="provider-config-title">{{ selectedProviderSource.id }}</div>
@@ -169,7 +174,12 @@
 
             <template v-else>
             <Transition name="motion-settle">
-            <div v-if="selectedLegacyProvider" :key="selectedLegacyProvider.id" class="provider-config-shell">
+            <div
+              v-if="selectedLegacyProvider"
+              :key="selectedLegacyProvider.id"
+              class="provider-config-shell"
+              :class="{ 'is-highlighted': highlightedProviderId === selectedLegacyProvider.id }"
+            >
               <div class="provider-config-header">
                 <div class="provider-config-headline">
                   <div class="provider-config-title">
@@ -339,7 +349,8 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { providerApi } from '@/api/v1'
 import { useModuleI18n } from '@/i18n/composables'
 import AstrBotConfig from '@/components/shared/AstrBotConfig.vue'
@@ -358,6 +369,16 @@ const props = defineProps({
 })
 
 const { tm } = useModuleI18n('features/provider')
+const route = useRoute()
+const highlightedProviderId = ref('')
+let highlightTimer = null
+
+onBeforeUnmount(() => {
+  if (highlightTimer) {
+    clearTimeout(highlightTimer)
+    highlightTimer = null
+  }
+})
 
 const snackbar = ref({
   show: false,
@@ -471,7 +492,13 @@ const legacyConfigSections = computed(() => {
   return { basic, advanced }
 })
 const showManualModelDialog = ref(false)
-let suppressLegacyProviderWatch = false
+let suppressLegacyProviderWatchCount = 0
+
+function releaseLegacyWatchNextTick() {
+  nextTick(() => {
+    suppressLegacyProviderWatchCount = Math.max(0, suppressLegacyProviderWatchCount - 1)
+  })
+}
 
 const displayedLegacyProviders = computed(() => [
   ...filteredProviders.value,
@@ -545,15 +572,13 @@ watch(selectedProviderType, () => {
   newProviderOriginalId.value = ''
   updatingMode.value = false
   isLegacyProviderModified.value = false
-  suppressLegacyProviderWatch = true
+  suppressLegacyProviderWatchCount += 1
   newSelectedProviderConfig.value = {}
-  nextTick(() => {
-    suppressLegacyProviderWatch = false
-  })
+  releaseLegacyWatchNextTick()
 })
 
 watch(newSelectedProviderConfig, (config) => {
-  if (suppressLegacyProviderWatch || !selectedLegacyProvider.value) return
+  if (suppressLegacyProviderWatchCount > 0 || !selectedLegacyProvider.value) return
 
   isLegacyProviderModified.value = true
   if (selectedLegacyProvider.value[unsavedLegacyProviderMarker]) {
@@ -603,7 +628,7 @@ function selectLegacyProvider(provider) {
   newProviderOriginalId.value = provider[unsavedLegacyProviderMarker]
     ? ''
     : provider.id
-  suppressLegacyProviderWatch = true
+  suppressLegacyProviderWatchCount += 1
   newSelectedProviderConfig.value = {}
 
   const templates = configSchema.value.provider?.config_template || {}
@@ -659,9 +684,7 @@ function selectLegacyProvider(provider) {
 
   updatingMode.value = !provider[unsavedLegacyProviderMarker]
   isLegacyProviderModified.value = Boolean(provider[unsavedLegacyProviderMarker])
-  nextTick(() => {
-    suppressLegacyProviderWatch = false
-  })
+  releaseLegacyWatchNextTick()
 }
 
 async function saveLegacyProvider() {
@@ -742,6 +765,80 @@ async function testSingleProvider(provider) {
   }
   await testProvider(provider)
 }
+
+let appliedHighlightKey = ''
+
+function applyHighlightQuery() {
+  const raw = route.query.highlight
+  const targetId = typeof raw === 'string' ? raw.trim() : Array.isArray(raw) && typeof raw[0] === 'string' ? raw[0].trim() : ''
+  if (!targetId) {
+    appliedHighlightKey = ''
+    highlightedProviderId.value = ''
+    if (highlightTimer) {
+      clearTimeout(highlightTimer)
+      highlightTimer = null
+    }
+    return
+  }
+  if (appliedHighlightKey === targetId) return
+  const lower = targetId.toLowerCase()
+  const matchedSource = (displayedProviderSources.value || []).find(
+    (src) => src?.id === targetId || String(src?.id || '').toLowerCase() === lower
+  )
+  if (matchedSource) {
+    selectedProviderType.value = 'chat_completion'
+    selectProviderSource(matchedSource)
+    highlightedProviderId.value = matchedSource.id
+    appliedHighlightKey = targetId
+  } else {
+    const matchedProvider = (providers.value || []).find(
+      (p) => p?.id === targetId || String(p?.id || '').toLowerCase() === lower
+    )
+    if (!matchedProvider) return
+    if (matchedProvider.provider_source_id) {
+      const parentSource = (displayedProviderSources.value || []).find(
+        (src) => src?.id === matchedProvider.provider_source_id
+      )
+      if (parentSource) {
+        selectedProviderType.value = 'chat_completion'
+        selectProviderSource(parentSource)
+        highlightedProviderId.value = parentSource.id
+        appliedHighlightKey = targetId
+      } else {
+        return
+      }
+    } else {
+      const targetType = matchedProvider.provider_type || selectedProviderType.value
+      const tabChanged = targetType !== selectedProviderType.value
+      if (tabChanged) {
+        selectedProviderType.value = targetType
+      }
+      appliedHighlightKey = targetId
+      const finishLegacyHighlight = () => {
+        if (appliedHighlightKey !== targetId) return
+        selectLegacyProvider(matchedProvider)
+        highlightedProviderId.value = matchedProvider.id
+      }
+      // Wait past watch(selectedProviderType), which clears selectedLegacyProvider on flush.
+      if (tabChanged) {
+        nextTick(finishLegacyHighlight)
+      } else {
+        finishLegacyHighlight()
+      }
+    }
+  }
+  if (highlightTimer) clearTimeout(highlightTimer)
+  highlightTimer = setTimeout(() => {
+    highlightedProviderId.value = ''
+    highlightTimer = null
+  }, 3000)
+}
+
+watch(
+  [() => route.query.highlight, providers, displayedProviderSources],
+  () => applyHighlightQuery(),
+  { immediate: true }
+)
 </script>
 
 <style scoped>
@@ -761,6 +858,13 @@ async function testSingleProvider(provider) {
   flex: 1;
   flex-direction: column;
   min-height: 0;
+}
+
+.provider-config-shell.is-highlighted {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: -2px;
+  border-radius: 12px;
+  transition: outline-color 0.3s ease;
 }
 
 .provider-tabs-scroll {

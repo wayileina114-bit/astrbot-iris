@@ -26,6 +26,7 @@ from astrbot.core.utils.astrbot_path import (
     get_astrbot_data_path,
 )
 from astrbot.core.utils.upload import UploadTooLargeError
+from astrbot.dashboard.plugin_page_auth import PluginPageAuth
 from astrbot.dashboard.services.chunked_upload_service import (
     ChunkedUploadError,
     ChunkedUploadService,
@@ -576,7 +577,7 @@ class BackupService:
             raise BackupServiceError("服务器配置错误")
 
         try:
-            jwt.decode(
+            payload = jwt.decode(
                 token,
                 jwt_secret,
                 algorithms=["HS256"],
@@ -590,6 +591,15 @@ class BackupService:
             raise BackupServiceError("Token 已过期，请刷新页面后重试") from exc
         except jwt.InvalidTokenError as exc:
             raise BackupServiceError("Token 无效") from exc
+
+        if (
+            PluginPageAuth.is_asset_token(payload)
+            or payload.get("token_type") is not None
+        ):
+            raise BackupServiceError("Token 无效")
+        username = payload.get("username")
+        if not isinstance(username, str) or not username.strip():
+            raise BackupServiceError("Token 无效")
 
         filename = self._validate_backup_filename(filename, missing="缺少参数 filename")
         file_path = os.path.join(self.backup_dir, filename)

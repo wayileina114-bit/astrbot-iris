@@ -124,7 +124,7 @@ async def require_dashboard_user(request: Request) -> str:
     except jwt.InvalidTokenError as exc:
         raise ApiError("Token 无效", status_code=401) from exc
 
-    if PluginPageAuth.is_asset_token(payload):
+    if PluginPageAuth.is_asset_token(payload) or payload.get("token_type") is not None:
         raise ApiError("Token 无效", status_code=401)
 
     username = payload.get("username")
@@ -193,7 +193,7 @@ async def require_scope(request: Request, scope: str) -> AuthContext:
                 raise api_key_exc from exc
         raise ApiError("Invalid token", status_code=401) from exc
 
-    if PluginPageAuth.is_asset_token(payload):
+    if PluginPageAuth.is_asset_token(payload) or payload.get("token_type") is not None:
         raise ApiError("Invalid token", status_code=401)
 
     username = payload.get("username")

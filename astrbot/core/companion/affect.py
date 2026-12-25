@@ -6,13 +6,19 @@ import math
 import time
 
 from sqlalchemy import delete, select, text, tuple_
+from sqlalchemy.exc import OperationalError
 
+from astrbot import logger
 from astrbot.core.db.po import (
     CompanionCursor,
     CompanionHead,
     CompanionPendingAffect,
     CompanionRevision,
 )
+
+# Minimum advance before persisting the monotonic affect cursor on read paths,
+# avoiding a BEGIN IMMEDIATE write-lock upgrade on every chat turn.
+AFFECT_CURSOR_MIN_ADVANCE_S = 60.0
 
 
 class AffectService:
@@ -247,34 +253,32 @@ class AffectService:
         now = time.time() if now is None else now
         if type(now) not in {int, float} or not math.isfinite(now):
             raise ValueError("Invalid affect evaluation time")
+        needs_cursor_write = False
+        cursor_had_row = False
         async with self.authority.database.get_db() as session:
             await session.execute(text("BEGIN"))
-            has_state = await session.scalar(
-                select(
-                    select(CompanionCursor.domain)
-                    .where(
-                        CompanionCursor.domain == domain,
-                        CompanionCursor.kind == "affect",
+            cursor = await session.get(CompanionCursor, (domain, "affect"))
+            cursor_had_row = cursor is not None
+            has_rows = (
+                await session.scalar(
+                    select(
+                        select(CompanionHead.entry_id)
+                        .where(
+                            CompanionHead.domain == domain,
+                            CompanionHead.kind == "affect",
+                            CompanionHead.allowed,
+                        )
+                        .exists()
                     )
-                    .exists()
-                    | select(CompanionHead.entry_id)
-                    .where(
-                        CompanionHead.domain == domain,
-                        CompanionHead.kind == "affect",
-                        CompanionHead.allowed,
-                    )
-                    .exists()
                 )
+                if cursor is None
+                else True
             )
-            cursor, rows = None, []
-            if has_state:
-                # Restart before taking the writer so the cursor and sources are current.
-                await session.rollback()
-                await session.execute(text("BEGIN IMMEDIATE"))
-                cursor = await session.get(CompanionCursor, (domain, "affect"))
-                rows = await self.authority._authorized_records(
-                    session, event, "affect"
-                )
+            rows = (
+                await self.authority._authorized_records(session, event, "affect")
+                if has_rows
+                else []
+            )
             evaluated = max(now, cursor.evaluated_at if cursor else now)
             values = {"mood": {}, "aftermath": {}}
             refs, contact = [], None
@@ -305,14 +309,37 @@ class AffectService:
                 and math.isfinite(actual_time)
             ):
                 contact = max(contact or actual_time, actual_time)
-            if cursor is not None or rows:
-                if cursor is None:
-                    cursor = CompanionCursor(
-                        domain=domain, kind="affect", evaluated_at=evaluated
-                    )
-                cursor.evaluated_at = evaluated
-                session.add(cursor)
-                await session.commit()
+            if cursor is None and rows:
+                needs_cursor_write = True
+            elif (
+                cursor is not None
+                and evaluated - cursor.evaluated_at >= AFFECT_CURSOR_MIN_ADVANCE_S
+            ):
+                needs_cursor_write = True
+        if needs_cursor_write:
+            try:
+                async with self.authority.database.get_db() as session:
+                    await session.execute(text("BEGIN IMMEDIATE"))
+                    existing = await session.get(CompanionCursor, (domain, "affect"))
+                    if existing is None:
+                        if not cursor_had_row:
+                            session.add(
+                                CompanionCursor(
+                                    domain=domain,
+                                    kind="affect",
+                                    evaluated_at=evaluated,
+                                )
+                            )
+                            await session.commit()
+                    elif evaluated > existing.evaluated_at:
+                        existing.evaluated_at = evaluated
+                        session.add(existing)
+                        await session.commit()
+            except OperationalError as exc:
+                logger.warning(
+                    "Affect cursor update skipped due to SQLite contention (%s)",
+                    type(exc).__name__,
+                )
         refs.sort(key=lambda item: (item["message_id"], item["revision"]))
         return {
             "schema": "astrbot_companion_affect.v1",

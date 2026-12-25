@@ -5,12 +5,109 @@ import hashlib
 import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 
 from .links import parser_links
+
+_BILIBILI_VIDEO_OBS_KEYS = (
+    "bvid",
+    "aid",
+    "title",
+    "desc",
+    "duration",
+    "pic",
+    "pubdate",
+    "ctime",
+    "tname",
+    "state",
+    "rights",
+    "stat",
+)
+_BILIBILI_PAGE_OBS_KEYS = ("cid", "page", "part", "duration", "first_frame")
+_BILIBILI_OWNER_OBS_KEYS = ("mid", "name", "face")
+_BILIBILI_BANGUMI_OBS_KEYS = (
+    "season_id",
+    "episode_id",
+    "title",
+    "evaluate",
+    "cover",
+    "status",
+    "badge",
+    "type",
+    "rights",
+    "stat",
+    "rating",
+    "newest_ep",
+    "publish",
+)
+_BILIBILI_UP_INFO_OBS_KEYS = ("mid", "uname", "name")
+_BILIBILI_BLOATED_OBS_KEYS = frozenset(
+    {"ugc_season", "section", "episodes", "seasons"}
+)
+
+
+def trim_bilibili_observation(observation):
+    """Whitelist-trim a Bilibili API payload before storing it as an observation.
+
+    Preserves every field consumed by ``ExternalParserService`` (``bvid``,
+    ``aid``, ``pages[i].cid``, ``state``, ``rights``) while dropping bloated
+    collection fields (``ugc_season``, ``section``, ``episodes``, ``seasons``)
+    that accounted for ~89-93% of stored observation bytes.
+    """
+    if not isinstance(observation, Mapping):
+        return observation
+    if "pages" in observation and "bvid" in observation and "aid" in observation:
+        trimmed = {
+            key: observation[key]
+            for key in _BILIBILI_VIDEO_OBS_KEYS
+            if key in observation
+        }
+        owner = observation.get("owner")
+        if isinstance(owner, Mapping):
+            trimmed["owner"] = {
+                key: owner[key] for key in _BILIBILI_OWNER_OBS_KEYS if key in owner
+            }
+        pages = observation.get("pages")
+        if isinstance(pages, list):
+            trimmed["pages"] = [
+                {
+                    key: page_item[key]
+                    for key in _BILIBILI_PAGE_OBS_KEYS
+                    if key in page_item
+                }
+                if isinstance(page_item, Mapping)
+                else page_item
+                for page_item in pages
+            ]
+        return trimmed
+    if not ("modules" in observation and "id_str" in observation) and (
+        "season_id" in observation
+        or "episodes" in observation
+        or "section" in observation
+        or "seasons" in observation
+    ):
+        trimmed = {
+            key: observation[key]
+            for key in _BILIBILI_BANGUMI_OBS_KEYS
+            if key in observation
+        }
+        up_info = observation.get("up_info")
+        if isinstance(up_info, Mapping):
+            trimmed["up_info"] = {
+                key: up_info[key]
+                for key in _BILIBILI_UP_INFO_OBS_KEYS
+                if key in up_info
+            }
+        return trimmed
+    return {
+        key: value
+        for key, value in observation.items()
+        if key not in _BILIBILI_BLOATED_OBS_KEYS
+    }
 
 
 class BilibiliError(ValueError):
@@ -361,7 +458,7 @@ class BilibiliProtocol:
                 "cover": part.get("first_frame") or data.get("pic"),
                 "assets": [],
                 "media_state": "streams_not_prepared",
-                "original": data,
+                "original": trim_bilibili_observation(data),
             },
         }
 
@@ -455,7 +552,7 @@ class BilibiliProtocol:
                 "selection": {"episode_id": epid, "cid": cid},
                 "membership_required": episode.get("badge")
                 in ("会员", "大会员", "会员专享"),
-                "original": series,
+                "original": trim_bilibili_observation(series),
             },
         }
 

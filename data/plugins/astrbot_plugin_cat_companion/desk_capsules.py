@@ -21,7 +21,8 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _OBJECTIVE_FACT_KINDS = LIFE_FACT_KINDS - {"dream_saved"}
-_GENERATION_TIMEOUT = 15.0
+# Must exceed desk_mri_api.DESK_REPLY_TIMEOUT (45.0s) so the inner timeout fires first.
+_GENERATION_TIMEOUT = 50.0
 _ACCEPTED_REQUEST = "reason_code <> 'no_eligible_facts'"
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS desk_time_capsules (
@@ -321,9 +322,22 @@ class DeskCapsuleService:
                     timeout=_GENERATION_TIMEOUT,
                 )
         except asyncio.CancelledError:
-            await asyncio.to_thread(
-                self._finish_unavailable, request_key, time.time() if now_ts is None else ts
+            cleanup = asyncio.create_task(
+                asyncio.to_thread(
+                    self._finish_unavailable,
+                    request_key,
+                    time.time() if now_ts is None else ts,
+                )
             )
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    break
+            if cleanup.done() and not cleanup.cancelled():
+                cleanup.exception()
             raise
         except Exception:
             # A provider failure consumes this accepted attempt.
@@ -340,6 +354,18 @@ class DeskCapsuleService:
             if note_ids and not note_ids <= self._live_note_keys(self.db_path,*scope):
                 return self._finish_unavailable(request_key,finished_at)
             with self._transaction(write=True) as conn:
+                cursor = conn.execute(
+                    """UPDATE desk_capsule_seal_requests SET state = 'sealed', capsule_id = ?, updated_at = ?
+                       WHERE owner_scope = ? AND persona_id = ? AND client_request_id = ?
+                         AND state = 'running'""",
+                    (capsule_id, finished_at, *request_key),
+                )
+                if cursor.rowcount != 1:
+                    return 200, {
+                        "ok": True,
+                        "state": "unavailable",
+                        "reason_code": "generation_unavailable",
+                    }
                 conn.execute(
                     """INSERT INTO desk_time_capsules
                        (owner_scope, persona_id, capsule_id, status, sealed_at,
@@ -357,11 +383,6 @@ class DeskCapsuleService:
                         for fact in selected
                     ],
                 )
-                conn.execute(
-                    """UPDATE desk_capsule_seal_requests SET state = 'sealed', capsule_id = ?, updated_at = ?
-                       WHERE owner_scope = ? AND persona_id = ? AND client_request_id = ?""",
-                    (capsule_id, finished_at, *request_key),
-                )
 
         unavailable = await asyncio.to_thread(_commit_capsule)
         if unavailable is not None:
@@ -373,7 +394,8 @@ class DeskCapsuleService:
             conn.execute(
                 """UPDATE desk_capsule_seal_requests
                    SET state = 'unavailable', reason_code = 'generation_unavailable', updated_at = ?
-                   WHERE owner_scope = ? AND persona_id = ? AND client_request_id = ?""",
+                   WHERE owner_scope = ? AND persona_id = ? AND client_request_id = ?
+                     AND state = 'running'""",
                 (ts, *request_key),
             )
         return 200, {"ok": True, "state": "unavailable", "reason_code": "generation_unavailable"}

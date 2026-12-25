@@ -1424,6 +1424,13 @@ class HostProactiveSchedule:
                     and self.context.get_provider_by_id(fb_id) is not None
                 ):
                     candidate_provider_ids.append(fb_id)
+            from astrbot.core.provider.sources.request_retry import (
+                order_provider_ids_for_rate_limit,
+            )
+
+            candidate_provider_ids = order_provider_ids_for_rate_limit(
+                candidate_provider_ids
+            )
         model = self._llm_call or self.context.llm_generate
         async def plan(prompt_data, *, private=False):
             nonlocal private_used, thread_choice
@@ -2819,6 +2826,12 @@ class HostProactiveSchedule:
             )
             model = self._llm_call or self.context.llm_generate
             active_providers = [pid for pid in provider_ids if pid]
+            if self._llm_call is None and len(active_providers) > 1:
+                from astrbot.core.provider.sources.request_retry import (
+                    order_provider_ids_for_rate_limit,
+                )
+
+                active_providers = order_provider_ids_for_rate_limit(active_providers)
             per_provider_timeout = min(30.0, 90.0 / max(1, len(active_providers)))
             loop = asyncio.get_running_loop()
 
@@ -3582,7 +3595,7 @@ class HostProactiveSchedule:
             if not armed:
                 # A partially scheduled job can still fire. Cancel only our own
                 # unchanged definition before refunding the durable quota.
-                try:
+                async def _rollback_wake() -> None:
                     cancelled = await schedule(event, prepared, [{
                         **proposal,
                         "operation": "cancel",
@@ -3595,5 +3608,21 @@ class HostProactiveSchedule:
                         await self.database.insert_preference_or_update(
                             *PROACTIVE_STATE_KEY, state
                         )
-                except Exception as exc:
-                    logger.warning("Proactive wake rollback failed (%s)", type(exc).__name__)
+
+                rollback_task = asyncio.create_task(_rollback_wake())
+                rollback_cancelled = False
+                while not rollback_task.done():
+                    try:
+                        await asyncio.shield(rollback_task)
+                    except asyncio.CancelledError:
+                        rollback_cancelled = True
+                    except Exception:
+                        break
+                if rollback_task.done() and not rollback_task.cancelled():
+                    exc = rollback_task.exception()
+                    if exc is not None:
+                        logger.warning(
+                            "Proactive wake rollback failed (%s)", type(exc).__name__
+                        )
+                if rollback_cancelled:
+                    raise asyncio.CancelledError

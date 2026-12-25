@@ -332,23 +332,27 @@ const pendingShares = computed<any[]>(() =>
   Array.isArray(overview.value?.state?.pending_shares) ? overview.value!.state.pending_shares! : [],
 );
 
-function maybeUnit(v: unknown): number | null {
+function clampUnit(v: unknown): number | null {
   if (v === null || v === undefined || v === '') return null;
   const n = Number(v);
   if (!Number.isFinite(n)) return null;
-  return Math.max(0, Math.min(1, n > 1 ? n / 100 : n));
+  return Math.max(0, Math.min(1, n));
 }
 
-const warmthVal = computed(() => maybeUnit(props.desk?.mood?.warmth ?? props.desk?.mood?.valence));
-const curiosityVal = computed(() => maybeUnit(props.desk?.mood?.curiosity));
+const warmthVal = computed(() => clampUnit(props.desk?.mood?.warmth ?? props.desk?.mood?.valence));
+const curiosityVal = computed(() => clampUnit(props.desk?.mood?.curiosity));
 const energyVal = computed(() => {
-  const raw = Number(overview.value?.state?.energy);
-  return Number.isFinite(raw) ? raw : null;
+  const raw = overview.value?.state?.energy;
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
 });
 const astrolabeEnergy = computed(() => {
-  const lifeE = maybeUnit(overview.value?.state?.energy);
-  if (lifeE !== null) return lifeE;
-  return maybeUnit(props.desk?.mood?.energy ?? props.desk?.mood?.arousal);
+  // Backend life.state.energy is strictly an integer in [0, 100]; desk.mood is [0, 1].
+  if (energyVal.value !== null) {
+    return Math.max(0, Math.min(1, energyVal.value / 100));
+  }
+  return clampUnit(props.desk?.mood?.energy ?? props.desk?.mood?.arousal);
 });
 
 const astrolabeNow = computed(() => new Date(clock.value));

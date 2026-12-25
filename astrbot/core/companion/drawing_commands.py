@@ -326,6 +326,8 @@ async def run_drawing_command(drawing, event, command):
             error = "绘图服务拒绝了本次生成。"
         elif result["state"] == "rejected" and result.get("http_status") == 429:
             error = "绘图服务限流（HTTP 429）。"
+        elif result["state"] == "unknown" and result.get("http_status") == 429:
+            error = "绘图服务限流（HTTP 429），请求结果尚未确认，不会自动重做。"
         elif type(status := result.get("http_status")) is int:
             error = f"{error}（HTTP {status}）"
         template = (configuration.get("reply_config") or {}).get(

@@ -59,17 +59,33 @@ class HostWakeExecutor:
         event.set_extra("_host_execution_completion", completion)
         try:
             await self.context.get_event_queue().put(event)
-            result = await asyncio.shield(completion)
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.shield(completion), timeout=300.0
+                )
+            except TimeoutError:
+                event.stop_event()
+                event.set_extra("agent_stop_requested", True)
+                return "unknown"
             pending = [
                 event.get_extra("_companion_commit_task"),
                 *(event.get_extra("_companion_interruption_tasks") or []),
             ]
             writes = [task for task in pending if isinstance(task, asyncio.Future)]
             if writes:
-                await asyncio.shield(asyncio.gather(*writes, return_exceptions=True))
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(
+                            asyncio.gather(*writes, return_exceptions=True)
+                        ),
+                        timeout=30.0,
+                    )
+                except TimeoutError:
+                    return "unknown"
             send_receipt = event.get_extra("_host_response_send_receipt")
             if (
-                result.get("state") == "completed"
+                isinstance(result, dict)
+                and result.get("state") == "completed"
                 and event.get_extra("companion_terminal") == "completed"
                 and not event.get_extra("llm_reply_failure_reason")
                 and not event.get_extra("_companion_interruption_tasks")

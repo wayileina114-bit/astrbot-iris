@@ -1655,7 +1655,28 @@ class SoulService:
             "atmosphere_tags 为 2～4 个简短中文氛围词的数组。\n"
             + json.dumps(scene, ensure_ascii=False)
         )
-        response = await provider.text_chat(prompt=prompt, system_prompt=system_prompt)
+        from astrbot.core.provider.sources.request_retry import (
+            clear_provider_rate_limit,
+            is_rate_limit_error,
+            mark_provider_rate_limited,
+            provider_rate_limit_remaining,
+        )
+
+        provider_id = str(
+            (getattr(provider, "provider_config", None) or {}).get("id") or ""
+        )
+        if provider_id and provider_rate_limit_remaining(provider_id) > 0:
+            raise RuntimeError(f"Provider {provider_id} is in shared 429 cooldown")
+        try:
+            response = await provider.text_chat(
+                prompt=prompt, system_prompt=system_prompt
+            )
+        except BaseException as exc:
+            if provider_id and is_rate_limit_error(exc):
+                mark_provider_rate_limited(provider_id, exc)
+            raise
+        if provider_id and response is not None and getattr(response, "role", None) != "err":
+            clear_provider_rate_limit(provider_id)
         if isinstance(response, (str, Mapping)):
             return response
         return getattr(response, "completion_text", None)

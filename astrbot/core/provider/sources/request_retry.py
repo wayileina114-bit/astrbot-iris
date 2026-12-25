@@ -1,5 +1,10 @@
+import math
+import random
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import TypeVar
 
 import httpx
@@ -8,10 +13,10 @@ from tenacity import (
     RetryCallState,
     retry_if_exception,
     stop_after_attempt,
-    wait_exponential,
 )
 
 from astrbot import logger
+from astrbot.core.provider.rate_limit_registry import get_rate_limit_registry
 from astrbot.core.utils.config_number import coerce_int_config
 from astrbot.core.utils.network_utils import is_connection_error
 
@@ -21,6 +26,148 @@ REQUEST_RETRY_ATTEMPTS = 5  # default value
 REQUEST_RETRY_WAIT_MIN_S = 0.2
 REQUEST_RETRY_WAIT_MAX_S = 30
 REQUEST_RETRY_STATUS_CODES = {408, 409, 429, 500, 502, 503, 504, 529}
+
+RATE_LIMIT_COOLDOWN_DEFAULT_S = 300.0
+RATE_LIMIT_COOLDOWN_MIN_S = 30.0
+RATE_LIMIT_COOLDOWN_MAX_S = 600.0
+
+# Share the exact same backing dict owned by ProviderRateLimitRegistry so
+# ToolLoopAgentRunner, Context.llm_generate, proactive_schedule, and SoulService
+# observe one unified 429 cooldown state.
+PROVIDER_RATE_LIMIT_UNTIL: dict[str, float] = get_rate_limit_registry()._until
+
+
+def is_rate_limit_error(error: BaseException) -> bool:
+    """Return True when ``error`` represents an HTTP 429 / RateLimitError."""
+    status_code = _get_status_code(error)
+    return status_code == 429 or type(error).__name__ == "RateLimitError"
+
+
+def parse_retry_after_seconds(
+    error: BaseException,
+    *,
+    min_s: float = 0.0,
+    max_s: float = RATE_LIMIT_COOLDOWN_MAX_S,
+) -> float | None:
+    """Parse HTTP ``Retry-After`` delay-seconds or HTTP-date from an exception."""
+    headers = getattr(getattr(error, "response", None), "headers", None)
+    if not callable(getattr(headers, "get", None)):
+        return None
+    raw = headers.get("retry-after")
+    if raw is None:
+        raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    seconds: float | None = None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            seconds = (dt - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return max(min_s, min(max_s, seconds))
+
+
+def mark_provider_rate_limited(
+    provider_id: str,
+    exc: BaseException,
+    *,
+    default_s: float = RATE_LIMIT_COOLDOWN_DEFAULT_S,
+    min_s: float = RATE_LIMIT_COOLDOWN_MIN_S,
+    max_s: float = RATE_LIMIT_COOLDOWN_MAX_S,
+    table: dict[str, float] | None = None,
+) -> float:
+    """Record a 429 cooldown deadline for ``provider_id`` in the shared table."""
+    if not provider_id or provider_id == "<unknown>":
+        return 0.0
+    target = PROVIDER_RATE_LIMIT_UNTIL if table is None else table
+    duration = parse_retry_after_seconds(exc, min_s=min_s, max_s=max_s) or default_s
+    target[provider_id] = time.monotonic() + duration
+    return duration
+
+
+def clear_provider_rate_limit(
+    provider_id: str,
+    *,
+    table: dict[str, float] | None = None,
+) -> None:
+    """Clear any active 429 cooldown for ``provider_id`` after a successful call."""
+    if not provider_id:
+        return
+    target = PROVIDER_RATE_LIMIT_UNTIL if table is None else table
+    target.pop(provider_id, None)
+
+
+def clear_all_rate_limit_cooldowns(
+    *,
+    table: dict[str, float] | None = None,
+) -> None:
+    """Clear all active 429 cooldowns."""
+    target = PROVIDER_RATE_LIMIT_UNTIL if table is None else table
+    target.clear()
+
+
+def provider_rate_limit_remaining(
+    provider_id: str,
+    *,
+    table: dict[str, float] | None = None,
+) -> float:
+    """Return remaining 429 cooldown seconds for ``provider_id`` (0 if ready)."""
+    if not provider_id:
+        return 0.0
+    target = PROVIDER_RATE_LIMIT_UNTIL if table is None else table
+    until = target.get(provider_id, 0.0)
+    if until <= 0.0:
+        return 0.0
+    remaining = until - time.monotonic()
+    if remaining <= 0.0:
+        target.pop(provider_id, None)
+        return 0.0
+    return remaining
+
+
+def order_provider_ids_for_rate_limit(
+    provider_ids: list[str],
+    *,
+    table: dict[str, float] | None = None,
+) -> list[str]:
+    """Place non-cooled-down providers first while preserving relative order."""
+    if len(provider_ids) <= 1:
+        return list(provider_ids)
+    target = PROVIDER_RATE_LIMIT_UNTIL if table is None else table
+    now = time.monotonic()
+    for pid in [pid for pid, until in target.items() if until <= now]:
+        target.pop(pid, None)
+    ready = [pid for pid in provider_ids if not pid or target.get(pid, 0.0) <= now]
+    cooled = [pid for pid in provider_ids if pid and target.get(pid, 0.0) > now]
+    if ready and cooled:
+        return [*ready, *cooled]
+    return list(provider_ids)
+
+
+def _retry_wait_seconds(retry_state: RetryCallState) -> float:
+    """Honor ``Retry-After`` when present; otherwise apply AWS Full Jitter backoff."""
+    min_s = float(REQUEST_RETRY_WAIT_MIN_S)
+    max_s = float(REQUEST_RETRY_WAIT_MAX_S)
+    if max_s <= 0:
+        return 0.0
+    error = retry_state.outcome.exception() if retry_state.outcome else None
+    if error is not None:
+        retry_after = parse_retry_after_seconds(error, min_s=min_s, max_s=max_s)
+        if retry_after is not None:
+            return retry_after
+    attempt = max(1, int(retry_state.attempt_number or 1))
+    cap = min(max_s, max(min_s, float(2 ** (attempt - 1))))
+    return random.uniform(0.0, cap)
 
 
 def _get_status_code(error: BaseException) -> int | None:
@@ -119,11 +266,7 @@ def _build_retrying(
             )
         ),
         stop=stop_after_attempt(max_attempts),
-        wait=wait_exponential(
-            multiplier=1,
-            min=REQUEST_RETRY_WAIT_MIN_S,
-            max=REQUEST_RETRY_WAIT_MAX_S,
-        ),
+        wait=_retry_wait_seconds,
         before_sleep=lambda retry_state: _log_retry(
             provider_label,
             retry_state,

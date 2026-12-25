@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import time
@@ -47,6 +48,11 @@ from astrbot.core.provider.provider import (
     RerankProvider,
     STTProvider,
     TTSProvider,
+)
+from astrbot.core.provider.sources.request_retry import (
+    clear_provider_rate_limit,
+    is_rate_limit_error,
+    mark_provider_rate_limited,
 )
 from astrbot.core.source_manager import SourceManager
 from astrbot.core.star.filter.platform_adapter_type import (
@@ -313,32 +319,44 @@ class Context:
 
         _started_at = time.time()
         usage = None
-        generation = (prov.text_chat_stream if stream else prov.text_chat)(
-            prompt=prompt,
-            image_urls=image_urls,
-            audio_urls=audio_urls,
-            func_tool=tools,
-            contexts=contexts,
-            system_prompt=system_prompt,
-            **kwargs,
+        cooldown_provider_id = str(
+            (getattr(prov, "provider_config", None) or {}).get("id")
+            or chat_provider_id
+            or ""
         )
-        if stream:
-            llm_resp = None
-            async with aclosing(generation):
-                async for response in generation:
-                    if response.usage is not None:
-                        usage = response.usage
-                    if not response.is_chunk:
-                        llm_resp = response
-            if llm_resp is None:
-                raise EmptyModelOutputError(
-                    "Streaming provider yielded no final response", usage=usage
-                )
-            if llm_resp.usage is None and usage is not None:
-                llm_resp.usage = usage
-        else:
-            llm_resp = await generation
-        return llm_resp
+        try:
+            generation = (prov.text_chat_stream if stream else prov.text_chat)(
+                prompt=prompt,
+                image_urls=image_urls,
+                audio_urls=audio_urls,
+                func_tool=tools,
+                contexts=contexts,
+                system_prompt=system_prompt,
+                **kwargs,
+            )
+            if stream:
+                llm_resp = None
+                async with aclosing(generation):
+                    async for response in generation:
+                        if response.usage is not None:
+                            usage = response.usage
+                        if not response.is_chunk:
+                            llm_resp = response
+                if llm_resp is None:
+                    raise EmptyModelOutputError(
+                        "Streaming provider yielded no final response", usage=usage
+                    )
+                if llm_resp.usage is None and usage is not None:
+                    llm_resp.usage = usage
+            else:
+                llm_resp = await generation
+            if llm_resp is not None and llm_resp.role != "err":
+                clear_provider_rate_limit(cooldown_provider_id)
+            return llm_resp
+        except BaseException as exc:
+            if not isinstance(exc, asyncio.CancelledError) and is_rate_limit_error(exc):
+                mark_provider_rate_limited(cooldown_provider_id, exc)
+            raise
 
     async def tool_loop_agent(
         self,
