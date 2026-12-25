@@ -71,6 +71,68 @@ check('no legacy og-cover.png reference', () => {
   if (fs.existsSync(path.join(assetsDir, 'og-cover.png'))) throw new Error('site/assets/og-cover.png still exists');
 });
 
+check('404.html CSP, local assets & zero external resources', () => {
+  const nfPath = path.join(siteDir, '404.html');
+  if (!fs.existsSync(nfPath)) throw new Error('missing site/404.html');
+  const nfHtml = fs.readFileSync(nfPath, 'utf8');
+  const cspIdx = nfHtml.indexOf('http-equiv="Content-Security-Policy"');
+  const bootIdx = nfHtml.indexOf('src="./boot.js"');
+  if (cspIdx === -1) throw new Error('missing CSP meta tag in 404.html');
+  if (bootIdx === -1) throw new Error('missing boot.js in 404.html');
+  if (cspIdx > bootIdx) throw new Error('CSP meta appears AFTER boot.js in 404.html');
+  const assetRe = /<(?:script|link|img)\b[^>]*(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
+  let m;
+  let localCount = 0;
+  while ((m = assetRe.exec(nfHtml)) !== null) {
+    const ref = m[1].trim();
+    if (/^(?:https?:)?\/\//i.test(ref)) throw new Error(`external resource in 404.html: ${ref}`);
+    const clean = decodeURIComponent(ref.split('?')[0].split('#')[0]).replace(/^\/+/, '');
+    if (clean && !fs.existsSync(path.join(siteDir, clean))) {
+      throw new Error(`missing asset referenced by 404.html: ${clean}`);
+    }
+    localCount += 1;
+  }
+  return `${localCount} local asset refs clean`;
+});
+
+check('SoftwareSourceCode JSON-LD valid', () => {
+  const m = indexHtml.match(/<script\s+type="application\/ld\+json"\s*>([\s\S]*?)<\/script>/i);
+  if (!m) throw new Error('missing application/ld+json block in site/index.html');
+  const parsed = JSON.parse(m[1]);
+  if (parsed['@type'] !== 'SoftwareSourceCode') {
+    throw new Error(`expected @type=SoftwareSourceCode, got ${parsed['@type']}`);
+  }
+  if (!parsed.codeRepository || !String(parsed.codeRepository).includes('astrbot-iris')) {
+    throw new Error('JSON-LD missing valid codeRepository');
+  }
+  return `${parsed.name} v${parsed.softwareVersion}`;
+});
+
+check('release-status.json valid JSON', () => {
+  const rsPath = path.join(siteDir, 'release-status.json');
+  if (!fs.existsSync(rsPath)) return 'not present (optional)';
+  const parsed = JSON.parse(fs.readFileSync(rsPath, 'utf8'));
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('invalid JSON object');
+  return `available=${Boolean(parsed.available)}`;
+});
+
+check('pages.yml embedded Node scripts syntax', () => {
+  const pagesPath = path.join(rootDir, '.github', 'workflows', 'pages.yml');
+  if (!fs.existsSync(pagesPath)) return 'pages.yml not present';
+  const yml = fs.readFileSync(pagesPath, 'utf8');
+  const blocks = [...yml.matchAll(/node - <<'JS'\r?\n([\s\S]*?)\r?\n\s*JS/g)];
+  if (!blocks.length) throw new Error('no embedded JS blocks found in pages.yml');
+  blocks.forEach((m, idx) => {
+    try {
+      // eslint-disable-next-line no-new-func
+      new Function(m[1]);
+    } catch (err) {
+      throw new Error(`block #${idx + 1}: ${err.message}`);
+    }
+  });
+  return `${blocks.length} embedded JS block(s) valid`;
+});
+
 // 3. SVG basic XML validity & deprecated light hex ban
 const BANNED_LIGHT_HEX = ['#0a8aa3', '#5a67e8', '#0f8241', '#9a5b14'];
 const svgFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith('.svg')).sort();
@@ -163,6 +225,25 @@ check('I18N.zh vs I18N.en symmetry & placeholders', () => {
   walk(i18nMod.I18N.zh, i18nMod.I18N.en, '');
   if (problems.length) throw new Error(problems.slice(0, 12).join('; '));
   return `${keyCount} leaf entries symmetric`;
+});
+
+check('6 console tabs & dock parity', () => {
+  const expected = ['memory', 'desk', 'mri', 'routing', 'life', 'studio'];
+  const htmlTabs = [...indexHtml.matchAll(/data-console-tab="([a-z0-9_-]+)"/g)].map((m) => m[1]);
+  if (htmlTabs.join(',') !== expected.join(',')) {
+    throw new Error(`HTML console tabs mismatch: got [${htmlTabs.join(',')}], expected [${expected.join(',')}]`);
+  }
+  for (const lang of ['zh', 'en']) {
+    const i18nTabs = Object.keys(i18nMod.I18N[lang].console.tabs);
+    if (i18nTabs.join(',') !== expected.join(',')) {
+      throw new Error(`I18N.${lang}.console.tabs mismatch: [${i18nTabs.join(',')}]`);
+    }
+    const dockTabs = i18nMod.I18N[lang].hero.dockItems.map((d) => d.tab);
+    if (dockTabs.join(',') !== expected.join(',')) {
+      throw new Error(`I18N.${lang}.hero.dockItems mismatch: [${dockTabs.join(',')}]`);
+    }
+  }
+  return `${expected.length} tabs synced across HTML, i18n & Hero Dock`;
 });
 
 // 6. Static WCAG AA contrast checks from design/tokens.json
