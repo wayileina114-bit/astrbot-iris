@@ -13,7 +13,7 @@ const STORAGE_LANG_KEY = 'astrbot_iris_lang';
 const STORAGE_THEME_KEY = 'astrbot_iris_theme';
 
 const VALID_THEMES = new Set(['dark', 'light']);
-const VALID_TABS = new Set(['memory', 'desk', 'mri', 'routing']);
+const VALID_TABS = new Set(['memory', 'desk', 'mri', 'routing', 'life', 'studio']);
 const VALID_LENSES = new Set(['resonance', 'associative', 'sleep']);
 const VALID_INSTALL_TABS = new Set(['release', 'update', 'source']);
 const VALID_OS = new Set(['win', 'unix']);
@@ -120,6 +120,13 @@ const state = {
     diary: 'balanced',
     media: 'local',
   },
+  lifeSceneId: 'afternoon',
+  studioMode: 'card',
+  cardView: 'derivation',
+  memeScenarioId: 'comfort',
+  qzoneDraftApproved: false,
+  atlasFilter: 'all',
+  releaseStatus: null,
   selectedLayerId: 'layer-core',
   pluginFilter: 'all',
   installTab: initial.installTab,
@@ -136,6 +143,9 @@ const dom = {
   desk: null,
   mri: null,
   routing: null,
+  life: null,
+  studio: null,
+  atlas: null,
   arch: null,
   plugins: null,
 };
@@ -341,9 +351,11 @@ function updateTabIndicator(tablistId, indicatorId) {
 
   const listRect = list.getBoundingClientRect();
   const activeRect = active.getBoundingClientRect();
-  const offsetX = activeRect.left - listRect.left - list.clientLeft + list.scrollLeft - 3;
+  const offsetX = activeRect.left - listRect.left - list.clientLeft + list.scrollLeft;
+  const offsetY = activeRect.top - listRect.top - list.clientTop + list.scrollTop;
   indicator.style.width = `${activeRect.width}px`;
-  indicator.style.transform = `translateX(${Math.max(0, offsetX)}px)`;
+  indicator.style.height = `${activeRect.height}px`;
+  indicator.style.transform = `translate3d(${Math.max(0, offsetX)}px, ${Math.max(0, offsetY)}px, 0)`;
 }
 
 function selectTabGroup(tablistId, indicatorId, attrName, value, panelPrefix) {
@@ -474,6 +486,23 @@ function patchHeroDock() {
       routingTile.metricEl.textContent = h.dockRoutingHealthy;
       routingTile.subEl.textContent = h.dockRoutingSubHealthy;
     }
+  }
+
+  const lifeTile = dom.dock.tiles.get('life');
+  if (lifeTile) {
+    const scene = t.console.life.scenes.find((s) => s.id === state.lifeSceneId) || t.console.life.scenes[0];
+    lifeTile.metricEl.textContent = formatTemplate(h.dockLifeMetric, { afterglow: scene.afterglow });
+    lifeTile.subEl.textContent = formatTemplate(h.dockLifeSub, { scene: scene.label });
+  }
+
+  const studioTile = dom.dock.tiles.get('studio');
+  if (studioTile) {
+    const modeObj = t.console.studio.modes.find((m) => m.id === state.studioMode) || t.console.studio.modes[0];
+    const draftLabel = state.qzoneDraftApproved
+      ? t.console.studio.social.qzoneStatusApproved
+      : t.console.studio.social.qzoneStatusHeld;
+    studioTile.metricEl.textContent = formatTemplate(h.dockStudioMetric, { mode: modeObj.label });
+    studioTile.subEl.textContent = formatTemplate(h.dockStudioSub, { draft: draftLabel });
   }
 }
 
@@ -1689,6 +1718,685 @@ function patchRouting(animateLatency = false, { recovered = false } = {}) {
   }
 }
 
+/* ---------------- Console: Life & Soul (24h Rhythm + Mood Physics) ---------------- */
+
+function buildLife() {
+  const t = dict().console.life;
+  const pills = document.getElementById('life-scene-pills');
+  const stage = document.getElementById('life-stage');
+  if (!pills || !stage) return;
+
+  pills.textContent = '';
+  const sceneButtons = new Map();
+  for (const scene of t.scenes) {
+    const btn = el('button', {
+      type: 'button',
+      className: 'filter-pill',
+      'aria-pressed': 'false',
+      textContent: scene.label,
+      onClick: () => {
+        state.lifeSceneId = scene.id;
+        patchLife(true);
+        patchHeroDock();
+      },
+    });
+    pills.appendChild(btn);
+    sceneButtons.set(scene.id, btn);
+  }
+
+  stage.textContent = '';
+
+  const moodPill = el('span', { className: 'tone-pill violet' });
+  const clockEl = el('span', { className: 'mono tabular life-clock' });
+
+  const makeGauge = (key, label) => {
+    const valEl = el('span', { className: 'mono tabular life-gauge-val' });
+    const fillEl = el('div', { className: `life-gauge-fill is-${key}` });
+    const row = el('div', { className: 'life-gauge-row' }, [
+      el('div', { className: 'life-gauge-head' }, [
+        el('span', { className: 'life-gauge-label', textContent: label }),
+        valEl,
+      ]),
+      el('div', { className: 'life-gauge-track' }, [fillEl]),
+    ]);
+    return { row, valEl, fillEl };
+  };
+
+  const gEnergy = makeGauge('energy', t.gaugeLabels.energy);
+  const gFocus = makeGauge('focus', t.gaugeLabels.focus);
+  const gAfterglow = makeGauge('afterglow', t.gaugeLabels.afterglow);
+
+  const schedModEl = el('span', { className: 'mono life-mod-chip' });
+  const schedWinEl = el('span', { className: 'life-sched-text' });
+
+  const gaugesCard = el('div', { className: 'life-card', 'data-specular': '' }, [
+    el('div', { className: 'life-card-head' }, [
+      el('h4', { className: 'life-card-title', textContent: t.gaugesTitle }),
+      moodPill,
+    ]),
+    clockEl,
+    el('div', { className: 'life-gauges' }, [gEnergy.row, gFocus.row, gAfterglow.row]),
+    el('div', { className: 'life-schedule-box' }, [
+      el('div', { className: 'life-sched-top' }, [
+        el('span', { className: 'life-sched-label', textContent: t.scheduleLabel }),
+        schedModEl,
+      ]),
+      schedWinEl,
+    ]),
+  ]);
+
+  const arcStagePill = el('span', { className: 'tone-pill cyan' });
+  const arcNameEl = el('div', { className: 'life-arc-name' });
+  const arcPctEl = el('span', { className: 'mono tabular life-gauge-val' });
+  const arcFillEl = el('div', { className: 'life-gauge-fill is-arc' });
+  const arcModEl = el('span', { className: 'mono life-mod-chip' });
+  const arcNoteEl = el('p', { className: 'life-arc-note' });
+  const jumpBtn = el('button', {
+    type: 'button',
+    className: 'inspector-jump-btn',
+    textContent: `↗ ${t.jumpToMri}`,
+    onClick: () => {
+      const targetId = jumpBtn.getAttribute('data-mri-node') || 'n2';
+      locateMriNode(targetId);
+    },
+  });
+
+  const arcCard = el('div', { className: 'life-card', 'data-specular': '' }, [
+    el('div', { className: 'life-card-head' }, [
+      el('h4', { className: 'life-card-title', textContent: t.arcTitle }),
+      arcStagePill,
+    ]),
+    el('div', { className: 'life-arc-head' }, [arcNameEl, arcPctEl]),
+    el('div', { className: 'life-gauge-track' }, [arcFillEl]),
+    arcNoteEl,
+    el('div', { className: 'life-card-foot' }, [arcModEl, jumpBtn]),
+  ]);
+
+  const diaryTitleEl = el('h5', { className: 'life-entry-title' });
+  const diaryBodyEl = el('p', { className: 'life-entry-body' });
+  const diaryCard = el('article', { className: 'life-card', 'data-specular': '' }, [
+    el('div', { className: 'life-card-head' }, [
+      el('h4', { className: 'life-card-title mono', textContent: t.diaryHeading }),
+      el('span', { className: 'tone-pill gold', textContent: t.demoTag }),
+    ]),
+    diaryTitleEl,
+    diaryBodyEl,
+  ]);
+
+  const thoughtBodyEl = el('blockquote', { className: 'life-thought-quote' });
+  const thoughtMetaEl = el('div', { className: 'mono life-mod-chip' });
+  const thoughtCard = el('article', { className: 'life-card', 'data-specular': '' }, [
+    el('div', { className: 'life-card-head' }, [
+      el('h4', { className: 'life-card-title mono', textContent: t.thoughtHeading }),
+    ]),
+    thoughtBodyEl,
+    thoughtMetaEl,
+  ]);
+
+  const colLeft = el('div', { className: 'life-col' }, [gaugesCard, arcCard]);
+  const colRight = el('div', { className: 'life-col' }, [diaryCard, thoughtCard]);
+  stage.appendChild(colLeft);
+  stage.appendChild(colRight);
+
+  [gaugesCard, arcCard, diaryCard, thoughtCard].forEach((c) => bindSpecular?.(c));
+
+  dom.life = {
+    sceneButtons,
+    moodPill,
+    clockEl,
+    gEnergy,
+    gFocus,
+    gAfterglow,
+    schedModEl,
+    schedWinEl,
+    arcStagePill,
+    arcNameEl,
+    arcPctEl,
+    arcFillEl,
+    arcModEl,
+    arcNoteEl,
+    jumpBtn,
+    diaryTitleEl,
+    diaryBodyEl,
+    thoughtBodyEl,
+    thoughtMetaEl,
+  };
+
+  patchLife(false);
+}
+
+function patchLife(shouldAnimate = false) {
+  if (!dom.life) return;
+  const t = dict().console.life;
+  const scene = t.scenes.find((s) => s.id === state.lifeSceneId) || t.scenes[0];
+
+  for (const [id, btn] of dom.life.sceneButtons.entries()) {
+    btn.setAttribute('aria-pressed', String(id === scene.id));
+  }
+
+  dom.life.moodPill.className = `tone-pill ${scene.tone}`;
+  dom.life.moodPill.textContent = scene.moodTag;
+  dom.life.clockEl.textContent = scene.clock;
+
+  const setGauge = (g, val) => {
+    const label = `${val}%`;
+    if (shouldAnimate) animateNumber(g.valEl, label);
+    else g.valEl.textContent = label;
+    g.fillEl.style.width = `${val}%`;
+  };
+  setGauge(dom.life.gEnergy, scene.energy);
+  setGauge(dom.life.gFocus, scene.focus);
+  setGauge(dom.life.gAfterglow, scene.afterglow);
+
+  dom.life.schedModEl.textContent = `astrbot/core/companion/${scene.scheduleModule}`;
+  dom.life.schedWinEl.textContent = scene.scheduleWindow;
+
+  dom.life.arcStagePill.className = `tone-pill ${scene.tone}`;
+  dom.life.arcStagePill.textContent = scene.arcStage;
+  dom.life.arcNameEl.textContent = scene.arcName;
+  if (shouldAnimate) animateNumber(dom.life.arcPctEl, `${scene.arcProgress}%`);
+  else dom.life.arcPctEl.textContent = `${scene.arcProgress}%`;
+  dom.life.arcFillEl.style.width = `${scene.arcProgress}%`;
+  dom.life.arcModEl.textContent = `astrbot/core/companion/${scene.arcModule}`;
+  dom.life.arcNoteEl.textContent = scene.arcNote;
+  dom.life.jumpBtn.setAttribute('data-mri-node', scene.mriNodeId || 'n2');
+
+  dom.life.diaryTitleEl.textContent = scene.diaryTitle;
+  dom.life.diaryBodyEl.textContent = scene.diaryBody;
+  dom.life.thoughtBodyEl.textContent = scene.thoughtBody;
+  dom.life.thoughtMetaEl.textContent = `astrbot/core/companion/${scene.thoughtMeta}`;
+}
+
+/* ---------------- Console: Studio & Social (KaTeX Card + Meme Recall + Drawing/Social) ---------------- */
+
+function buildStudio() {
+  const t = dict().console.studio;
+  const pills = document.getElementById('studio-mode-pills');
+  const stage = document.getElementById('studio-stage');
+  if (!pills || !stage) return;
+
+  pills.textContent = '';
+  const modeButtons = new Map();
+  for (const m of t.modes) {
+    const btn = el('button', {
+      type: 'button',
+      className: 'filter-pill',
+      'aria-pressed': 'false',
+      textContent: m.label,
+      onClick: () => {
+        state.studioMode = m.id;
+        patchStudio();
+        patchHeroDock();
+      },
+    });
+    pills.appendChild(btn);
+    modeButtons.set(m.id, btn);
+  }
+
+  stage.textContent = '';
+
+  // --- Mode 1: Offline KaTeX Answer Card ---
+  const btnDeriv = el('button', {
+    type: 'button',
+    className: 'filter-pill',
+    'aria-pressed': 'true',
+    textContent: t.card.toggleDerivation,
+    onClick: () => {
+      state.cardView = 'derivation';
+      patchStudio();
+    },
+  });
+  const btnTake = el('button', {
+    type: 'button',
+    className: 'filter-pill',
+    'aria-pressed': 'false',
+    textContent: t.card.toggleTakeaway,
+    onClick: () => {
+      state.cardView = 'takeaway';
+      patchStudio();
+    },
+  });
+
+  const derivList = el(
+    'div',
+    { className: 'katex-steps-grid' },
+    t.card.derivationSteps.map((s) =>
+      el('div', { className: 'katex-step-card' }, [
+        el('span', { className: 'mono tabular katex-step-num', textContent: s.step }),
+        el('strong', { className: 'katex-step-title', textContent: s.title }),
+        el('p', { className: 'katex-step-body', textContent: s.body }),
+      ]),
+    ),
+  );
+
+  const takeawayBox = el('div', { className: 'katex-takeaway-box', hidden: '' }, [
+    el('strong', { className: 'katex-takeaway-title', textContent: t.card.takeawayTitle }),
+    el('p', { className: 'katex-takeaway-body', textContent: t.card.takeawayBody }),
+    el(
+      'ul',
+      { className: 'katex-takeaway-list' },
+      t.card.takeawayBullets.map((b) => el('li', { textContent: b })),
+    ),
+  ]);
+
+  const cardPane = el('div', { className: 'studio-pane', 'data-studio-pane': 'card' }, [
+    el('div', { className: 'katex-card-shell', 'data-specular': '' }, [
+      el('div', { className: 'studio-pane-head' }, [
+        el('span', { className: 'tone-pill ok', textContent: t.card.badge }),
+        el('span', { className: 'mono life-mod-chip', textContent: `astrbot/core/companion/${t.card.module}` }),
+      ]),
+      el('h4', { className: 'katex-card-title', textContent: t.card.title }),
+      el('p', { className: 'katex-card-sub', textContent: t.card.subtitle }),
+      el('div', { className: 'katex-formula-well' }, [
+        el('div', { className: 'katex-formula-main', 'aria-label': t.card.formulaMain }, [
+          el('var', { textContent: 'M' }),
+          '(',
+          el('var', { textContent: 't' }),
+          ') = ',
+          el('var', { textContent: 'M' }),
+          el('sub', { textContent: '0' }),
+          ' · ',
+          el('var', { textContent: 'e' }),
+          el('sup', { textContent: '−λt' }),
+          ' + ',
+          el('span', { className: 'katex-integral' }, [
+            el('span', { className: 'katex-int-sign', 'aria-hidden': 'true', textContent: '∫' }),
+            el('span', { className: 'katex-int-limits' }, [
+              el('span', { className: 'katex-int-hi', textContent: 't' }),
+              el('span', { className: 'katex-int-lo', textContent: '0' }),
+            ]),
+          ]),
+          ' ',
+          el('var', { textContent: 'α' }),
+          ' · ',
+          el('var', { textContent: 'u' }),
+          '(',
+          el('var', { textContent: 'τ' }),
+          ') · ',
+          el('var', { textContent: 'e' }),
+          el('sup', { textContent: '−λ(t−τ)' }),
+          ' d',
+          el('var', { textContent: 'τ' }),
+        ]),
+        el('div', { className: 'katex-formula-cap', textContent: t.card.formulaCaption }),
+      ]),
+      el('div', { className: 'katex-toggle-bar' }, [
+        el('div', { className: 'filter-pills', role: 'group', 'aria-label': dict().aria.cardViewToggle }, [btnDeriv, btnTake]),
+      ]),
+      derivList,
+      takeawayBox,
+    ]),
+  ]);
+
+  // --- Mode 2: Semantic Meme Studio ---
+  const memeScenarioButtons = new Map();
+  const memeChipGroup = el(
+    'div',
+    { className: 'filter-pills meme-scenario-pills', role: 'group', 'aria-label': dict().aria.memeScenarios },
+    t.meme.scenarios.map((sc) => {
+      const btn = el('button', {
+        type: 'button',
+        className: 'filter-pill',
+        'aria-pressed': 'false',
+        textContent: sc.label,
+        onClick: () => {
+          state.memeScenarioId = sc.id;
+          patchStudio();
+        },
+      });
+      memeScenarioButtons.set(sc.id, btn);
+      return btn;
+    }),
+  );
+  const memeQueryEl = el('div', { className: 'meme-query-box' });
+  const memeListEl = el('div', { className: 'meme-candidates' });
+
+  const memePane = el('div', { className: 'studio-pane', 'data-studio-pane': 'meme', hidden: '' }, [
+    el('div', { className: 'studio-box', 'data-specular': '' }, [
+      el('div', { className: 'studio-pane-head' }, [
+        el('span', { className: 'tone-pill cyan', textContent: t.meme.badge }),
+        el('span', { className: 'mono life-mod-chip', textContent: t.meme.module }),
+      ]),
+      el('p', { className: 'studio-pane-desc', textContent: t.meme.desc }),
+      memeChipGroup,
+      memeQueryEl,
+      memeListEl,
+    ]),
+  ]);
+
+  // --- Mode 3: Drawing & Social Touchpoints ---
+  const qzoneStatusPill = el('span', { className: 'tone-pill gold' });
+  const qzoneApproveBtn = el('button', {
+    type: 'button',
+    className: 'studio-action-btn',
+    'aria-pressed': 'false',
+    textContent: t.social.qzoneBtnApprove,
+    onClick: (e) => {
+      state.qzoneDraftApproved = true;
+      emitSparkles(e.currentTarget, 'ok');
+      patchStudio();
+      patchHeroDock();
+      announce(t.social.qzoneAnnounceApproved);
+    },
+  });
+  const qzoneHoldBtn = el('button', {
+    type: 'button',
+    className: 'studio-action-btn',
+    'aria-pressed': 'true',
+    textContent: t.social.qzoneBtnHold,
+    onClick: () => {
+      state.qzoneDraftApproved = false;
+      patchStudio();
+      patchHeroDock();
+      announce(t.social.qzoneAnnounceHeld);
+    },
+  });
+
+  const qzoneCard = el('div', { className: 'studio-box', 'data-specular': '' }, [
+    el('div', { className: 'studio-pane-head' }, [
+      el('h4', { className: 'life-card-title mono', textContent: t.social.qzoneHeading }),
+      qzoneStatusPill,
+    ]),
+    el('span', { className: 'studio-demo-sub', textContent: t.social.qzoneDemoTag }),
+    el('h5', { className: 'life-entry-title', textContent: t.social.qzoneTitle }),
+    el('blockquote', { className: 'life-thought-quote', textContent: t.social.qzoneBody }),
+    el('div', { className: 'studio-btn-row' }, [qzoneApproveBtn, qzoneHoldBtn]),
+  ]);
+
+  const drawingCard = el('div', { className: 'studio-box', 'data-specular': '' }, [
+    el('div', { className: 'studio-pane-head' }, [
+      el('h4', { className: 'life-card-title mono', textContent: t.social.drawingHeading }),
+    ]),
+    el('div', { className: 'drawing-compare' }, [
+      el('div', { className: 'drawing-block' }, [
+        el('span', { className: 'drawing-label', textContent: t.social.drawingRawLabel }),
+        el('p', { className: 'drawing-raw', textContent: t.social.drawingRawText }),
+      ]),
+      el('div', { className: 'drawing-block is-opt' }, [
+        el('span', { className: 'drawing-label', textContent: t.social.drawingOptLabel }),
+        el('code', { className: 'drawing-opt mono', textContent: t.social.drawingOptText }),
+      ]),
+    ]),
+    el('span', { className: 'tone-pill indigo mono', textContent: t.social.drawingBatchStatus }),
+  ]);
+
+  const touchGrid = el(
+    'div',
+    { className: 'touchpoints-grid' },
+    t.social.touchpoints.map((tp) =>
+      el('div', { className: 'touchpoint-card' }, [
+        el('div', { className: 'touchpoint-top' }, [
+          el('strong', { textContent: tp.title }),
+          el('span', { className: `tone-pill ${tp.tone} mono`, textContent: tp.file }),
+        ]),
+        el('p', { textContent: tp.desc }),
+      ]),
+    ),
+  );
+
+  const socialPane = el('div', { className: 'studio-pane', 'data-studio-pane': 'social', hidden: '' }, [
+    el('div', { className: 'social-top-grid' }, [qzoneCard, drawingCard]),
+    el('div', { className: 'touchpoints-wrap' }, [
+      el('h4', { className: 'touchpoints-heading', textContent: t.social.touchpointsHeading }),
+      touchGrid,
+    ]),
+  ]);
+
+  stage.appendChild(cardPane);
+  stage.appendChild(memePane);
+  stage.appendChild(socialPane);
+
+  stage.querySelectorAll('[data-specular]').forEach((node) => bindSpecular?.(node));
+
+  dom.studio = {
+    modeButtons,
+    cardPane,
+    memePane,
+    socialPane,
+    btnDeriv,
+    btnTake,
+    derivList,
+    takeawayBox,
+    memeScenarioButtons,
+    memeQueryEl,
+    memeListEl,
+    qzoneStatusPill,
+    qzoneApproveBtn,
+    qzoneHoldBtn,
+  };
+
+  patchStudio();
+}
+
+function patchStudio() {
+  if (!dom.studio) return;
+  const t = dict().console.studio;
+
+  for (const [id, btn] of dom.studio.modeButtons.entries()) {
+    btn.setAttribute('aria-pressed', String(id === state.studioMode));
+  }
+
+  dom.studio.cardPane.hidden = state.studioMode !== 'card';
+  dom.studio.memePane.hidden = state.studioMode !== 'meme';
+  dom.studio.socialPane.hidden = state.studioMode !== 'social';
+
+  // Card toggle
+  const isDeriv = state.cardView === 'derivation';
+  dom.studio.btnDeriv.setAttribute('aria-pressed', String(isDeriv));
+  dom.studio.btnTake.setAttribute('aria-pressed', String(!isDeriv));
+  dom.studio.derivList.hidden = !isDeriv;
+  dom.studio.takeawayBox.hidden = isDeriv;
+
+  // Meme scenario candidates
+  const sc = t.meme.scenarios.find((x) => x.id === state.memeScenarioId) || t.meme.scenarios[0];
+  for (const [id, btn] of dom.studio.memeScenarioButtons.entries()) {
+    btn.setAttribute('aria-pressed', String(id === sc.id));
+  }
+  dom.studio.memeQueryEl.textContent = sc.query;
+  dom.studio.memeListEl.textContent = '';
+  for (const cand of sc.candidates) {
+    const row = el('div', { className: 'meme-cand-row' }, [
+      el('div', { className: 'meme-cand-top' }, [
+        el('strong', { className: 'meme-cand-title', textContent: cand.title }),
+        el('span', { className: `tone-pill ${cand.tone} mono tabular`, textContent: `${t.meme.scoreLabel} 0.${cand.score}` }),
+      ]),
+      el('div', { className: 'life-gauge-track' }, [
+        el('div', { className: `meme-score-fill tone-${cand.tone}`, style: `width: ${cand.score}%` }),
+      ]),
+      el('div', { className: 'meme-cand-foot' }, [
+        el(
+          'div',
+          { className: 'meme-tags' },
+          cand.tags.map((tg) => el('span', { className: 'meme-tag-chip', textContent: `#${tg}` })),
+        ),
+        el('span', { className: 'mono meme-status-tag', textContent: cand.status }),
+      ]),
+    ]);
+    dom.studio.memeListEl.appendChild(row);
+  }
+
+  // Qzone draft toggle
+  const approved = state.qzoneDraftApproved;
+  dom.studio.qzoneStatusPill.className = `tone-pill ${approved ? 'ok' : 'gold'}`;
+  dom.studio.qzoneStatusPill.textContent = approved ? t.social.qzoneStatusApproved : t.social.qzoneStatusHeld;
+  dom.studio.qzoneApproveBtn.setAttribute('aria-pressed', String(approved));
+  dom.studio.qzoneHoldBtn.setAttribute('aria-pressed', String(!approved));
+}
+
+/* ---------------- Full Capability Atlas (#atlas) ---------------- */
+
+function buildAtlas() {
+  const t = dict().atlas;
+  const grid = document.getElementById('atlas-grid');
+  if (!grid) return;
+
+  grid.textContent = '';
+  const cards = [];
+
+  for (const item of t.cards) {
+    const actionBtn = item.consoleTab
+      ? el('button', {
+          type: 'button',
+          className: 'atlas-jump-btn',
+          textContent: `↗ ${t.jumpConsole}`,
+          onClick: () => navigateToConsoleTab(item.consoleTab, { scroll: true, focusHeading: true }),
+        })
+      : el('a', {
+          className: 'atlas-jump-btn',
+          href: '#install',
+          textContent: `↓ ${t.jumpInstall}`,
+        });
+
+    const card = el('article', { className: 'atlas-card', 'data-specular': '' }, [
+      el('div', { className: 'atlas-card-top' }, [
+        el('span', { className: `tone-pill ${item.tone}`, textContent: item.badge }),
+        el('span', { className: 'mono tabular atlas-metric', textContent: item.metric }),
+      ]),
+      el('h3', { className: 'atlas-card-title', textContent: item.title }),
+      el('p', { className: 'atlas-card-desc', textContent: item.desc }),
+      el(
+        'div',
+        { className: 'atlas-modules' },
+        item.modules.map((mod) => el('code', { className: 'atlas-mod-chip mono', textContent: mod })),
+      ),
+      el('div', { className: 'atlas-card-foot' }, [
+        el('a', {
+          className: 'plugin-link',
+          href: buildRepoPathUrl(item.repoPath),
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          'aria-label': formatTemplate(dict().aria.openPath, { path: item.repoPath }),
+          textContent: `${t.viewDir} ↗`,
+        }),
+        actionBtn,
+      ]),
+    ]);
+    grid.appendChild(card);
+    bindSpecular?.(card);
+    cards.push({ category: item.category, card });
+  }
+
+  dom.atlas = { cards };
+  patchAtlas();
+}
+
+function patchAtlas() {
+  if (!dom.atlas) return;
+  document.querySelectorAll('[data-atlas-filter]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(btn.getAttribute('data-atlas-filter') === state.atlasFilter));
+  });
+  for (const ref of dom.atlas.cards) {
+    ref.card.hidden = !(state.atlasFilter === 'all' || ref.category === state.atlasFilter);
+  }
+}
+
+/* ---------------- One-Turn Real Difference (#compare top card) ---------------- */
+
+function renderOneTurnCompare() {
+  const t = dict().compare.oneTurn;
+  const host = document.getElementById('one-turn-compare');
+  if (!host || !t) return;
+
+  host.textContent = '';
+  host.appendChild(
+    el('div', { className: 'one-turn-head' }, [
+      el('span', { className: 'tone-pill gold', textContent: t.badge }),
+      el('div', { className: 'one-turn-prompt' }, [
+        el('span', { className: 'one-turn-prompt-label', textContent: t.promptLabel }),
+        el('p', { className: 'one-turn-prompt-text', textContent: t.promptText }),
+      ]),
+    ]),
+  );
+
+  const vanillaCol = el('div', { className: 'one-turn-col is-vanilla' }, [
+    el('div', { className: 'one-turn-col-head' }, [
+      el('h3', { textContent: t.vanillaTitle }),
+      el('span', { className: 'one-turn-muted-tag', textContent: t.vanillaTag }),
+    ]),
+    el('p', { className: 'one-turn-reply', textContent: t.vanillaReply }),
+    el(
+      'div',
+      { className: 'one-turn-signals' },
+      t.vanillaSignals.map((sig) => el('span', { className: 'one-turn-muted-chip', textContent: sig })),
+    ),
+  ]);
+
+  const irisCol = el('div', { className: 'one-turn-col is-iris' }, [
+    el('div', { className: 'one-turn-col-head' }, [
+      el('h3', { textContent: t.irisTitle }),
+      el('span', { className: 'tone-pill indigo', textContent: t.irisTag }),
+    ]),
+    el('p', { className: 'one-turn-reply', textContent: t.irisReply }),
+    el(
+      'div',
+      { className: 'one-turn-signals' },
+      t.irisSignals.map((sig) => el('span', { className: `tone-pill ${sig.tone} mono`, textContent: sig.label })),
+    ),
+  ]);
+
+  host.appendChild(el('div', { className: 'one-turn-grid' }, [vanillaCol, irisCol]));
+}
+
+/* ---------------- Optional Release Status Hydration (release-status.json) ---------------- */
+
+function formatReleaseDate(isoStr) {
+  if (typeof isoStr !== 'string') return '';
+  const m = isoStr.trim().match(/^(d{4}-d{2}-d{2})T(d{2}:d{2})/);
+  return m ? `${m[1]} ${m[2]} UTC` : isoStr.trim().slice(0, 16);
+}
+
+function patchReleaseStatus() {
+  const status = state.releaseStatus;
+  const installBadge = document.getElementById('install-release-status');
+  const footerMeta = document.getElementById('footer-release-meta');
+
+  if (!status) {
+    if (installBadge) installBadge.hidden = true;
+    if (footerMeta) footerMeta.textContent = 'Core v4.29.4 · AGPL-3.0';
+    return;
+  }
+
+  const t = dict();
+  const vars = {
+    version: status.coreVersion,
+    sha: status.shortSha,
+    date: status.builtDate,
+  };
+
+  if (installBadge) {
+    installBadge.textContent = formatTemplate(t.install.releaseStatusBadge, vars);
+    installBadge.hidden = false;
+  }
+  if (footerMeta) {
+    const suffix = formatTemplate(t.footer.releaseMeta, vars);
+    footerMeta.textContent = `Core v${status.coreVersion} · AGPL-3.0 · ${suffix}`;
+  }
+}
+
+async function hydrateReleaseStatus() {
+  if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
+  try {
+    const res = await fetch('./release-status.json', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data || data.available !== true) return;
+    const rawSha = typeof data.git_sha === 'string' ? data.git_sha.trim() : '';
+    const rawBuilt = typeof data.built_at === 'string' ? data.built_at.trim() : '';
+    if (!/^[0-9a-f]{7,40}$/i.test(rawSha) || !rawBuilt) return;
+    const rawVer = typeof data.core_version === 'string' && /^[0-9]+.[0-9]+(?:.[0-9A-Za-z.-]+)?$/.test(data.core_version.trim())
+      ? data.core_version.trim()
+      : '4.29.4';
+    state.releaseStatus = {
+      coreVersion: rawVer,
+      shortSha: rawSha.slice(0, 7),
+      builtDate: formatReleaseDate(rawBuilt),
+    };
+    patchReleaseStatus();
+  } catch {
+    // Silent no-op on offline/404/local preview.
+  }
+}
+
 /* ---------------- Architecture 5-Layer Probes + Band Highlight (in-place patch) ---------------- */
 
 function buildRepoPathUrl(path) {
@@ -2010,11 +2718,16 @@ function renderAll() {
   buildDesk();
   buildMri();
   buildRouting();
+  buildLife();
+  buildStudio();
   buildHeroDock();
+  buildAtlas();
   buildArchitecture();
+  renderOneTurnCompare();
   renderComparison();
   buildPlugins();
   renderInstall();
+  patchReleaseStatus();
   resetAllCopyStates();
   selectTabGroup('console-tablist', 'console-tab-indicator', 'data-console-tab', state.consoleTab, 'panel-');
   selectTabGroup('install-tablist', 'install-tab-indicator', 'data-install-tab', state.installTab, 'ipanel-');
@@ -2189,6 +2902,14 @@ function initEvents() {
   // Pause/resume 429 timer on page visibility changes
   document.addEventListener('visibilitychange', () => {
     syncCooldownTimerState();
+  });
+
+  // Capability Atlas filters
+  document.querySelectorAll('[data-atlas-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.atlasFilter = btn.getAttribute('data-atlas-filter');
+      patchAtlas();
+    });
   });
 
   // Plugin filters
@@ -2366,7 +3087,7 @@ function initEvents() {
     navLinks.forEach((link) => link.classList.remove('is-active'));
   };
   if ('IntersectionObserver' in window) {
-    const sections = ['console', 'architecture', 'compare', 'plugins', 'install']
+    const sections = ['console', 'atlas', 'architecture', 'compare', 'plugins', 'install']
       .map((id) => document.getElementById(id))
       .filter(Boolean);
     const io = new IntersectionObserver(
@@ -2409,3 +3130,4 @@ if (observatoryCanvas) {
 initEvents();
 renderAll();
 initOptics();
+hydrateReleaseStatus();

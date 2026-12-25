@@ -34,6 +34,22 @@
   <link rel="modulepreload" href="./app.js">
   <link rel="stylesheet" href="./optics.css">
   <link rel="stylesheet" href="./styles.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "AstrBot-Iris",
+    "alternateName": "AstrBot-Iris Companion Core",
+    "description": "A personal AI companion core customized from AstrBot (AGPL-3.0), featuring source-bound memory provenance, incremental snapshots, mood physics, Shared Desk, Subconscious MRI, offline KaTeX answer cards, and task-level model routing.",
+    "url": "https://wayileina114-bit.github.io/astrbot-iris/",
+    "codeRepository": "https://github.com/wayileina114-bit/astrbot-iris",
+    "programmingLanguage": ["Python", "TypeScript", "Vue", "C", "C++"],
+    "runtimePlatform": "Python >= 3.12",
+    "softwareVersion": "4.29.4",
+    "license": "https://www.gnu.org/licenses/agpl-3.0.en.html",
+    "isBasedOn": "https://github.com/AstrBotDevs/AstrBot"
+  }
+  </script>
 </head>
 <body>
   <a class="skip-link" href="#main-content" data-i18n="nav.skip">跳转到正文</a>
@@ -52,6 +68,7 @@
 
         <nav class="nav-links" data-i18n-aria="aria.primaryNav" aria-label="主导航">
           <a class="nav-link" href="#console" data-i18n="nav.console">伴侣控制台</a>
+          <a class="nav-link" href="#atlas" data-i18n="nav.atlas">能力图谱</a>
           <a class="nav-link" href="#architecture" data-i18n="nav.architecture">系统架构</a>
           <a class="nav-link" href="#compare" data-i18n="nav.compare">核心差异</a>
           <a class="nav-link" href="#plugins" data-i18n="nav.plugins">插件矩阵</a>
@@ -95,6 +112,7 @@
   <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop" hidden></div>
   <nav class="mobile-drawer" id="mobile-drawer" data-i18n-aria="aria.mobileNav" aria-label="移动导航">
     <a href="#console" data-i18n="nav.console">伴侣控制台</a>
+    <a href="#atlas" data-i18n="nav.atlas">能力图谱</a>
     <a href="#architecture" data-i18n="nav.architecture">系统架构</a>
     <a href="#compare" data-i18n="nav.compare">核心差异</a>
     <a href="#plugins" data-i18n="nav.plugins">插件矩阵</a>
@@ -136,7 +154,7 @@
               <span class="dock-star" aria-hidden="true"></span>
               <span class="mono" data-i18n="hero.dockTitle">IRIS OBSERVATORY · 交互预览星盘</span>
             </span>
-            <span class="dock-meta mono tabular" data-i18n="hero.dockMeta">Core v4.29.4 · 3 内置插件 · data/ 零覆盖</span>
+            <span class="dock-meta mono tabular" data-i18n="hero.dockMeta">Core v4.29.4 · 132 伴侣模块 · 12 视图 + 4 面板 · data/ 零覆盖</span>
           </div>
           <div class="dock-grid" id="hero-dock-grid"></div>
           <p class="dock-hint" data-i18n="hero.dockHint">轻触星盘任意模块，直达控制台实时体验；点击空白星域可激起光学涟漪</p>
@@ -149,7 +167,7 @@
       <div class="container">
         <div class="section-header centered" data-reveal>
           <h2 class="section-title" data-i18n="console.title">Iris 伴侣控制台模拟体验舱</h2>
-          <p class="section-desc" data-i18n="console.subtitle">在浏览器内直接预览核心工作台。切换四个真实模块，点击条目或模拟冷却回退，感受低噪音的 Obsidian Deck 交互节奏。</p>
+          <p class="section-desc" data-i18n="console.subtitle">在浏览器内直接预览六大核心工作台：记忆溯源、共享书桌、潜意识 MRI、模型分工、自主生活心绪与离线创作工坊。</p>
           <div class="demo-caption">
             <span class="demo-caption-dot" aria-hidden="true"></span>
             <span data-i18n="console.demoNotice">脱敏演示数据 · 非真实个人记录</span>
@@ -169,12 +187,14 @@
               </div>
 
               <div class="console-topbar-right">
-                <div class="segmented-tabs" id="console-tablist" role="tablist" data-i18n-aria="aria.consoleTabs" aria-label="伴侣控制台视图">
+                <div class="segmented-tabs console-six-tabs" id="console-tablist" role="tablist" data-i18n-aria="aria.consoleTabs" aria-label="伴侣控制台视图">
                   <span class="tab-indicator" id="console-tab-indicator" aria-hidden="true"></span>
                   <button class="seg-tab" type="button" role="tab" id="tab-memory" aria-selected="true" aria-controls="panel-memory" data-console-tab="memory" data-i18n="console.tabs.memory">记忆溯源</button>
                   <button class="seg-tab" type="button" role="tab" id="tab-desk" aria-selected="false" aria-controls="panel-desk" tabindex="-1" data-console-tab="desk" data-i18n="console.tabs.desk">共享书桌</button>
                   <button class="seg-tab" type="button" role="tab" id="tab-mri" aria-selected="false" aria-controls="panel-mri" tabindex="-1" data-console-tab="mri" data-i18n="console.tabs.mri">潜意识 MRI</button>
                   <button class="seg-tab" type="button" role="tab" id="tab-routing" aria-selected="false" aria-controls="panel-routing" tabindex="-1" data-console-tab="routing" data-i18n="console.tabs.routing">模型分工</button>
+                  <button class="seg-tab" type="button" role="tab" id="tab-life" aria-selected="false" aria-controls="panel-life" tabindex="-1" data-console-tab="life" data-i18n="console.tabs.life">自主生活与心绪</button>
+                  <button class="seg-tab" type="button" role="tab" id="tab-studio" aria-selected="false" aria-controls="panel-studio" tabindex="-1" data-console-tab="studio" data-i18n="console.tabs.studio">创作与互动工坊</button>
                 </div>
 
                 <button class="icon-btn copy-link-btn" id="copy-view-link-btn" type="button" data-i18n-aria="aria.copyViewLink" aria-label="复制当前视图链接">
@@ -315,9 +335,58 @@
 
                 <div class="routing-list" id="routing-list"></div>
               </div>
+
+              <!-- Life & Soul Panel -->
+              <div class="console-panel" id="panel-life" role="tabpanel" aria-labelledby="tab-life" hidden>
+                <div class="panel-head">
+                  <div>
+                    <h3 id="panel-life-heading" tabindex="-1" data-i18n="console.life.heading">自主生活节律与情绪物理引擎</h3>
+                    <p data-i18n="console.life.desc">由 soul/mood_physics.py、afterglow.py、obsession_arcs.py 与 proactive_schedule.py 驱动 24 小时连续心绪演化，并沉淀为独立日记与内心独白。</p>
+                  </div>
+                  <div class="panel-controls">
+                    <div class="filter-pills" id="life-scene-pills" role="group" data-i18n-aria="aria.lifeScenes" aria-label="自主生活 24 小时节律场景切换"></div>
+                  </div>
+                </div>
+                <div class="life-stage" id="life-stage" aria-live="polite"></div>
+              </div>
+
+              <!-- Studio & Social Panel -->
+              <div class="console-panel" id="panel-studio" role="tabpanel" aria-labelledby="tab-studio" hidden>
+                <div class="panel-head">
+                  <div>
+                    <h3 id="panel-studio-heading" tabindex="-1" data-i18n="console.studio.heading">离线创作工坊与多模态社交触点</h3>
+                    <p data-i18n="console.studio.desc">展示内置离线 KaTeX 讲义卡渲染器、表情语义检索引擎、绘图提示词优化与空间草稿审批面板（零外部 CDN）。</p>
+                  </div>
+                  <div class="panel-controls">
+                    <div class="filter-pills" id="studio-mode-pills" role="group" data-i18n-aria="aria.studioModes" aria-label="创作与互动工坊模式切换"></div>
+                  </div>
+                </div>
+                <div class="studio-stage" id="studio-stage" aria-live="polite"></div>
+              </div>
             </div>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- Full Capability Atlas -->
+    <section class="section" id="atlas">
+      <div class="container">
+        <div class="atlas-head-row" data-reveal>
+          <div class="section-header">
+            <h2 class="section-title" data-i18n="atlas.title">全景能力图谱</h2>
+            <p class="section-desc" data-i18n="atlas.subtitle">覆盖 astrbot/core/companion/ 下 132 个核心模块、companion-ui 12 个视图 + 4 个专项面板、原生 C/C++ 加速内核与工业级安全运维链路，所有条目均可直达源码目录。</p>
+          </div>
+          <div class="filter-pills atlas-filter-pills" role="group" data-i18n-aria="aria.atlasFilter" aria-label="全景能力图谱分类筛选">
+            <button class="filter-pill" type="button" data-atlas-filter="all" aria-pressed="true" data-i18n="atlas.filterAll">全部能力 (6)</button>
+            <button class="filter-pill" type="button" data-atlas-filter="soul" aria-pressed="false" data-i18n="atlas.filterSoul">记忆与灵魂</button>
+            <button class="filter-pill" type="button" data-atlas-filter="console" aria-pressed="false" data-i18n="atlas.filterConsole">双端控制台</button>
+            <button class="filter-pill" type="button" data-atlas-filter="studio" aria-pressed="false" data-i18n="atlas.filterStudio">多模态工坊</button>
+            <button class="filter-pill" type="button" data-atlas-filter="ops" aria-pressed="false" data-i18n="atlas.filterOps">原生加速与运维</button>
+          </div>
+        </div>
+
+        <div class="atlas-grid" id="atlas-grid"></div>
       </div>
     </section>
 
@@ -360,6 +429,8 @@
           <h2 class="section-title" data-i18n="compare.title">与上游原生 AstrBot 的核心差异</h2>
           <p class="section-desc" data-i18n="compare.subtitle">保留 AstrBot 的开放插件生态与多平台能力，聚焦长期伴侣体验、可控工程与低门槛更新。</p>
         </div>
+
+        <div class="one-turn-card" id="one-turn-compare" data-specular data-reveal data-reveal-delay="40" data-i18n-aria="aria.oneTurnCompare" aria-label="单轮真实差异对比"></div>
 
         <p class="table-scroll-hint" data-i18n="compare.scrollHint">左右滑动查看「AstrBot-Iris 定制版」完整对比</p>
         <div class="compare-wrap" data-specular data-reveal data-reveal-delay="60">
@@ -441,6 +512,7 @@ bash ./update.sh</code></pre>
                   <p class="copy-fallback-hint" hidden></p>
                 </div>
                 <p class="install-tip" data-i18n="install.releaseTip">提示：首次启动前建议执行一次更新（Windows 可直接双击 更新Iris.bat，或运行 update.ps1 / update.sh），确保预编译前端同步至 data/dist/。</p>
+                <p class="release-status-pill mono tabular" id="install-release-status" hidden></p>
               </div>
 
               <div id="ipanel-update" role="tabpanel" aria-labelledby="itab-update" hidden>
@@ -539,7 +611,7 @@ bash ./update.sh</code></pre>
 
       <div class="footer-bottom">
         <span data-i18n="footer.copyright">AstrBot-Iris · 静态展示站零构建依赖，托管于 GitHub Pages。</span>
-        <span class="mono tabular">Core v4.29.4 · AGPL-3.0</span>
+        <span class="mono tabular" id="footer-release-meta">Core v4.29.4 · AGPL-3.0</span>
       </div>
     </div>
   </footer>

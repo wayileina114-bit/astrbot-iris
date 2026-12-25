@@ -17,6 +17,9 @@ on:
       - "design/sync-tokens.mjs"
       - "design/check-site.mjs"
       - ".github/workflows/pages.yml"
+  workflow_run:
+    workflows: ["Build Iris Prebuilt Release"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -28,6 +31,7 @@ concurrency:
 
 jobs:
   verify:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -60,7 +64,7 @@ jobs:
 
   deploy:
     needs: verify
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     permissions:
       contents: read
       pages: write
@@ -148,11 +152,61 @@ jobs:
             throw new Error(`Failed to stamp <lastmod>${gitLastMod}</lastmod> in ${sitemapPath}`);
           }
 
+          const notFoundPath = 'site/404.html';
+          let nfStamped = 0;
+          if (fs.existsSync(notFoundPath)) {
+            let nfHtml = fs.readFileSync(notFoundPath, 'utf8');
+            nfHtml = nfHtml.replace(
+              /(href|src)="(\.\/(?:styles\.css|boot\.js))(?:?v=[^"]*)?"/g,
+              (_, attr, asset) => {
+                nfStamped += 1;
+                return `${attr}="${asset}?v=${sha}"`;
+              }
+            );
+            fs.writeFileSync(notFoundPath, nfHtml, 'utf8');
+          }
+
           fs.writeFileSync(indexPath, html, 'utf8');
           fs.writeFileSync(appPath, appJs, 'utf8');
           fs.writeFileSync(sitemapPath, xml, 'utf8');
-          console.log(`Stamped ?v=${sha} (html=${htmlAssetsStamped}, og=${ogStamped}, imports=${importsStamped}) and sitemap lastmod=${gitLastMod}`);
+          console.log(`Stamped ?v=${sha} (html=${htmlAssetsStamped}, 404=${nfStamped}, og=${ogStamped}, imports=${importsStamped}) and sitemap lastmod=${gitLastMod}`);
           JS
+
+      - name: Fetch latest prebuilt release metadata (non-fatal)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          META_RAW=""
+          if META_RAW="$(gh api "repos/${GITHUB_REPOSITORY}/contents/astrbot/dashboard/dist/assets/build-meta.json?ref=release" -H "Accept: application/vnd.github.raw" 2>/dev/null)"; then
+            META_RAW="$META_RAW" node - <<'JS'
+          const fs = require('node:fs');
+          try {
+            const parsed = JSON.parse(process.env.META_RAW || '{}');
+            const sha = typeof parsed.git_sha === 'string' ? parsed.git_sha.trim() : '';
+            const builtAt = typeof parsed.built_at === 'string' ? parsed.built_at.trim() : '';
+            const coreVer = typeof parsed.core_version === 'string' ? parsed.core_version.trim() : '';
+            if (/^[0-9a-f]{7,40}$/i.test(sha) && builtAt) {
+              const out = {
+                available: true,
+                core_version: coreVer || '4.29.4',
+                git_sha: sha,
+                short_sha: sha.slice(0, 7),
+                built_at: builtAt,
+                repo: typeof parsed.repo === 'string' ? parsed.repo : 'wayileina114-bit/astrbot-iris',
+              };
+              fs.writeFileSync('site/release-status.json', JSON.stringify(out, null, 2) + '\n', 'utf8');
+              console.log(`Wrote site/release-status.json (${out.core_version} @ ${out.short_sha})`);
+            } else {
+              console.log('Skipped site/release-status.json: build-meta.json missing git_sha or built_at');
+            }
+          } catch (err) {
+            console.log(`Skipped site/release-status.json: ${err.message}`);
+          }
+          JS
+          else
+            echo "Warning: unable to fetch release branch build-meta.json; keeping default site/release-status.json"
+          fi
 
       - name: Setup Pages
         uses: actions/configure-pages@v6.0.0
