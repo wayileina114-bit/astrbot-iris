@@ -339,7 +339,8 @@
             </button>
           </div>
           <div class="arch-canvas">
-            <img class="arch-img" id="arch-img" src="./assets/architecture-dark.svg" alt="AstrBot-Iris 全景系统架构图" width="1200" height="784" loading="lazy">
+            <img class="arch-img" id="arch-img" hidden alt="AstrBot-Iris 全景系统架构图" width="1200" height="784" loading="lazy">
+            <noscript><img class="arch-img" src="./assets/architecture-dark.svg" alt="AstrBot-Iris 全景系统架构图" width="1200" height="784"></noscript>
             <div class="arch-layer-highlight" id="arch-layer-highlight" aria-hidden="true"></div>
           </div>
           <p class="arch-mobile-hint" data-i18n="arch.mobileZoomHint">移动端建议点击右上角「放大查看原图」，可 1.6x 拖拽浏览全部标签。</p>
@@ -491,7 +492,7 @@ bash ./update.sh</code></pre>
           </aside>
         </div>
 
-        <div class="install-faq" data-reveal data-reveal-delay="100">
+        <div class="install-faq" id="install-faq" hidden data-reveal data-reveal-delay="100">
           <h3 class="install-faq-title" data-i18n="install.faqTitle">常见排障与回滚 FAQ</h3>
           <div class="install-faq-list" id="install-faq-list"></div>
         </div>
@@ -552,7 +553,7 @@ bash ./update.sh</code></pre>
         </div>
       </div>
       <div class="lightbox-viewport">
-        <img class="lightbox-img" id="arch-lightbox-img" src="./assets/architecture-dark.svg" alt="" width="1200" height="784">
+        <img class="lightbox-img" id="arch-lightbox-img" alt="" width="1200" height="784">
       </div>
     </div>
   </dialog>

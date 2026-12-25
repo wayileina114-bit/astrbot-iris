@@ -244,15 +244,17 @@ function syncThemeAndAssets({ immediate = false } = {}) {
   const archPath = getArchAssetPath();
   const archImg = document.getElementById('arch-img');
   const archLabel = document.getElementById('arch-asset-label');
+  const lightbox = document.getElementById('arch-lightbox');
   const lightboxImg = document.getElementById('arch-lightbox-img');
   if (archImg) {
+    archImg.hidden = false;
     archImg.setAttribute('src', archPath);
     archImg.setAttribute('alt', t.arch.svgAlt);
   }
   if (archLabel) {
     archLabel.textContent = archPath;
   }
-  if (lightboxImg) {
+  if (lightboxImg && lightbox && (lightbox.open || lightbox.hasAttribute('open'))) {
     lightboxImg.setAttribute('src', archPath);
     lightboxImg.setAttribute('alt', t.arch.svgAlt);
   }
@@ -1868,8 +1870,9 @@ function renderInstall() {
     }
   }
 
+  const faqCard = document.getElementById('install-faq');
   const faqList = document.getElementById('install-faq-list');
-  if (faqList && Array.isArray(t.faqItems)) {
+  if (faqList && Array.isArray(t.faqItems) && t.faqItems.length > 0) {
     faqList.textContent = '';
     for (const item of t.faqItems) {
       faqList.appendChild(
@@ -1879,6 +1882,7 @@ function renderInstall() {
         ]),
       );
     }
+    if (faqCard) faqCard.hidden = false;
   }
 }
 
@@ -2073,20 +2077,6 @@ function initEvents() {
   drawer?.querySelectorAll('a').forEach((a) => {
     a.addEventListener('click', () => setDrawer(false));
   });
-  drawer?.addEventListener('keydown', (e) => {
-    if (e.key !== 'Tab' || !drawer.classList.contains('is-open')) return;
-    const focusables = [menuBtn, ...Array.from(drawer.querySelectorAll('a, button'))].filter(Boolean);
-    if (!focusables.length) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  });
   const desktopMq = window.matchMedia?.('(min-width: 861px)');
   const onDesktopChange = (e) => {
     if (e.matches && drawer?.classList.contains('is-open')) {
@@ -2260,8 +2250,13 @@ function initEvents() {
     const t = dict().arch;
     zoomToggleBtn.textContent = zoomed ? t.zoomOut : t.zoomIn;
   };
+  const isLightboxOpen = () => Boolean(lightbox && (lightbox.open || lightbox.hasAttribute('open')));
   const openLightbox = () => {
     if (!lightbox) return;
+    if (lightboxImg) {
+      lightboxImg.setAttribute('src', getArchAssetPath());
+      lightboxImg.setAttribute('alt', dict().arch.svgAlt);
+    }
     state.lastFocusBeforeLightbox = document.activeElement;
     setLightboxZoom(false);
     if (typeof lightbox.showModal === 'function') {
@@ -2273,7 +2268,7 @@ function initEvents() {
     closeBtn?.focus();
   };
   const closeLightbox = () => {
-    if (!lightbox || !lightbox.open) return;
+    if (!isLightboxOpen()) return;
     if (typeof lightbox.close === 'function') {
       lightbox.close();
     } else {
@@ -2301,8 +2296,32 @@ function initEvents() {
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && drawer?.classList.contains('is-open')) {
-      setDrawer(false, { restoreFocus: true });
+    if (e.key === 'Escape') {
+      if (drawer?.classList.contains('is-open')) {
+        setDrawer(false, { restoreFocus: true });
+        return;
+      }
+      if (isLightboxOpen() && typeof lightbox.showModal !== 'function') {
+        closeLightbox();
+        return;
+      }
+    }
+    if (e.key === 'Tab' && drawer?.classList.contains('is-open')) {
+      const focusables = [menuBtn, ...Array.from(drawer.querySelectorAll('a, button'))].filter(Boolean);
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const curIdx = focusables.indexOf(document.activeElement);
+      if (curIdx === -1) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 

@@ -2206,6 +2206,12 @@ button.desk-card:not(:disabled):active {
   border-color: var(--err);
 }
 
+.route-node.is-down .route-node-label,
+.route-node.is-live .route-node-label,
+.route-node.is-takeover .route-node-label {
+  color: var(--text-secondary);
+}
+
 .route-node.is-down .route-node-model {
   text-decoration: line-through;
   color: var(--err);
@@ -2530,7 +2536,6 @@ html[data-theme="light"] .arch-layer-highlight {
   height: auto;
   display: block;
   cursor: zoom-in;
-  transition: width 220ms var(--ease-out);
 }
 
 .lightbox-img.is-zoomed {
@@ -3136,7 +3141,7 @@ html[data-theme="light"] .arch-layer-highlight {
   }
   .mri-svg {
     height: auto;
-    aspect-ratio: 600 / 300;
+    aspect-ratio: 600 / 320;
   }
   .mri-chip-bar {
     display: flex;
@@ -3197,10 +3202,10 @@ html[data-theme="light"] .arch-layer-highlight {
     overflow-x: visible;
   }
   .seg-tab {
-    flex: 1 1 0;
+    flex: 1 1 auto;
     min-width: 0;
-    padding: 6px 6px;
-    font-size: 0.75rem;
+    padding: 6px 5px;
+    font-size: 0.72rem;
     line-height: 1.28;
     white-space: normal;
     text-align: center;
