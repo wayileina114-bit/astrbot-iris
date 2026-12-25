@@ -1,3 +1,10 @@
+> **派生ディストリビューションに関する注記（AstrBot-Iris）**
+> 本リポジトリは、上流の [AstrBot](https://github.com/AstrBotDevs/AstrBot)（AGPL-3.0）を基に改変された**無料・オープンソースの派生ディストリビューション AstrBot-Iris** であり、AstrBot 公式メンテナンスブランチではありません。
+> 対応するソースコード：<https://github.com/wayileina114-bit/astrbot-iris> ｜ 変更履歴：[`CHANGELOG.md`](./CHANGELOG.md) ｜ サードパーティ表記：[`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+> 以下に上流 AstrBot 本来の AGPL および詐欺注意喚起の声明をそのまま保持します。
+
+---
+
 ## AstrBot へようこそ
 
 🌟 AstrBot をご利用いただきありがとうございます！
@@ -11,6 +18,6 @@ AstrBot は、AGPLv3 ライセンスの下で公開されている**無料のオ
 
 AstrBot の利用に際して支払いを求められた場合は、**詐欺の可能性があります**。直ちに返金を求め、メールでご報告ください。
 
-📊 本プロジェクトをご利用になる前に、[エンドユーザー使用許諾契約](https://github.com/AstrBotDevs/AstrBot/blob/master/EULA.md)をよくお読みください。インストールした時点で、そのすべての内容に同意したものとみなされます。
+📊 本プロジェクトをご利用になる前に、[エンドユーザー使用許諾契約](./EULA.md)をよくお読みください。インストールした時点で、そのすべての内容に同意したものとみなされます。
 
 📮 公式メールアドレス：[community@astrbot.app](mailto:community@astrbot.app)

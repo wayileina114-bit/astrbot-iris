@@ -45,7 +45,7 @@
 | :--- | :--- | :--- |
 | **定位与核心版本** | 通用多平台 LLM 聊天机器人与开发框架 | 基于 AstrBot `v4.29.4` 深度定制的个人向伴侣发行版 |
 | **记忆与人格系统** | 标准对话上下文与通用记忆能力 | 内置长期记忆、权威引用溯源、增量快照压缩、记忆回响与睡眠整理（`astrbot/core/companion/`） |
-| **情绪与主动生活** | 无内置统一伴侣状态与潜意识视图 | 统一伴侣状态、动态情绪（`affect.py`）、共享书桌谱系（`desk_lineage.py`）与潜意识 MRI 接口（`desk_mri_api.py`） |
+| **情绪与主动生活** | 无内置统一伴侣状态与潜意识视图 | 统一伴侣状态、动态情绪（`astrbot/core/companion/affect.py`）、共享书桌谱系（`astrbot/core/companion/desk_lineage.py`），以及内置插件 `data/plugins/astrbot_plugin_cat_companion/` 下的书桌胶囊（`desk_capsules.py`）与潜意识 MRI 接口（`desk_mri_api.py`） |
 | **管理端视觉与交互** | 上游默认 WebUI 风格 | 定制 Iris 主题 `dashboard/`（Titanium & Obsidian 设计令牌） |
 | **伴侣专属前端** | 需自行开发独立面板 | 内置 `companion-ui/` 双视图：伴侣控制台（`views/companion`）与模型分工（`views/模型分工`） |
 | **内置插件矩阵** | 仅含核心框架，插件需逐一安装 | 预置 `astrbot_plugin_cat_companion`、`astrbot_plugin_qq_profile_fetcher`、`astrbot_plugin_angel_eye` |
@@ -87,7 +87,7 @@ cd astrbot-iris
 - 如果使用 **AstrBot Launcher**（或从原生 AstrBot 迁移）：
   1. 先完整停止当前实例，并备份个人数据目录 `data/`；
   2. 将实例的 `core` 目录替换为克隆好的 `astrbot-iris`（**完整保留原有的 `data/cmd_config.json`、`data/data_v4.db`、`data/config/`、`data/plugin_data/`、`data/companion/`、`data/companion_soul/`、`data/knowledge_base/` 等个人数据**）；
-  3. 首次启动前运行一次下方对应的更新脚本（如根目录包含 `更新Iris.bat` 也可直接双击），它会自动将预编译前端同步到 `data/dist/`；
+  3. 首次启动前运行一次下方对应的更新脚本（Windows 可直接双击根目录的 `更新Iris.bat`），它会自动将预编译前端同步到 `data/dist/`；
   4. 启动实例后在浏览器按 `Ctrl + F5`（macOS 为 `Cmd + Shift + R`）强制刷新，即可看到 Iris 主题与伴侣入口。
 - 可选 C/C++ 向量与召回加速模块默认无需编译，未编译时会自动使用纯 Python 降级路径；如需在 Windows x64 MSVC 环境下手动构建，可参考 [`scripts/build_companion_vector_math.py`](./scripts/build_companion_vector_math.py)。
 - 如只需单独覆盖 WebUI 静态包，也可前往 [GitHub Releases (`latest`)](https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest) 下载 `astrbot-iris-webui-dist.zip`。
@@ -98,17 +98,22 @@ cd astrbot-iris
 
 **Windows（双击或 PowerShell）**：
 
-- 若仓库根目录已包含 `更新Iris.bat`，直接双击即可调用 `update.ps1` 完成安全更新；
+- 直接双击仓库根目录的 `更新Iris.bat` 即可调用 `update.ps1` 完成安全更新；
 - 也可在根目录手动执行 PowerShell 脚本：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\update.ps1
 ```
 
-> 若本地存在已跟踪文件的临时改动且确认希望重置到远端 `origin/release`，可追加 `-Force` 参数（仍不会触碰未跟踪的个人数据文件）：
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File .\update.ps1 -Force
-> ```
+> 常用可选参数（均不会触碰未跟踪的个人数据文件）：
+> - `-Force`：丢弃本地已跟踪文件改动并强制重置到远端 `origin/release`：
+>   ```powershell
+>   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Force
+>   ```
+> - `-Rollback`：按上次更新记录的 `.iris-last-good-rev` 回滚代码并重新同步 `data/dist/`：
+>   ```powershell
+>   powershell -ExecutionPolicy Bypass -File .\update.ps1 -Rollback
+>   ```
 
 **Linux / macOS（Bash）**：
 
@@ -116,15 +121,18 @@ powershell -ExecutionPolicy Bypass -File .\update.ps1
 bash ./update.sh
 ```
 
-> 支持可选参数 `bash ./update.sh <remote> <branch>`，默认拉取 `origin release`。
+> 支持的选项与位置参数：`./update.sh [OPTIONS] [REMOTE] [BRANCH]`（默认 `origin release`）：
+> - `--force` / `-f`：丢弃本地已跟踪文件改动并强制重置到远端分支；
+> - `--rollback`：按 `.iris-last-good-rev` 回滚到上次更新前的提交并重新同步 `data/dist/`；
+> - `--help` / `-h`：查看完整帮助说明。
 
 ### 3. 更新脚本做了什么 & 个人数据白名单
 
 运行 [update.ps1](./update.ps1) 或 [update.sh](./update.sh) 时，会自动完成：
 
-1. 检查当前目录为 Git 仓库且没有未提交的已跟踪改动（保护你的本地修改）；
-2. 从 `origin/release` 浅拉取最新后端代码、内置插件与预编译前端（`--depth=1`）；
-3. 通过暂存目录 `data/.dist-update-staging` 将最新的 `astrbot/dashboard/dist/` 原子同步到 `data/dist/`，避免旧版官方前端缓存遮蔽 Iris 界面。
+1. 校验仓库哨兵、检测当前目录是否存在仍在运行的 AstrBot/Python 进程（若仍在运行会自动安全中止），并检查是否存在未提交的已跟踪改动（保护你的本地修改）；
+2. 在 `release` 分支上默认以 `--ff-only` 快进拉取最新后端代码、内置插件与预编译前端（切换分支或使用 `-Force` / `--force` 时执行 `--depth=1` 浅拉取并重置）；
+3. 通过暂存目录 `data/.dist-update-staging` 将最新的 `astrbot/dashboard/dist/` 原子同步到 `data/dist/`，并在提交发生变化时将旧提交写入 `.iris-last-good-rev` 作为回滚锚点。
 
 > **绝不覆盖的个人数据白名单**
 > - `data/cmd_config.json`（实例配置与密钥）
@@ -144,7 +152,7 @@ bash ./update.sh
 <br>
 
 - **Q1：运行更新脚本后提示 `Local tracked changes detected` / `Detected local tracked modifications` 怎么办？**
-  这说明仓库中有已被 Git 跟踪的文件被手动改过。请先检查 `git status` 并自行备份或 `git stash`；在 Windows 上如果确认丢弃这些代码改动，可运行 `powershell -ExecutionPolicy Bypass -File .\update.ps1 -Force`。
+  这说明仓库中有已被 Git 跟踪的文件被手动改过。请先检查 `git status` 并自行备份或 `git stash`；如果确认丢弃这些代码改动，Windows 可运行 `powershell -ExecutionPolicy Bypass -File .\update.ps1 -Force`，Linux / macOS 可运行 `bash ./update.sh --force`（或 `-f`）。
 
 - **Q2：启动后看到的还是旧版官方 WebUI，没有 Iris 主题？**
   浏览器强刷缓存（`Ctrl + F5` / `Cmd + Shift + R`），并确认已运行过 `update.ps1` 或 `update.sh`（该脚本会把 `astrbot/dashboard/dist/` 同步至 `data/dist/`，防止旧缓存遮蔽）。
@@ -155,8 +163,8 @@ bash ./update.sh
 - **Q4：需要运行 `pnpm install` 或安装 Node.js 吗？**
   普通用户和朋友**完全不需要**。只有想自己修改 `dashboard/` 或 `companion-ui/` 源码的开发者才需要 Node.js 24+ 与 pnpm 10+。
 
-- **Q5：更新时忘记先停止 AstrBot 怎么办？**
-  在 Windows 上正在运行的进程可能锁定文件导致同步失败。请先通过 AstrBot Launcher 完整停止实例，再重新执行更新脚本。
+- **Q5：更新时忘记先停止 AstrBot 怎么办？使用 `-Rollback` / `--rollback` 有什么前提？**
+  `update.ps1` 与 `update.sh` 均已内置活跃进程检测：若发现本目录仍有运行中的 AstrBot/Python 进程，会自动安全中止而不会半途改写文件。不过仍建议先在 AstrBot Launcher 中手动停止实例（以确保数据库与状态优雅落盘，且避免受限环境下无法枚举进程）。另外，`-Rollback` / `--rollback` 依赖 `.iris-last-good-rev` 中记录的旧提交仍保留在本地 Git 对象库中——若仓库以 `--depth=1` 浅克隆或经 `--force` / Git GC 清理导致旧提交不在本地，回滚将无法直接恢复，此时请先抓取历史或重新克隆对应提交。
 
 </details>
 

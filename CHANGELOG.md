@@ -6,7 +6,7 @@
 
 ---
 
-## [Iris 定制演进 · 未发布（`main` / `release`）]
+## [Iris 滚动发布演进（`main` → `release` / `latest`）]
 
 ### 2026-12-25 · 公开仓门面清理、隐私脱敏与 AGPL-3.0 合规闭环
 
@@ -33,7 +33,7 @@
 
 - **Iris 记忆与伴侣内核（`astrbot/core/companion/`）**
   - 引入长期记忆、权威引用溯源（`memory_references.py`）、增量生活快照（`soul/living_snapshot.py`）、记忆回响与睡眠整理（`soul/memory_echoes.py`、`soul/sleep_memory.py`）。
-  - 引入动态情绪（`affect.py`）、共享书桌谱系（`desk_lineage.py`）与潜意识 MRI 接口（`desk_mri_api.py`）。
+  - 引入动态情绪（`affect.py`）与共享书桌谱系（`desk_lineage.py`）；在内置插件 `data/plugins/astrbot_plugin_cat_companion/` 中提供书桌胶囊（`desk_capsules.py`）与潜意识 MRI 接口（`desk_mri_api.py`）。
   - 提供可选 C/C++ 加速模块（`_vector_math.c`、`_iris_vector.cpp`、`_iris_recall.cpp`，通过 `scripts/build_companion_vector_math.py` 手动编译）；未编译或加载失败时自动降级为纯 Python 实现。
 - **双前端与统一设计令牌**
   - 新增 `design/tokens.json` 与 `design/sync-tokens.mjs`，统一 Titanium & Obsidian 深/浅主题令牌。

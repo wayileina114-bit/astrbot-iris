@@ -25,11 +25,12 @@ permissions:
 
 concurrency:
   group: release-dist-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout main
         uses: actions/checkout@v7.0.1
@@ -84,9 +85,10 @@ jobs:
           mkdir -p astrbot/dashboard
           cp -R dashboard/dist astrbot/dashboard/dist
           mkdir -p /tmp/iris-release-pkg
-          rm -rf /tmp/iris-release-pkg/dist
+          rm -rf /tmp/iris-release-pkg/dist /tmp/astrbot-iris-webui-dist.zip /tmp/astrbot-iris-webui-dist.zip.sha256
           cp -R dashboard/dist /tmp/iris-release-pkg/dist
           (cd /tmp/iris-release-pkg && zip -qr /tmp/astrbot-iris-webui-dist.zip dist)
+          (cd /tmp && sha256sum astrbot-iris-webui-dist.zip > astrbot-iris-webui-dist.zip.sha256)
 
       - name: Publish linear prebuilt release branch
         id: publish
@@ -97,8 +99,14 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add -A
-          git add -f astrbot/dashboard/dist
+          git add -A -- data/plugins/astrbot_plugin_cat_companion/views
+          git add -f -- astrbot/dashboard/dist
+          UNEXPECTED="$(git status --porcelain --untracked-files=normal -- . ':!data/plugins/astrbot_plugin_cat_companion/views' ':!astrbot/dashboard/dist')"
+          if [ -n "$UNEXPECTED" ]; then
+            echo "Unexpected working tree changes outside release artifact paths:" >&2
+            printf '%s\n' "$UNEXPECTED" >&2
+            exit 1
+          fi
           TREE_SHA="$(git write-tree)"
           COMMIT_MSG="chore(release): prebuilt Iris bundle from main@${SHORT_SHA} (v${CORE_VER})"
 
@@ -147,8 +155,8 @@ jobs:
 
           NOTES="$(printf 'Automated prebuilt Iris WebUI & release branch sync from `main@%s` (Core `v%s`).\n\n### Changes in this build\n%s\n\nRecommended update: run `更新Iris.bat` / `update.ps1` (Windows) or `update.sh` (Linux/macOS) on the `release` branch.' "${SHORT_SHA}" "${CORE_VER}" "${CHANGES}")"
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest /tmp/astrbot-iris-webui-dist.zip --clobber
+            gh release upload latest /tmp/astrbot-iris-webui-dist.zip /tmp/astrbot-iris-webui-dist.zip.sha256 --clobber
             gh release edit latest --target release --title "AstrBot-Iris Latest (v${CORE_VER})" --notes "$NOTES"
           else
-            gh release create latest /tmp/astrbot-iris-webui-dist.zip --target release --title "AstrBot-Iris Latest (v${CORE_VER})" --notes "$NOTES"
+            gh release create latest /tmp/astrbot-iris-webui-dist.zip /tmp/astrbot-iris-webui-dist.zip.sha256 --target release --title "AstrBot-Iris Latest (v${CORE_VER})" --notes "$NOTES"
           fi
