@@ -9,10 +9,25 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, tzinfo
 from enum import StrEnum
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .store import SoulStateStore
+
+
+def _resolve_tz(tz: tzinfo | str | None) -> tzinfo | None:
+    if isinstance(tz, tzinfo):
+        return tz
+    if isinstance(tz, str):
+        name = tz.strip()
+        if not name:
+            return None
+        try:
+            return ZoneInfo(name)
+        except (ValueError, ZoneInfoNotFoundError):
+            return None
+    return None
 
 _DEFAULT_TAU = {
     "warmth": 2 * 3600.0,
@@ -125,11 +140,18 @@ _SKY_PHASES = (
 )
 
 
-def get_sky_phase(now_ts: float | None = None, *, local_hour: int | None = None) -> dict:
-    """Describe the time of day, defaulting to the host's local timezone."""
+def get_sky_phase(
+    now_ts: float | None = None,
+    *,
+    local_hour: int | None = None,
+    tz: tzinfo | str | None = None,
+) -> dict:
+    """Describe the time of day using the supplied timezone or host local time."""
     hour = local_hour
     if hour is None:
-        hour = datetime.fromtimestamp(time.time() if now_ts is None else now_ts).hour
+        ts = time.time() if now_ts is None else now_ts
+        resolved = _resolve_tz(tz)
+        hour = datetime.fromtimestamp(ts, resolved).hour
     phase, label = next((phase, label) for end, phase, label in _SKY_PHASES if hour < end)
     return {"phase": phase, "label": label, "hour": hour}
 
@@ -227,10 +249,15 @@ def format_activity_age(started_at_ts: float | None, now_ts: float) -> str | Non
     return f"约 {math.floor(elapsed / 300) * 5} 分钟"
 
 
-def describe_cat_posture(vector: MoodVector | Mapping, now_ts: float | None = None) -> dict:
+def describe_cat_posture(
+    vector: MoodVector | Mapping,
+    now_ts: float | None = None,
+    *,
+    tz: tzinfo | str | None = None,
+) -> dict:
     """Translate a mood snapshot into a short, display-ready posture."""
     vec = vector if isinstance(vector, MoodVector) else MoodVector.from_dict(vector)
-    sky = get_sky_phase(now_ts)
+    sky = get_sky_phase(now_ts, tz=tz)
     if vec.energy < 0.30:
         posture = ("curled_up", "蜷成一团", "放松", "绕在身边", "眯着眼，想安静靠一会儿。")
     elif vec.owner_fatigue_est >= 0.50:
@@ -387,6 +414,7 @@ class MoodPhysicsEngine:
         message_text: str,
         now_ts: float | None = None,
         event_id: str | None = None,
+        tz: tzinfo | str | None = None,
     ) -> dict:
         if not persona_id:
             raise ValueError("persona_id is required")
@@ -395,19 +423,23 @@ class MoodPhysicsEngine:
         if callable(updater):
             return await updater(
                 persona_id,
-                lambda previous: self._owner_message_state(previous, message_text, now),
+                lambda previous: self._owner_message_state(previous, message_text, now, tz=tz),
                 **(
                     {"vitality_event": (event_id, "desk_note", now)} if event_id else {}
                 ),
             )
         previous = await self.store.get_mood_state(persona_id)
-        updated = self._owner_message_state(previous, message_text, now)
+        updated = self._owner_message_state(previous, message_text, now, tz=tz)
         updated["persona_id"] = persona_id
         return await self.store.save_mood_state(updated)
 
     @staticmethod
     def _owner_message_state(
-        previous: dict | None, message_text: str, now: float
+        previous: dict | None,
+        message_text: str,
+        now: float,
+        *,
+        tz: tzinfo | str | None = None,
     ) -> dict:
         vector = MoodVector.from_dict(previous)
         last_owner = _finite_number(vector.last_owner_msg_ts) or 0.0
@@ -422,7 +454,7 @@ class MoodPhysicsEngine:
             vector = MoodVector.from_dict(previous)
 
         deltas = classify_owner_affect(message_text)
-        if get_sky_phase(now)["phase"] == "midnight":
+        if get_sky_phase(now, tz=tz)["phase"] == "midnight":
             deltas["owner_fatigue_est"] = deltas.get("owner_fatigue_est", 0.0) + 0.04
             deltas["warmth"] = deltas.get("warmth", 0.0) + 0.015
         gap_seconds = now - last_owner
@@ -481,6 +513,7 @@ class MoodPhysicsEngine:
         message: str,
         now_ts: float | None = None,
         include_owner_private: bool = True,
+        tz: tzinfo | str | None = None,
     ) -> dict:
         """Compute entirely in memory from a read-only snapshot."""
         now = time.time() if now_ts is None else now_ts
@@ -498,7 +531,7 @@ class MoodPhysicsEngine:
         base = MoodVector.from_dict(current)
         if include_owner_private:
             predicted = MoodVector.from_dict(
-                self._owner_message_state(current, message, now)
+                self._owner_message_state(current, message, now, tz=tz)
             )
         else:
             # Preserve the public simulator's synthetic preview on the default vector.

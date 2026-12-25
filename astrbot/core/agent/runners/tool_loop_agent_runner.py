@@ -69,6 +69,16 @@ from astrbot.core.provider.modalities import (
     sanitize_contexts_by_modalities,
 )
 from astrbot.core.provider.provider import Provider
+from astrbot.core.provider.rate_limit_registry import (
+    DEFAULT_COOLDOWN_S,
+    MAX_COOLDOWN_S,
+    MIN_COOLDOWN_S,
+    extract_retry_after_from_text,
+    extract_retry_after_seconds,
+    get_rate_limit_registry,
+    is_rate_limit_exception,
+    is_rate_limit_text,
+)
 from astrbot.core.source_native_media import media_rejected
 from astrbot.core.utils.async_generator import iterate_in_task
 
@@ -171,10 +181,11 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
     EMPTY_OUTPUT_RETRY_ATTEMPTS = 3
     EMPTY_OUTPUT_RETRY_WAIT_MIN_S = 1
     EMPTY_OUTPUT_RETRY_WAIT_MAX_S = 4
-    RATE_LIMIT_COOLDOWN_DEFAULT_S = 300.0
-    RATE_LIMIT_COOLDOWN_MIN_S = 30.0
-    RATE_LIMIT_COOLDOWN_MAX_S = 600.0
-    _provider_rate_limit_until: dict[str, float] = {}
+    RATE_LIMIT_COOLDOWN_DEFAULT_S = DEFAULT_COOLDOWN_S
+    RATE_LIMIT_COOLDOWN_MIN_S = MIN_COOLDOWN_S
+    RATE_LIMIT_COOLDOWN_MAX_S = MAX_COOLDOWN_S
+    _rate_limit_registry = get_rate_limit_registry()
+    _provider_rate_limit_until: dict[str, float] = _rate_limit_registry._until
     REPLY_ENVELOPE_ANCHOR_TEXT = (
         '\nRespond with the required [Reply channel] JSON object starting with '
         '{"choice":...}.'
@@ -1520,58 +1531,60 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
 
     @classmethod
     def _is_rate_limit_exception(cls, exc: BaseException) -> bool:
-        status_code = getattr(exc, "status_code", None) or getattr(
-            getattr(exc, "response", None), "status_code", None
-        )
-        return status_code == 429 or type(exc).__name__ == "RateLimitError"
+        return is_rate_limit_exception(exc)
+
+    @staticmethod
+    def _is_rate_limit_response(resp: LLMResponse) -> bool:
+        if resp.role != "err":
+            return False
+        if (resp.finish_reason or "").lower() == "rate_limited":
+            return True
+        if is_rate_limit_text(resp.completion_text):
+            return True
+        raw = getattr(resp, "raw_completion", None)
+        if raw is not None:
+            for attr in ("status_code", "status", "code"):
+                code = getattr(raw, attr, None)
+                if code == 429 and not isinstance(code, bool):
+                    return True
+            if isinstance(raw, dict):
+                err = raw.get("error")
+                if raw.get("status_code") == 429 or raw.get("code") == 429:
+                    return True
+                if isinstance(err, dict) and (
+                    err.get("code") == 429
+                    or str(err.get("status") or "").upper() == "RESOURCE_EXHAUSTED"
+                    or is_rate_limit_text(str(err.get("message") or ""))
+                ):
+                    return True
+        return False
 
     @classmethod
     def _extract_retry_after_seconds(cls, exc: BaseException) -> float | None:
-        headers = getattr(getattr(exc, "response", None), "headers", None)
-        if not callable(getattr(headers, "get", None)):
-            return None
-        raw = headers.get("retry-after") or headers.get("Retry-After")
-        if raw is None:
-            return None
-        text = str(raw).strip()
-        if not text:
-            return None
-        seconds: float | None = None
-        try:
-            seconds = float(text)
-        except ValueError:
-            try:
-                dt = parsedate_to_datetime(text)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                seconds = (dt - datetime.now(timezone.utc)).total_seconds()
-            except (TypeError, ValueError, OverflowError):
-                return None
-        if not math.isfinite(seconds) or seconds <= 0:
-            return None
-        return max(
-            cls.RATE_LIMIT_COOLDOWN_MIN_S,
-            min(cls.RATE_LIMIT_COOLDOWN_MAX_S, seconds),
-        )
+        return extract_retry_after_seconds(exc)
 
     @classmethod
-    def _mark_provider_rate_limited(cls, provider_id: str, exc: BaseException) -> float:
-        if not provider_id or provider_id == "<unknown>":
-            return 0.0
-        duration = (
-            cls._extract_retry_after_seconds(exc) or cls.RATE_LIMIT_COOLDOWN_DEFAULT_S
+    def _mark_provider_rate_limited(
+        cls,
+        provider_id: str,
+        exc: BaseException | None = None,
+        *,
+        cooldown_s: float | None = None,
+    ) -> float:
+        return cls._rate_limit_registry.mark_rate_limited(
+            provider_id,
+            cooldown_s=cooldown_s,
+            exc=exc,
+            now=time.monotonic(),
         )
-        cls._provider_rate_limit_until[provider_id] = time.monotonic() + duration
-        return duration
 
     @classmethod
     def _clear_provider_rate_limit(cls, provider_id: str) -> None:
-        if provider_id:
-            cls._provider_rate_limit_until.pop(provider_id, None)
+        cls._rate_limit_registry.clear(provider_id)
 
     @classmethod
     def _clear_all_rate_limit_cooldowns(cls) -> None:
-        cls._provider_rate_limit_until.clear()
+        cls._rate_limit_registry.clear(None)
 
     @classmethod
     def _order_candidates_for_rate_limit(
@@ -1580,28 +1593,27 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         if len(candidates) <= 1:
             return candidates, 0.0
         now = time.monotonic()
-        expired = [
-            pid for pid, until in cls._provider_rate_limit_until.items() if until <= now
-        ]
-        for pid in expired:
-            cls._provider_rate_limit_until.pop(pid, None)
         ready: list[Provider] = []
-        cooled: list[Provider] = []
-        for candidate in candidates:
+        cooled: list[tuple[float, int, Provider]] = []
+        for idx, candidate in enumerate(candidates):
             cid = str(candidate.provider_config.get("id", "") or "")
-            if cid and cls._provider_rate_limit_until.get(cid, 0.0) > now:
-                cooled.append(candidate)
+            until = cls._rate_limit_registry.cooldown_until(cid, now=now) if cid else 0.0
+            if until > now:
+                cooled.append((until, idx, candidate))
             else:
                 ready.append(candidate)
-        if ready and cooled:
-            primary_id = str(candidates[0].provider_config.get("id", "") or "")
-            primary_remaining = (
-                max(0.0, cls._provider_rate_limit_until.get(primary_id, 0.0) - now)
-                if candidates[0] in cooled
-                else 0.0
-            )
-            return [*ready, *cooled], primary_remaining
-        return candidates, 0.0
+        if not cooled:
+            return candidates, 0.0
+        primary_id = str(candidates[0].provider_config.get("id", "") or "")
+        primary_remaining = (
+            cls._rate_limit_registry.cooldown_remaining(primary_id, now=now)
+            if primary_id
+            else 0.0
+        )
+        cooled_sorted = [item[2] for item in sorted(cooled, key=lambda x: (x[0], x[1]))]
+        if ready:
+            return [*ready, *cooled_sorted], primary_remaining
+        return cooled_sorted, primary_remaining
 
     async def _rebind_provider_override_for_candidate(
         self,
@@ -1917,6 +1929,17 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                         # Terminal transport and content outcomes must not replay.
                                         yield resp
                                         return
+                                    if (
+                                        resp.role == "err"
+                                        and not has_stream_output
+                                        and self._is_rate_limit_response(resp)
+                                    ):
+                                        self._mark_provider_rate_limited(
+                                            candidate_id,
+                                            cooldown_s=extract_retry_after_from_text(
+                                                resp.completion_text
+                                            ),
+                                        )
                                     if (
                                         resp.role == "err"
                                         and not has_stream_output

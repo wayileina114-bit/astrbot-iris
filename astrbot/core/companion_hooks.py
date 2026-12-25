@@ -233,6 +233,50 @@ async def _share_reply_accepted(event, reply_text):
     return event.get_extra("_host_conversation_reply_accepted") is True
 
 
+class _MonotonicOwnerLivingCache(OwnerLivingSnapshotCache):
+    """OwnerLivingSnapshotCache with monotonic timestamp-guarded mood patching."""
+
+    def patch_mood(
+        self,
+        scope: OwnerScope,
+        updated: Mapping,
+        *,
+        updated_at_ts: float | None = None,
+    ) -> bool:
+        """Apply a mood update only when it is not older than the cached snapshot."""
+        if not isinstance(updated, Mapping):
+            return False
+        state = self._states.get(scope)
+        if state is None or state.snapshot is None:
+            return False
+        candidate_raw = (
+            updated_at_ts
+            if updated_at_ts is not None
+            else (updated.get("last_updated_ts") or updated.get("updated_at_ts"))
+        )
+        candidate_ts: float | None = None
+        if isinstance(candidate_raw, (int, float)) and not isinstance(candidate_raw, bool):
+            val = float(candidate_raw)
+            if val == val and abs(val) != float("inf") and val > 0:
+                candidate_ts = val
+        current_ts = float(state.snapshot.updated_at_ts or 0.0)
+        current_mood = state.snapshot.private_mood
+        if current_mood is not None:
+            current_mood_ts = float(getattr(current_mood, "last_updated_ts", 0.0) or 0.0)
+            if current_mood_ts > current_ts:
+                current_ts = current_mood_ts
+        if candidate_ts is not None and candidate_ts < current_ts:
+            return False
+        next_ts = max(current_ts, candidate_ts) if candidate_ts is not None else current_ts
+        state.snapshot = replace(
+            state.snapshot,
+            mood_mode=updated.get("restraint_mode"),
+            private_mood=MoodVector.from_dict(updated),
+            updated_at_ts=next_ts,
+        )
+        return True
+
+
 class CompanionHooks:
     """Own one response filter and finite local writes under host plugin lifecycle."""
 
@@ -241,7 +285,8 @@ class CompanionHooks:
         self.tasks = set()
         self.events = weakref.WeakSet()
         self.active = True
-        self.owner_living_cache = OwnerLivingSnapshotCache()
+        self.owner_living_cache = _MonotonicOwnerLivingCache()
+        self._warned_non_aiocqhttp_private_platforms: set[str] = set()
         self.desk_sources = DeskSources(context)
         policies = getattr(getattr(context, "sources", None), "external_source_policies", None)
         if isinstance(policies, dict):
@@ -996,15 +1041,14 @@ class CompanionHooks:
         try:
             soul = getattr(self.context, "companion_soul", None)
             if soul is not None:
-                updated = await soul.mood.on_owner_message(persona_id=persona_id, message_text=message_text)
+                kwargs = {"persona_id": persona_id, "message_text": message_text}
+                if local_zone is not None:
+                    kwargs["tz"] = local_zone
+                updated = await soul.mood.on_owner_message(**kwargs)
                 if scope is not None and self.active and isinstance(updated, dict):
-                    state = getattr(self.owner_living_cache, "_states", {}).get(scope)
-                    if state is not None and state.snapshot is not None:
-                        state.snapshot = replace(
-                            state.snapshot,
-                            mood_mode=updated.get("restraint_mode"),
-                            private_mood=MoodVector.from_dict(updated),
-                        )
+                    patch = getattr(self.owner_living_cache, "patch_mood", None)
+                    if callable(patch):
+                        patch(scope, updated)
         except Exception as exc:
             logger.debug("Companion owner mood update skipped (%s)", type(exc).__name__)
 
@@ -2157,7 +2201,12 @@ class CompanionHooks:
                 )
 
         zone = self.context.get_config(event.unified_msg_origin).get("timezone")
-        local_zone = ZoneInfo(zone) if zone else None
+        local_zone = None
+        if isinstance(zone, str) and zone.strip():
+            try:
+                local_zone = ZoneInfo(zone.strip())
+            except Exception:
+                local_zone = None
         today = datetime.now(local_zone).date().isoformat()
         platform = getattr(self.context, "platform_state", None)
         retained = getattr(self.context, "companion_retained_state", None)
@@ -2621,6 +2670,17 @@ class CompanionHooks:
             "participants": participants,
         }
         private_dialogue = conversational_turn and not event.get_group_id()
+        if private_dialogue:
+            platform_name = event.get_platform_name()
+            if platform_name != "aiocqhttp":
+                key = str(platform_name or "<unknown>")
+                if key not in self._warned_non_aiocqhttp_private_platforms:
+                    self._warned_non_aiocqhttp_private_platforms.add(key)
+                    logger.warning(
+                        "Companion private chat on non-aiocqhttp platform %s: "
+                        "OneBot-specific private turn cues and burst coalescing are disabled.",
+                        key,
+                    )
         if conversational_turn:
             current = next(
                 (

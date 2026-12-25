@@ -26,8 +26,72 @@ from .retained_vectors import parse_retained_vector_lookup, retained_memory_vect
 from .settings import capability_enabled, configured_flag, memory_scope_enabled
 from .vector_codec import decode_vector
 
+try:
+    from astrbot.core.provider.rate_limit_registry import (
+        get_rate_limit_registry,
+        is_rate_limit_exception,
+    )
+except ImportError:
+
+    class _NoopRateLimitRegistry:
+        def mark_rate_limited(
+            self, provider_id, cooldown_s=None, retry_after_s=None, exc=None
+        ) -> float:
+            return 0.0
+
+        def is_cooling_down(self, provider_id) -> bool:
+            return False
+
+        def cooldown_remaining(self, provider_id) -> float:
+            return 0.0
+
+        def cooldown_until(self, provider_id) -> float:
+            return 0.0
+
+        def earliest_ready_provider(self, provider_ids):
+            return provider_ids[0] if provider_ids else None
+
+        def clear(self, provider_id=None) -> None:
+            return None
+
+    _NOOP_RATE_LIMIT_REGISTRY = _NoopRateLimitRegistry()
+
+    def get_rate_limit_registry():
+        return _NOOP_RATE_LIMIT_REGISTRY
+
+    def is_rate_limit_exception(exc) -> bool:
+        if exc is None:
+            return False
+        seen = set()
+        current = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            for attr in ("status_code", "status", "code"):
+                if getattr(current, attr, None) == 429:
+                    return True
+            response = getattr(current, "response", None)
+            if response is not None and getattr(response, "status_code", None) == 429:
+                return True
+            name = type(current).__name__.lower()
+            message = str(current).lower()
+            if (
+                "ratelimit" in name
+                or "resourceexhausted" in name
+                or "429" in message
+                or "rate limit" in message
+                or "resource_exhausted" in message
+            ):
+                return True
+            current = getattr(current, "__cause__", None) or getattr(
+                current, "__context__", None
+            )
+        return False
+
+
 _TEXT_HASH_CACHE_MAX_ENTRIES = 4096
 _TEXT_HASH_CACHE_MAX_BYTES = 16 * 1024 * 1024
+MAX_VECTOR_AUTO_RETRIES = 2
+_VECTOR_RETRY_BACKOFF_SECONDS = (30.0, 120.0)
 
 
 def _sqlite_commit_stamp(database) -> tuple | None:
@@ -192,10 +256,11 @@ def _authority_stamp_matches(database, before: tuple | None) -> bool:
 class MemoryVectorIndex:
     """Publish only complete vectors for current authorized memory revisions."""
 
-    def __init__(self, context, vectors, *, configuration=None):
+    def __init__(self, context, vectors, *, configuration=None, clock=time.time):
         self.context, self.vectors = context, vectors
         self.authority = context.companion
         self.database = self.authority.database
+        self._clock = clock
         configuration = (
             configuration
             if configuration is not None
@@ -223,9 +288,63 @@ class MemoryVectorIndex:
         self._vector_cache_bytes = 0
         self._text_hash_cache = OrderedDict()
         self._text_hash_cache_bytes = 0
+        self._retry_state: dict[tuple[str, str], dict] = {}
         self._retained_vector_lookup = lru_cache(maxsize=1)(
             parse_retained_vector_lookup
         )
+
+    def _record_retryable_failure(
+        self, domain: str, job_id: str, *, now: float | None = None
+    ) -> None:
+        ts = self._clock() if now is None else now
+        key = (domain, job_id)
+        entry = self._retry_state.get(key)
+        if entry is None:
+            self._retry_state[key] = {
+                "retries_used": 0,
+                "next_retry_at": ts + _VECTOR_RETRY_BACKOFF_SECONDS[0],
+                "exhausted": False,
+            }
+            return
+        used = int(entry.get("retries_used", 0))
+        if used >= MAX_VECTOR_AUTO_RETRIES:
+            entry["next_retry_at"] = None
+            entry["exhausted"] = True
+            return
+        backoff = _VECTOR_RETRY_BACKOFF_SECONDS[
+            min(used, len(_VECTOR_RETRY_BACKOFF_SECONDS) - 1)
+        ]
+        entry["next_retry_at"] = ts + backoff
+        entry["exhausted"] = False
+
+    def _can_auto_retry(
+        self, domain: str, job_id: str, *, now: float | None = None
+    ) -> bool:
+        ts = self._clock() if now is None else now
+        entry = self._retry_state.get((domain, job_id))
+        if entry is None or entry.get("exhausted"):
+            return False
+        if int(entry.get("retries_used", 0)) >= MAX_VECTOR_AUTO_RETRIES:
+            entry["next_retry_at"] = None
+            entry["exhausted"] = True
+            return False
+        next_at = entry.get("next_retry_at")
+        return next_at is not None and ts >= float(next_at)
+
+    def _consume_auto_retry(self, domain: str, job_id: str) -> None:
+        entry = self._retry_state.get((domain, job_id))
+        if entry is not None:
+            entry["retries_used"] = int(entry.get("retries_used", 0)) + 1
+            entry["next_retry_at"] = None
+
+    def reset_retry_state(self, domain: str, job_id: str) -> None:
+        """Clear bounded retry counters after an explicit operator reset."""
+        self._retry_state.pop((domain, job_id), None)
+
+    def retry_exhausted(self, domain: str, job_id: str) -> bool:
+        """Return True when automatic retries are exhausted for this vector job."""
+        entry = self._retry_state.get((domain, job_id))
+        return bool(entry and entry.get("exhausted"))
 
     async def _records(
         self, session, event, kind, *, entry_id=None, all_records_out=None
@@ -493,10 +612,11 @@ class MemoryVectorIndex:
             if not wanted:
                 return []
             dim = route[0].get_dim() or 0
+            now = self._clock()
             statement = select(CompanionVectorJob).where(
                 CompanionVectorJob.configuration_hash == route[1],
                 CompanionVectorJob.domain.in_(domains),
-                CompanionVectorJob.state.in_(("complete", "requested")),
+                CompanionVectorJob.state.in_(("complete", "requested", "unknown")),
             )
             # Keep the query below SQLite's legacy host parameter ceiling.
             if len(wanted) <= 220:
@@ -517,6 +637,10 @@ class MemoryVectorIndex:
                 key = (job.domain, job.memory_id, job.memory_revision, job.text_hash)
                 if key in wanted and (
                     job.state == "requested"
+                    or (
+                        job.state == "unknown"
+                        and not self._can_auto_retry(job.domain, job.identity, now=now)
+                    )
                     or self._current_values(job.domain, job, dim) is not None
                 ):
                     del wanted[key]
@@ -594,6 +718,8 @@ class MemoryVectorIndex:
             if route is None:
                 return {"state": "disabled"}
             provider, fingerprint, _timeout = route
+            provider_id = str(provider.provider_config.get("id") or "")
+            registry = get_rate_limit_registry()
             dim = provider.get_dim() or 0
             domain = self.authority.domain(event)
             prepared = (
@@ -634,12 +760,42 @@ class MemoryVectorIndex:
                     ).encode()
                 ).hexdigest()
                 previous = await session.get(CompanionVectorJob, (domain, job_id))
+                now = self._clock()
                 if previous is not None:
                     if previous.state == "requested":
                         return {"state": previous.state}
                     if self._valid_complete_values(previous, dim=dim) is not None:
                         return {"state": "complete"}
-                now = time.time()
+                    if previous.state == "not_submitted":
+                        self.reset_retry_state(domain, job_id)
+                    elif previous.state == "unknown":
+                        if not self._can_auto_retry(domain, job_id, now=now):
+                            return {
+                                "state": "unknown",
+                                "retry_exhausted": (
+                                    self.retry_exhausted(domain, job_id)
+                                    or (domain, job_id) not in self._retry_state
+                                ),
+                            }
+                        if provider_id and registry.is_cooling_down(provider_id):
+                            return {
+                                "state": "rate_limited",
+                                "cooldown_remaining_s": registry.cooldown_remaining(
+                                    provider_id
+                                ),
+                            }
+                        self._consume_auto_retry(domain, job_id)
+                if (
+                    (previous is None or previous.state != "unknown")
+                    and provider_id
+                    and registry.is_cooling_down(provider_id)
+                ):
+                    return {
+                        "state": "rate_limited",
+                        "cooldown_remaining_s": registry.cooldown_remaining(
+                            provider_id
+                        ),
+                    }
                 if previous is not None:
                     previous.memory_id = identity
                     previous.memory_revision = memory_revision
@@ -765,36 +921,50 @@ class MemoryVectorIndex:
                     configuration = getattr(
                         self.context, "companion_configuration", {}
                     ).get("memory", {})
-                    if kind == "note":
-                        valid = serialized_values is not None
-                    else:
+                    if kind == "memory":
                         valid = valid and await memory_scope_enabled(
                             session, event, configuration, "recall"
                         )
                     job.state = "complete" if valid else "stale"
                     job.values = serialized_values if valid else None
-                    job.updated_at = time.time()
+                    job.updated_at = self._clock()
                     await session.commit()
+                    if valid:
+                        self.reset_retry_state(domain, job_id)
                     return {"state": job.state}
             except BaseException as exc:
+                rate_limited = not isinstance(
+                    exc, asyncio.CancelledError
+                ) and is_rate_limit_exception(exc)
+                if rate_limited and provider_id:
+                    registry.mark_rate_limited(provider_id, exc=exc)
+                terminal_state = "not_submitted" if rate_limited else "unknown"
 
-                async def _mark_unknown():
+                async def _mark_outcome():
                     async with self.database.get_db() as session:
                         await session.execute(text("BEGIN IMMEDIATE"))
                         job = await session.get(CompanionVectorJob, (domain, job_id))
                         if job is not None and job.state == "requested":
-                            job.state, job.updated_at = "unknown", time.time()
+                            job.state, job.updated_at = terminal_state, self._clock()
                             await session.commit()
 
                 try:
-                    await asyncio.shield(_mark_unknown())
+                    await asyncio.shield(_mark_outcome())
                 except Exception as cleanup_exc:
                     logger.warning(
-                        "Memory embedding unknown-state cleanup failed (%s)",
+                        "Memory embedding %s-state cleanup failed (%s)",
+                        terminal_state,
                         type(cleanup_exc).__name__,
                     )
                 if isinstance(exc, asyncio.CancelledError):
                     raise
+                if rate_limited:
+                    logger.warning(
+                        "Memory embedding deferred by provider 429 (%s)",
+                        type(exc).__name__,
+                    )
+                    return {"state": "rate_limited"}
+                self._record_retryable_failure(domain, job_id)
                 logger.warning(
                     "Memory embedding outcome unknown (%s)", type(exc).__name__
                 )

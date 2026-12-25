@@ -6,6 +6,7 @@ from pathlib import Path
 
 from astrbot.core.companion.settings import configured_flag
 from astrbot.core.provider.entities import ProviderType
+from astrbot.core.provider.rate_limit_registry import get_rate_limit_registry
 
 _PLUGIN = "astrbot_plugin_cat_companion"
 _GROUPS = {
@@ -125,6 +126,7 @@ def _assignments(values, schema, *, companion, path=(), slot=""):
 async def read_model_routes(context, companion_config):
     """Project only provider IDs, model names, and declared assignments."""
     manager = context.provider_manager
+    cooldown_registry = get_rate_limit_registry()
     providers = {}
     for config in getattr(manager, "providers_config", ()):
         if not isinstance(config, Mapping) or not (identity := _name(config.get("id"))):
@@ -134,6 +136,9 @@ async def read_model_routes(context, companion_config):
             "model": _name(config.get("model")),
             "adapter": _name(config.get("type")),
             "state": "unloaded" if config.get("enable", True) else "disabled",
+            "cooldown_remaining_s": round(
+                cooldown_registry.cooldown_remaining(identity), 1
+            ),
         }
     for identity, provider in getattr(manager, "inst_map", {}).items():
         clean_id = _name(identity)
@@ -145,6 +150,9 @@ async def read_model_routes(context, companion_config):
             "model": _name(provider.get_model()) or _name(config.get("model")),
             "adapter": _name(config.get("type")),
             "state": "loaded",
+            "cooldown_remaining_s": round(
+                cooldown_registry.cooldown_remaining(clean_id), 1
+            ),
         }
     defaults = []
     for kind, label in (
