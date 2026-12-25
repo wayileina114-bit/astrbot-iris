@@ -1,31 +1,48 @@
 name: "🎉 Feature Request"
 title: "[Feature] "
-description: Submit a new feature idea or suggestion.
+description: Propose a new feature or UX improvement for AstrBot-Iris.
 labels: ["enhancement"]
 body:
   - type: textarea
     attributes:
       label: Feature Description
-      placeholder: Describe in detail the feature you would like to add.
+      placeholder: Describe the feature or improvement you would like to see in AstrBot-Iris.
+    validations:
+      required: true
 
   - type: textarea
     attributes:
       label: Use Case
-      placeholder: Describe the use case for your suggested feature.
+      placeholder: Describe the companion, UI, or maintenance workflow this would improve.
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: Affected Area
+      options:
+        - "Companion Core (astrbot/core/companion)"
+        - "Companion Console / Model Routing (companion-ui)"
+        - "Dashboard Theme (dashboard / design)"
+        - "Bundled Plugins (cat_companion / qq_profile_fetcher / angel_eye)"
+        - "Updater / CI / Docs"
+        - "Other"
+    validations:
+      required: true
 
   - type: checkboxes
     attributes:
       label: Checklist
       options:
-        - label: I have searched the [Issue list](https://github.com/AstrBotDevs/AstrBot/issues) for related features and confirmed this feature idea has never been proposed.
+        - label: I have searched [AstrBot-Iris Issues](https://github.com/wayileina114-bit/astrbot-iris/issues) to confirm this is not a duplicate.
           required: true
-        - label: The feature I am suggesting is related to AstrBot itself, not to a specific plugin.
+        - label: This request targets AstrBot-Iris customizations (general framework requests may also belong in upstream [AstrBot](https://github.com/AstrBotDevs/AstrBot/issues)).
           required: true
-        - label: I have read and agree to the project's [Code of Conduct](https://github.com/AstrBotDevs/AstrBot/blob/master/CODE_OF_CONDUCT.md).
+        - label: I have read and agree to the [Code of Conduct](https://github.com/wayileina114-bit/astrbot-iris/blob/main/CODE_OF_CONDUCT.md).
           required: true
         - label: (Optional) I am willing to submit a PR to help implement this feature.
           required: false
 
   - type: markdown
     attributes:
-      value: "Thank you for sharing your valuable ideas with us!"
+      value: "Thank you for sharing your ideas with AstrBot-Iris!"

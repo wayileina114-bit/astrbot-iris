@@ -4,12 +4,25 @@
             <div style="text-align: center; max-width: 600px;">
                 <h1 class="font-weight-bold">{{ tm('hero.title') }}</h1>
                 <p class="text-subtitle-1" style="color: var(--v-theme-secondaryText);">{{ tm('hero.subtitle') }}</p>
-                <div style="margin-top: 20px; display: flex; justify-content: center;">
+                <p class="text-body-2 mt-3" style="color: var(--v-theme-secondaryText);">
+                    基于 AstrBot (AGPL-3.0) 修改 · AstrBot-Iris 对应源码
+                    <a
+                        href="https://github.com/wayileina114-bit/astrbot-iris"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style="color: rgb(var(--v-theme-primary)); text-decoration: none;"
+                    >https://github.com/wayileina114-bit/astrbot-iris</a>
+                </p>
+                <div style="margin-top: 20px; display: flex; justify-content: center; flex-wrap: wrap; gap: 12px;">
+                    <v-btn @click="open('https://github.com/wayileina114-bit/astrbot-iris')" color="primary" variant="flat" size="small"
+                        prepend-icon="mdi-source-branch">
+                        AstrBot-Iris 源码
+                    </v-btn>
                     <v-btn @click="open('https://github.com/AstrBotDevs/AstrBot')" color="primary" variant="tonal" size="small"
                         prepend-icon="mdi-star">
                         {{ tm('hero.starButton') }}
                     </v-btn>
-                    <v-btn class="ml-4" @click="open('https://github.com/AstrBotDevs/AstrBot/issues')" color="secondary" size="small"
+                    <v-btn @click="open('https://github.com/AstrBotDevs/AstrBot/issues')" color="secondary" size="small"
                         variant="tonal" prepend-icon="mdi-comment-question">
                         {{ tm('hero.issueButton') }}
                     </v-btn>
@@ -33,7 +46,7 @@ export default {
     methods: {
         useCustomizerStore,
         open(url) {
-            window.open(url, '_blank');
+            window.open(url, '_blank', 'noopener,noreferrer');
         }
     }
 }

@@ -402,17 +402,34 @@ class AstrBotDashboard:
             A tuple of the decoded payload and an error message. The payload is
             present only when the token is valid for the current request path.
         """
+        primary_error = "Token 无效"
         try:
             payload = jwt.decode(token, self._jwt_secret, algorithms=["HS256"])
         except jwt.ExpiredSignatureError:
+            primary_error = "Token 过期"
+        except jwt.InvalidTokenError:
+            primary_error = "Token 无效"
+        else:
+            if PluginPageAuth.is_asset_token(payload):
+                return None, "Token 无效"
+
+            username = payload.get("username")
+            if not isinstance(username, str) or not username.strip():
+                return None, "Token 无效"
+
+            return payload, ""
+
+        if not PluginPageAuth.is_protected_path(path):
+            return None, primary_error
+
+        try:
+            payload = PluginPageAuth.decode_asset_token(token, self._jwt_secret)
+        except jwt.ExpiredSignatureError:
             return None, "Token 过期"
         except jwt.InvalidTokenError:
-            return None, "Token 无效"
+            return None, primary_error
 
-        if PluginPageAuth.is_asset_token(payload) and not PluginPageAuth.is_scope_valid(
-            payload,
-            path,
-        ):
+        if not PluginPageAuth.is_scope_valid(payload, path):
             return None, "Token 无效"
 
         username = payload.get("username")

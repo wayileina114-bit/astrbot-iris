@@ -5,6 +5,7 @@
   const sseHandlers = new Map();
   const contextHandlers = new Set();
   const headerCommandHandlers = new Set();
+  const hostCapabilitiesHandlers = new Set();
   const isEmbedHost = (() => {
     try {
       return new URLSearchParams(window.location.search).get("embed") === "host";
@@ -262,6 +263,16 @@
       emitIrisLifecycleEvent("astrbot:host-capabilities", {
         ...hostCapabilities,
       });
+      hostCapabilitiesHandlers.forEach((handler) => {
+        try {
+          handler({ ...hostCapabilities });
+        } catch (error) {
+          console.error(
+            "AstrBotPluginPage hostCapabilities handler failed:",
+            error,
+          );
+        }
+      });
       return;
     }
 
@@ -482,6 +493,21 @@
     },
     notifyCommandPalette(open) {
       sendHostEvent("astrbot:host:commandPalette", { open: Boolean(open) });
+    },
+    forwardHostShortcut(shortcut) {
+      if (shortcut !== "commandPalette" && shortcut !== "consoleDrawer") {
+        return;
+      }
+      sendHostEvent("astrbot:host:shortcut", { shortcut });
+    },
+    onHostCapabilities(cb) {
+      if (typeof cb !== "function") {
+        return () => {};
+      }
+      hostCapabilitiesHandlers.add(cb);
+      return () => {
+        hostCapabilitiesHandlers.delete(cb);
+      };
     },
   };
 

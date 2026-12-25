@@ -8,7 +8,7 @@ Usage:
     ASTRBOT_BUILD_DASHBOARD=1 uv build
 
 When enabled, this hook:
-1. Runs `npm run build` inside the `dashboard/` directory.
+1. Runs `pnpm run build` inside the `dashboard/` directory.
 2. Copies the resulting `dashboard/dist/` tree into
    `astrbot/dashboard/dist/` so the static assets are shipped
    inside the Python wheel.
@@ -28,7 +28,7 @@ class CustomBuildHook(BuildHookInterface):
 
     def initialize(self, version: str, build_data: dict) -> None:
         # Only run when explicitly requested (e.g. during CI / release builds).
-        # This prevents `uv sync` / editable installs from triggering npm.
+        # This prevents `uv sync` / editable installs from triggering pnpm.
         if os.environ.get("ASTRBOT_BUILD_DASHBOARD", "").strip() != "1":
             return
 
@@ -45,18 +45,19 @@ class CustomBuildHook(BuildHookInterface):
             return
 
         # ── Install Node dependencies if node_modules is absent ─────────────
+        pnpm_bin = shutil.which("pnpm") or "pnpm"
         if not (dashboard_src / "node_modules").exists():
             print("[hatch_build] Installing dashboard Node dependencies...")
             subprocess.run(
-                ["npm", "install"],
+                [pnpm_bin, "install", "--frozen-lockfile"],
                 cwd=dashboard_src,
                 check=True,
             )
 
         # ── Build the Vue/Vite dashboard ──────────────────────────────────────
-        print("[hatch_build] Building Vue dashboard (npm run build)...")
+        print("[hatch_build] Building Vue dashboard (pnpm run build)...")
         subprocess.run(
-            ["npm", "run", "build"],
+            [pnpm_bin, "run", "build"],
             cwd=dashboard_src,
             check=True,
         )

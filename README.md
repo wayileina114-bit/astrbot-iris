@@ -7,7 +7,7 @@
 </picture>
 
 <p align="center">
-  <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="https://wayileina114-bit.github.io/astrbot-iris/">在线展示官网</a> · <a href="https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest">GitHub Releases</a>
+  <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./THIRD_PARTY_NOTICES.md">第三方声明</a> · <a href="https://wayileina114-bit.github.io/astrbot-iris/">在线展示官网</a> · <a href="https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest">GitHub Releases</a>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
 
 ## 核心亮点
 
-- **Iris 记忆与权威溯源引擎**（`astrbot/core/companion/`）：结合长期记忆、引用溯源（`memory_references.py`）、增量快照压缩（`soul/living_snapshot.py`）、记忆回响与睡眠整理（`soul/memory_echoes.py`、`soul/sleep_memory.py`），并附带 C++ 向量/召回辅助模块（`_iris_vector.cpp`、`_iris_recall.cpp`）。
+- **Iris 记忆与权威溯源引擎**（`astrbot/core/companion/`）：结合长期记忆、引用溯源（`memory_references.py`）、增量快照压缩（`soul/living_snapshot.py`）、记忆回响与睡眠整理（`soul/memory_echoes.py`、`soul/sleep_memory.py`），并提供可选的 C/C++ 向量与召回加速模块（`_vector_math.c`、`_iris_vector.cpp`、`_iris_recall.cpp`，需通过 [`scripts/build_companion_vector_math.py`](./scripts/build_companion_vector_math.py) 手动编译；未编译或加载失败时自动降级为纯 Python 实现）。
 - **伴侣控制台与潜意识观测**（`companion-ui/src/console/`）：围绕共享书桌（`SharedDeskView`）、潜意识 MRI（`MriView`）、星盘与主动生活（`LifeAstrolabe` / `LifeView`）、日记与思绪（`DiariesView` / `ThoughtsView`）、记忆维护与图鉴（`MemoryMaintenancePanel` / `CodexView`）构建一体化视图。
 - **独立模型分工与路由视图**（`companion-ui/src/routing/`）：通过 `RoutingApp.vue` 直观管理不同任务的模型分工与运行配置，与主机前端共享依赖、零重复安装。
 - **Titanium & Obsidian 视觉体系**（`design/tokens.json` + `dashboard/`）：深邃星夜与温润日间双主题设计令牌，贯穿管理后台、伴侣控制台与在线展示官网。
@@ -84,15 +84,22 @@ git clone -b release --single-branch https://github.com/wayileina114-bit/astrbot
 cd astrbot-iris
 ```
 
-- 如果使用 **AstrBot Launcher**：将实例的 `core` 目录替换为克隆好的 `astrbot-iris`（**保留你原有的 `data/cmd_config.json`、`data/data_v4.db`、`data/companion_soul/` 等个人数据**），然后通过 Launcher 启动即可。
-- 首次启动前建议运行一次下方对应的更新脚本，它会自动将预编译前端同步到 `data/dist/`。
+- 如果使用 **AstrBot Launcher**（或从原生 AstrBot 迁移）：
+  1. 先完整停止当前实例，并备份个人数据目录 `data/`；
+  2. 将实例的 `core` 目录替换为克隆好的 `astrbot-iris`（**完整保留原有的 `data/cmd_config.json`、`data/data_v4.db`、`data/config/`、`data/plugin_data/`、`data/companion/`、`data/companion_soul/`、`data/knowledge_base/` 等个人数据**）；
+  3. 首次启动前运行一次下方对应的更新脚本（如根目录包含 `更新Iris.bat` 也可直接双击），它会自动将预编译前端同步到 `data/dist/`；
+  4. 启动实例后在浏览器按 `Ctrl + F5`（macOS 为 `Cmd + Shift + R`）强制刷新，即可看到 Iris 主题与伴侣入口。
+- 可选 C/C++ 向量与召回加速模块默认无需编译，未编译时会自动使用纯 Python 降级路径；如需在 Windows x64 MSVC 环境下手动构建，可参考 [`scripts/build_companion_vector_math.py`](./scripts/build_companion_vector_math.py)。
 - 如只需单独覆盖 WebUI 静态包，也可前往 [GitHub Releases (`latest`)](https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest) 下载 `astrbot-iris-webui-dist.zip`。
 
 ### 2. 日常一键更新（保留你的配置和记忆数据库）
 
 **先通过 Launcher 停止 AstrBot**，然后在项目根目录运行对应脚本：
 
-**Windows（PowerShell）**：
+**Windows（双击或 PowerShell）**：
+
+- 若仓库根目录已包含 `更新Iris.bat`，直接双击即可调用 `update.ps1` 完成安全更新；
+- 也可在根目录手动执行 PowerShell 脚本：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\update.ps1
@@ -122,7 +129,11 @@ bash ./update.sh
 > **绝不覆盖的个人数据白名单**
 > - `data/cmd_config.json`（实例配置与密钥）
 > - `data/data_v4.db`（会话与记忆数据库）
+> - `data/config/`（插件与模块配置目录）
+> - `data/plugin_data/`（插件持久化数据目录）
+> - `data/companion/`（伴侣运行状态与关联数据目录）
 > - `data/companion_soul/`（伴侣灵魂与长期快照状态）
+> - `data/knowledge_base/`（本地知识库目录）
 > - 运行日志与其他自行安装的自定义插件
 
 更新完成后重新通过 AstrBot Launcher 启动即可！
@@ -175,8 +186,8 @@ COMPANION_UI_DEPLOY=1 node companion-ui/build.mjs
 
 | 插件目录 / 名称 | 类型 | 版本 | 说明 | 作者 / 上游来源 | 协议 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [`astrbot_plugin_cat_companion`](./data/plugins/astrbot_plugin_cat_companion) | 内置（自研） | `v0.1.0` | Cat Companion Core：统一伴侣状态、溯源记忆、情绪、日记、共享书桌、MRI 与模型分工视图（含预编译静态资源；支持 `aiocqhttp`，要求 AstrBot `>=4.29.0`） | AstrBot instance rebuild | AGPL-3.0 |
-| [`astrbot_plugin_qq_profile_fetcher`](./data/plugins/astrbot_plugin_qq_profile_fetcher) | 内置（自研） | `v1.0.0` | QQ 资料与高清头像获取插件，提供 `/查资料`、`/查头像` 指令及 LLM 函数工具 | Gemini | AGPL-3.0 |
+| [`astrbot_plugin_cat_companion`](./data/plugins/astrbot_plugin_cat_companion) | 内置（自研） | `v0.1.0` | Cat Companion Core：统一伴侣状态、溯源记忆、情绪、日记、共享书桌、MRI 与模型分工视图（含预编译静态资源；支持 `aiocqhttp`，要求 AstrBot `>=4.29.0`） | AstrBot-Iris | AGPL-3.0 |
+| [`astrbot_plugin_qq_profile_fetcher`](./data/plugins/astrbot_plugin_qq_profile_fetcher) | 内置（自研） | `v1.0.0` | QQ 资料与高清头像获取插件，提供 `/查资料`、`/查头像` 指令及 LLM 函数工具 | Gemini / AstrBot-Iris | AGPL-3.0 |
 | [`astrbot_plugin_angel_eye`](./data/plugins/astrbot_plugin_angel_eye) | 内置（上游） | `1.1.0` | 天使之眼：群聊聊天记录查询工具，支持按关键词和时间回看 QQ 群聊记录 | [kawayiYokami/astrbot_plugin_angel_eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye) | AGPL-3.0 |
 | `astrbot_plugin_listen_music` | **可选**（未内置） | — | 听歌插件；未直接打包进仓库，可在 AstrBot WebUI 插件市场或上游 GitHub 按需安装 | [57Darling02/astrbot_plugin_listen_music](https://github.com/57Darling02/astrbot_plugin_listen_music) | 以上游仓库为准 |
 
@@ -184,10 +195,14 @@ COMPANION_UI_DEPLOY=1 node companion-ui/build.mjs
 
 ---
 
-## 开源协议与致谢
+## 更新日志、开源协议与致谢
 
-- 本项目遵循与上游 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 相同的 **GNU Affero General Public License v3.0 (AGPL-3.0)**，详见 [LICENSE](./LICENSE)。各内置插件均保留其独立的 `LICENSE` 与原版权声明。
+- **Iris 定制演进日志**：见 [`CHANGELOG.md`](./CHANGELOG.md)（上游 AstrBot 自身变更日志保留在 [`changelogs/`](./changelogs/)）。
+- **第三方许可与致谢汇总**：见 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+- **贡献指南**：见 [`CONTRIBUTING.md`](./CONTRIBUTING.md)。
+- 本项目遵循与上游 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 相同的 **GNU Affero General Public License v3.0 (AGPL-3.0)**，详见 [LICENSE](./LICENSE)。各内置插件及 `dashboard/` 均保留其独立的 `LICENSE` 与原版权声明。
 - 衷心感谢以下上游项目与社区贡献者：
   - [AstrBotDevs/AstrBot](https://github.com/AstrBotDevs/AstrBot) — 核心多平台机器人与插件框架
+  - [CodedThemes](https://codedthemes.com/) — `dashboard/` 基础模板（MIT，详见 [`dashboard/LICENSE`](./dashboard/LICENSE)）
   - [kawayiYokami/astrbot_plugin_angel_eye](https://github.com/kawayiYokami/astrbot_plugin_angel_eye) — 天使之眼群聊记录检索插件
   - [57Darling02/astrbot_plugin_listen_music](https://github.com/57Darling02/astrbot_plugin_listen_music) — 推荐可选听歌插件

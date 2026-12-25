@@ -1,31 +1,48 @@
 name: "🎉 功能建议"
 title: "[Feature] "
-description: 向我们提交一个新的功能想法或建议。
+description: 向 AstrBot-Iris 提交新的功能想法或体验改进建议。
 labels: ["enhancement"]
 body:
   - type: textarea
     attributes:
       label: 功能描述
-      placeholder: 详细描述您希望添加的功能。
+      placeholder: 清晰描述您希望在 AstrBot-Iris 中添加或改进的功能。
+    validations:
+      required: true
 
   - type: textarea
     attributes:
       label: 使用场景
-      placeholder: 描述您建议的功能的使用场景。
+      placeholder: 描述该功能对应的实际伴侣交互、管理或运维场景。
+    validations:
+      required: true
+
+  - type: dropdown
+    attributes:
+      label: 涉及模块
+      options:
+        - "伴侣内核 (astrbot/core/companion)"
+        - "伴侣控制台 / 模型分工 (companion-ui)"
+        - "管理后台主题 (dashboard / design)"
+        - "内置插件 (cat_companion / qq_profile_fetcher / angel_eye)"
+        - "更新脚本 / CI / 文档"
+        - "其他"
+    validations:
+      required: true
 
   - type: checkboxes
     attributes:
       label: 检查清单
       options:
-        - label: 我已在 [Issue 列表](https://github.com/AstrBotDevs/AstrBot/issues)中搜索过相关功能，确认该功能想法从未被提出过。
+        - label: 我已在 [AstrBot-Iris Issues](https://github.com/wayileina114-bit/astrbot-iris/issues) 中搜索过相关建议，确认未被重复提出。
           required: true
-        - label: 我建议的功能与 AstrBot 本体相关，而非在建议某一插件的功能。
+        - label: 该建议面向 AstrBot-Iris 定制能力（若为通用框架能力，我已知悉可同步反馈至上游 [AstrBot](https://github.com/AstrBotDevs/AstrBot/issues)）。
           required: true
-        - label: 我已阅读并同意本项目的[贡献者行为准则](https://github.com/AstrBotDevs/AstrBot/blob/master/CODE_OF_CONDUCT_zh.md)。
+        - label: 我已阅读并同意本项目的[贡献者行为准则](https://github.com/wayileina114-bit/astrbot-iris/blob/main/CODE_OF_CONDUCT_zh.md)。
           required: true
-        - label: (可选)我愿意提交 PR 以帮助实现该功能。
+        - label: （可选）我愿意提交 PR 协助实现该功能。
           required: false
 
   - type: markdown
     attributes:
-      value: "感谢您向我们提交您宝贵的想法！"
+      value: "感谢您为 AstrBot-Iris 分享宝贵的想法！"

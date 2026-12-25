@@ -106,7 +106,7 @@ export default defineConfig(({ command }) => ({
   },
   build: {
     sourcemap: false,
-    chunkSizeWarningLimit: 1024 * 1024 // Set the limit to 1 MB
+    chunkSizeWarningLimit: 600
   },
   optimizeDeps: {
     exclude: ['vuetify'],

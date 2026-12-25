@@ -25,16 +25,67 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "24.13.0"
+
+      - name: Verify site assets and scripts
+        id: verify-site
+        run: |
+          set -euo pipefail
+          for js in site/app.js site/i18n.js site/optics.js site/boot.js; do
+            node --check "$js"
+          done
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from urllib.parse import unquote, urlsplit
+
+          site = pathlib.Path("site")
+          svg_files = sorted((site / "assets").glob("*.svg"))
+          if not svg_files:
+              print("No SVG files found under site/assets", file=sys.stderr)
+              sys.exit(1)
+          for svg in svg_files:
+              ET.parse(svg)
+
+          index_html = (site / "index.html").read_text(encoding="utf-8")
+          missing = []
+          for rel in ("assets/og-cover.png", "boot.js"):
+              if not (site / rel).is_file():
+                  missing.append(rel)
+
+          for match in re.finditer(r'\b(?:src|href)\s*=\s*["\']([^"\']+)["\']', index_html, flags=re.IGNORECASE):
+              ref = match.group(1).strip()
+              if not ref or ref.startswith(("#", "//", "data:", "mailto:")):
+                  continue
+              parsed = urlsplit(ref)
+              if parsed.scheme or parsed.netloc:
+                  continue
+              decoded = unquote(parsed.path).lstrip("/")
+              if decoded and not (site / decoded).is_file():
+                  missing.append(decoded)
+
+          if missing:
+              print("Missing site static assets:", ", ".join(sorted(set(missing))), file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified {len(svg_files)} SVG(s) and all local assets referenced by site/index.html.")
+          PY
+          node design/sync-tokens.mjs --check
 
       - name: Setup Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6.0.0
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5.0.1
         with:
           path: site
 
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5.0.1

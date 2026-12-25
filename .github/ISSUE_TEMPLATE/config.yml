@@ -1,14 +1,14 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Community Channels
-    url: https://docs.astrbot.app/en/community.html
-    about: Join our community, share your experience, and get support.
-  - name: 社区渠道
-    url: https://docs.astrbot.app/community.html
-    about: 加入我们的社区，与其他用户交流经验、获取支持。
-  - name: Submit Plugin
-    url: https://cloud.astrbot.app/publish
-    about: Go to the AstrBot Cloud to submit a plugin.
-  - name: 提交插件
-    url: https://cloud.astrbot.app/publish
-    about: 前往 AstrBot 市场提交插件。
+  - name: AstrBot-Iris 在线展示官网 / Live Showcase
+    url: https://wayileina114-bit.github.io/astrbot-iris/
+    about: 浏览 AstrBot-Iris 核心特性、双主题设计与交互展示。
+  - name: GitHub Releases (预编译包)
+    url: https://github.com/wayileina114-bit/astrbot-iris/releases/tag/latest
+    about: 下载最新预编译 WebUI 产物与查看发布状态。
+  - name: 上游 AstrBot 文档 / Upstream Docs
+    url: https://docs.astrbot.app/
+    about: 通用框架部署、平台接入与插件开发文档。
+  - name: 上游 AstrBot Issues / Upstream Issues
+    url: https://github.com/AstrBotDevs/AstrBot/issues
+    about: 与原生 AstrBot 框架通用能力相关的问题与建议请前往上游反馈。

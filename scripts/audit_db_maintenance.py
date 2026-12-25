@@ -11,9 +11,7 @@ import argparse
 import sqlite3
 from pathlib import Path
 
-DEFAULT_DB = Path(
-    r"D:\astrbot\launcher-data\instances\00000000-0000-0000-0000-000000000000\core\data\data_v4.db"
-)
+DEFAULT_DB = Path("data/data_v4.db")
 
 
 def _fmt_mb(num_bytes: float) -> str:

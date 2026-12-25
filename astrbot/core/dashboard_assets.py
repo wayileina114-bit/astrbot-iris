@@ -1,5 +1,7 @@
 """Dashboard asset discovery, compatibility, and package handling."""
 
+import json
+import os
 import re
 import shutil
 import tempfile
@@ -14,10 +16,34 @@ from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_p
 from astrbot.core.utils.io import download_file, ensure_dir
 from astrbot.core.utils.version_comparator import VersionComparator
 
+IRIS_WEBUI_RELEASE_URL = (
+    "https://github.com/wayileina114-bit/astrbot-iris/releases/"
+    "download/latest/astrbot-iris-webui-dist.zip"
+)
+
 __all__ = [
+    "IRIS_WEBUI_RELEASE_URL",
     "get_dashboard_version",
     "resolve_dashboard_dist",
 ]
+
+
+def _is_upstream_updater_allowed() -> bool:
+    val = os.environ.get("ASTRBOT_ALLOW_UPSTREAM_UPDATER", "").strip().lower()
+    return val in {"1", "true", "yes", "on"}
+
+
+def _read_dashboard_build_meta(dist_dir: str | Path) -> dict | None:
+    """Read optional Iris ``assets/build-meta.json`` metadata."""
+    meta_file = Path(dist_dir) / "assets" / "build-meta.json"
+    try:
+        if meta_file.is_file():
+            data = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        logger.warning("Failed to read WebUI build-meta from %s: %s", meta_file, exc)
+    return None
 
 
 def _read_dashboard_version(dist_dir: str | Path) -> str | None:
@@ -314,7 +340,19 @@ async def _download_package(
     )
     ensure_dir(zip_path.parent)
 
-    if len(version) != 40:
+    if not _is_upstream_updater_allowed():
+        iris_url = IRIS_WEBUI_RELEASE_URL
+        if proxy:
+            iris_url = f"{proxy.rstrip('/')}/{iris_url}"
+        logger.info("Downloading AstrBot-Iris WebUI from %s", iris_url)
+        await download_file(
+            iris_url,
+            str(zip_path),
+            show_progress=True,
+            progress_callback=progress_callback,
+            allow_insecure_ssl_fallback=allow_insecure_ssl_fallback,
+        )
+    elif len(version) != 40:
         hosted_url = (
             "https://astrbot-registry.soulter.top/download/"
             f"astrbot-dashboard/{version}/dist.zip"

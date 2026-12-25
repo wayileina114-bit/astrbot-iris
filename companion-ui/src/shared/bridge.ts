@@ -89,6 +89,45 @@ function isEmbeddedFrame(): boolean {
   }
 }
 
+function getAllowedHostOrigin(): string | null {
+  try {
+    const origin = window.location.origin;
+    if (origin && origin !== 'null') {
+      return origin;
+    }
+  } catch {
+    // ignore restricted environments
+  }
+  return null;
+}
+
+function isAllowedHostOrigin(origin: string): boolean {
+  const allowed = getAllowedHostOrigin();
+  if (!allowed) return false;
+  return origin === allowed;
+}
+
+function isSafeHostPath(path: string): boolean {
+  return (
+    typeof path === 'string' &&
+    path.startsWith('/') &&
+    !path.startsWith('//') &&
+    !path.includes('\\')
+  );
+}
+
+function postToHost(payload: Record<string, any>): boolean {
+  if (!isEmbeddedFrame()) return false;
+  const targetOrigin = getAllowedHostOrigin();
+  if (!targetOrigin) return false;
+  try {
+    window.parent.postMessage(payload, targetOrigin);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function getBridge(): PluginBridge | null {
   const raw = window.AstrBotPluginView || window.AstrBotPluginPage || null;
   if (!raw) return null;
@@ -101,12 +140,7 @@ export function getBridge(): PluginBridge | null {
       raw.setHeaderSlot(spec);
       return;
     }
-    if (!embedded) return;
-    try {
-      window.parent.postMessage({ type: 'astrbot:host:headerSlot', ...spec }, '*');
-    } catch {
-      // ignore cross-origin restriction
-    }
+    postToHost({ type: 'astrbot:host:headerSlot', ...spec });
   };
 
   const onHeaderCommand = (handler: HeaderCommandHandler): (() => void) => {
@@ -114,7 +148,7 @@ export function getBridge(): PluginBridge | null {
       return raw.onHeaderCommand(handler);
     }
     const listener = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
+      if (event.source !== window.parent || !isAllowedHostOrigin(event.origin)) return;
       const data = event.data;
       if (!data || data.type !== 'astrbot:plugin:headerCommand') return;
       if ((data.kind === 'tab' || data.kind === 'action') && typeof data.id === 'string') {
@@ -130,12 +164,8 @@ export function getBridge(): PluginBridge | null {
       raw.navigateHost(path, query);
       return;
     }
-    if (!embedded) return;
-    try {
-      window.parent.postMessage({ type: 'astrbot:host:navigate', path, query }, '*');
-    } catch {
-      // ignore
-    }
+    if (!isSafeHostPath(path)) return;
+    postToHost({ type: 'astrbot:host:navigate', path, query });
   };
 
   const updatePresence = (info: PresencePayload): void => {
@@ -143,12 +173,7 @@ export function getBridge(): PluginBridge | null {
       raw.updatePresence(info);
       return;
     }
-    if (!embedded) return;
-    try {
-      window.parent.postMessage({ type: 'astrbot:host:presence', ...info }, '*');
-    } catch {
-      // ignore
-    }
+    postToHost({ type: 'astrbot:host:presence', ...info });
   };
 
   const setHostTheme = (theme: ThemePolarity): void => {
@@ -157,12 +182,7 @@ export function getBridge(): PluginBridge | null {
       raw.setHostTheme(theme);
       return;
     }
-    if (!embedded) return;
-    try {
-      window.parent.postMessage({ type: 'astrbot:host:setTheme', theme }, '*');
-    } catch {
-      // ignore
-    }
+    postToHost({ type: 'astrbot:host:setTheme', theme });
   };
 
   const notifyCommandPalette = (open: boolean): void => {
@@ -170,12 +190,7 @@ export function getBridge(): PluginBridge | null {
       raw.notifyCommandPalette(open);
       return;
     }
-    if (!embedded) return;
-    try {
-      window.parent.postMessage({ type: 'astrbot:host:commandPalette', open: Boolean(open) }, '*');
-    } catch {
-      // ignore
-    }
+    postToHost({ type: 'astrbot:host:commandPalette', open: Boolean(open) });
   };
 
   const forwardHostShortcut = (shortcut: 'commandPalette' | 'consoleDrawer'): void => {
@@ -183,12 +198,7 @@ export function getBridge(): PluginBridge | null {
       raw.forwardHostShortcut(shortcut);
       return;
     }
-    if (!embedded) return;
-    try {
-      window.parent.postMessage({ type: 'astrbot:host:shortcut', shortcut }, '*');
-    } catch {
-      // ignore
-    }
+    postToHost({ type: 'astrbot:host:shortcut', shortcut });
   };
 
   const onHostCapabilities = (handler: (caps: HostCapabilities) => void): (() => void) => {
@@ -196,7 +206,7 @@ export function getBridge(): PluginBridge | null {
       return raw.onHostCapabilities(handler);
     }
     const listener = (event: MessageEvent) => {
-      if (event.source !== window.parent) return;
+      if (event.source !== window.parent || !isAllowedHostOrigin(event.origin)) return;
       const data = event.data;
       if (!data || data.type !== 'astrbot:plugin:hostCapabilities') return;
       handler({
@@ -293,13 +303,7 @@ export function sendHostShortcut(
     bridge.forwardHostShortcut(shortcut);
     return true;
   }
-  if (!isEmbeddedFrame()) return false;
-  try {
-    window.parent.postMessage({ type: 'astrbot:host:shortcut', shortcut }, '*');
-    return true;
-  } catch {
-    return false;
-  }
+  return postToHost({ type: 'astrbot:host:shortcut', shortcut });
 }
 
 export function safeExternalUrl(raw: string | undefined | null): string {

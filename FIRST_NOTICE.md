@@ -1,3 +1,10 @@
+> **衍生发行版边界说明（AstrBot-Iris）**
+> 本仓库为基于上游 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（AGPL-3.0）修改的**免费开源衍生发行版 AstrBot-Iris**，并非 AstrBot 官方维护分支。
+> 对应源代码发布于：<https://github.com/wayileina114-bit/astrbot-iris> ｜ 定制演进日志：[`CHANGELOG.md`](./CHANGELOG.md) ｜ 第三方声明：[`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+> 以下完整保留上游 AstrBot 原有的 AGPL 与反诈骗声明。
+
+---
+
 ## 欢迎使用 AstrBot
 
 🌟 感谢您使用 AstrBot！

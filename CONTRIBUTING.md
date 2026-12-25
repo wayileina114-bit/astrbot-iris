@@ -1,158 +1,98 @@
-# CONTRIBUTING
+# CONTRIBUTING — AstrBot-Iris
 
-## 贡献指南
+感谢你关注并参与 **AstrBot-Iris** 的维护与改进！本项目基于上游 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（AGPL-3.0）深度定制。
 
-首先，感谢您花时间做出贡献！❤️
+## 中文指南
 
-所有类型的贡献都受到鼓励和重视。有关不同的帮助方式和处理方式的详细信息，请参阅[目录](#目录)。在做出贡献之前，请确保阅读相关部分。这将使我们维护人员的工作变得更加容易，并为所有参与者带来顺畅的体验。社区期待您的贡献。🎉
+### 1. 报告问题与提交建议
 
-### 目录
+- 定制能力（伴侣内核、共享书桌、潜意识 MRI、模型分工、Iris 主题、内置插件、更新脚本等）请在本仓库 [Issues](https://github.com/wayileina114-bit/astrbot-iris/issues) 反馈，并使用对应模板。
+- 通用框架问题可同步检索或反馈至上游 [AstrBot Issues](https://github.com/AstrBotDevs/AstrBot/issues)。
+- **提交前务必脱敏**：移除真实 QQ 号、群号、API Key、Token、私人聊天记录和本机绝对盘符路径。
 
-- [报告问题](#报告问题)
-- [提交代码更改](#提交代码更改)
+### 2. 开发分支与提交规范
 
-### 报告问题
+- `main` 为源码主分支；`release` 由 CI（`.github/workflows/release-dist.yml`）自动构建并同步预编译产物，请勿直接向 `release` 提 PR。
+- 分支命名建议使用 `feat/<topic>`、`fix/<topic>`、`docs/<topic>`。
+- 提交与 PR 标题建议使用语义化前缀（`feat:`、`fix:`、`docs:`、`refactor:`、`test:`、`chore:`）。
 
-如果您在使用 AstrBot 时遇到任何问题，请按照以下步骤报告：
+### 3. 本地构建与验证流程
 
-1. **检查现有问题**：在提交新问题之前，请先检查 [Issues](https://github.com/AstrBotDevs/AstrBot/issues) 中是否已经存在类似的问题。
-2. **创建新问题**：如果没有类似的问题，请创建一个新问题。请确保提供以下信息：
-   - 问题的简要描述
-   - 重现问题的步骤
-   - 预期结果和实际结果
-   - 相关日志或错误消息
-
-### 提交代码更改
-
-#### 分支命名
-
-我们使用 `fix/` 前缀来修复错误，使用 `feat/` 前缀来添加新功能。对于 `fix/` 分支，请使用简短的描述，或者直接使用 Issue 编号。例如：`fix/1234` 或者 `fix/1234-login-typo`。对于 `feat/` 分支，请使用简短的描述，例如：`feat/add-user-profile`。
-
-#### PR 描述
-
-- 请使用英文描述您的 PR。
-- 标题请使用 `fix: `, `feat: `, `docs: `, `style: `, `refactor: `, `test: `, `chore: ` 等语义化前缀，并简要描述更改内容。如：`fix: correct login page typo`。
-
-#### 代码规范
-
-##### WebUI 与文档同步
-
-- 修改菜单入口、页面结构或界面术语时，在同一个 PR 中更新 `docs/zh` 和 `docs/en` 的相关操作说明、链接与截图。没有对应英文页面时无需为此翻译整篇文档，但应检查已有英文说明。
-- 按当前默认侧边栏、实际按钮文案和完整操作流程核对文档。重点检查配置文件、模型提供商、机器人、插件和系统设置；仅通过链接检查不能证明入口说明仍然正确。
-- 入口改名、移动或合并时，在对应文档和 `changelogs/` 中写明「旧入口 → 新入口」，并同步维护 [WebUI 入口对照](docs/zh/use/webui.md#菜单与旧入口对照)。截图若仍展示旧结构，应更新或移除，并用可独立完成操作的文字步骤替代。
-- 将布局重设计与新增功能尽量拆成独立 PR。新增功能优先沿用现有页面结构；确需调整已有入口时，在 PR 中说明原因和受影响的流程，避免连续、无关的页面重排。
-- 提交前运行 `cd docs && pnpm run docs:build`，并按更新后的步骤核对相关 WebUI 页面。在 PR 中写明核对的页面和验证结果。
-
-##### Core
-
-我们使用 Ruff 作为代码格式化和静态分析工具。在提交代码之前，请运行以下命令以确保代码符合规范：
+#### 后端检查与隔离单测（Python >= 3.12）
 
 ```bash
-ruff format .
-ruff check .
+ruff format --check <changed-files>
+ruff check <changed-files>
+python -m pytest <target-test-file>
 ```
 
-如果您使用 VSCode，可以安装 `Ruff` 插件。
+> 单测必须使用临时数据库与合成占位数据，绝不读写用户真实 `data/cmd_config.json` 或 `data/data_v4.db`。
 
-##### PR 功能完整性验证（推荐）
+#### 设计令牌一致性检查
 
-如果您希望在本地做一套接近 CI 的完整验证，可使用：
+修改 `design/tokens.json` 或相关主题文件后，运行：
 
 ```bash
-make pr-test-neo
+node design/sync-tokens.mjs --check
 ```
 
-该命令会执行：
-- `uv sync --group dev`
-- `ruff format --check .` 与 `ruff check .`
-- Neo 相关关键测试
-- `main.py` 启动 smoke test（检测 `http://localhost:6185`）
-
-需要全量验证时可使用：
+#### 管理端构建（`dashboard/`）
 
 ```bash
-make pr-test-full
+cd dashboard
+pnpm install --frozen-lockfile
+pnpm run build
 ```
 
-如果只想快速重复执行（跳过依赖同步和 dashboard 构建）：
+#### 伴侣双视图前端构建（`companion-ui/`）
+
+直接复用 `dashboard/node_modules`，切勿在 `companion-ui/` 内重复安装依赖：
 
 ```bash
-make pr-test-full-fast
+COMPANION_UI_DEPLOY=1 node companion-ui/build.mjs
 ```
 
+### 4. 文档与 AGPL-3.0 合规
 
-## Contributing Guide
+- 面向用户的定制变更请同步记录在根目录 [`CHANGELOG.md`](./CHANGELOG.md)（不要混入上游 [`changelogs/`](./changelogs/)）。
+- 引入第三方代码或依赖时，同步更新 [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)。
+- 严禁删除或篡改现有 `LICENSE` 文件；修改上游文件时请按 AGPL-3.0 §5(a) 保留版权声明并注明修改说明与日期。
 
-First off, thanks for taking the time to contribute! ❤️
+---
 
-All types of contributions are encouraged and valued. See the [Table of Contents](#table-of-contents) for different ways to help and details about how this project handles them. Please make sure to read the relevant section before making your contribution. It will make it a lot easier for us maintainers and smooth out the experience for all involved. The community looks forward to your contributions. 🎉
+## English Guide
 
-### Table of Contents
+### 1. Reporting Issues
 
-- [Reporting Issues](#reporting-issues)
-- [Pull Requests](#pull-requests)
+- For AstrBot-Iris customizations (companion core, Shared Desk, MRI, Model Routing, Iris theme, bundled plugins, updater scripts), open an issue in [AstrBot-Iris Issues](https://github.com/wayileina114-bit/astrbot-iris/issues).
+- For general upstream framework issues, check [AstrBot Issues](https://github.com/AstrBotDevs/AstrBot/issues).
+- **Redact private data before posting**: strip real QQ/group IDs, API keys, tokens, chat histories, and local absolute paths.
 
-### Reporting Issues
+### 2. Branches & PR Conventions
 
-If you encounter any issues while using AstrBot, please follow these steps to report them:
-1. **Check Existing Issues**: Before submitting a new issue, please check if a similar issue already exists in the [Issues](https://github.com/AstrBotDevs/AstrBot/issues) section of the repository.
-2. **Create a New Issue**: If no similar issue exists, please create a new issue. Make sure to provide the following information:
-   - A brief description of the issue
-   - Steps to reproduce the issue
-   - Expected and actual results
-   - Relevant logs or error messages
+- Target `main` with PRs. Do **not** open PRs against `release` (it is auto-generated by `.github/workflows/release-dist.yml`).
+- Use `feat/`, `fix/`, `docs/` branch prefixes and semantic titles (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`).
 
-### Pull Requests
-
-#### Branch Naming
-
-We use the `fix/` prefix for bug fixes and the `feat/` prefix for new features. For `fix/` branches, please use a short description or directly use the Issue number, e.g., `fix/1234` or `fix/1234-login-typo`. For `feat/` branches, please use a short description, e.g., `feat/add-user-profile`.
-
-#### PR Description
-- Please use English to describe your PR.
-- Use semantic prefixes like `fix: `, `feat: `, `docs: `, `style: `, `refactor: `, `test: `, `chore: ` in the title, followed by a brief description of the changes, e.g., `fix: correct login page typo`.
-
-#### Code Style
-
-##### Keep WebUI and documentation in sync
-
-- When changing navigation, page structure, or UI labels, update the affected instructions, links, and screenshots in `docs/zh` and `docs/en` in the same PR. Check existing English instructions; translating an entire missing English page is not required.
-- Verify the default sidebar, actual button labels, and complete workflows. Pay particular attention to profiles, providers, platforms, extensions, and system settings. Passing link checks does not establish that navigation instructions are correct.
-- For renamed, moved, or merged entry points, include an **old entry → new entry** mapping in the relevant docs and `changelogs/`, and maintain the [WebUI navigation reference](docs/en/use/webui.md#navigation-and-previous-entry-points). Replace or remove screenshots showing outdated layouts, with text instructions sufficient to complete the task on their own.
-- Keep layout redesigns and feature additions in separate PRs where practical. Prefer the existing page structure for new features. Explain necessary navigation changes and affected workflows in the PR to avoid repeated, unrelated rearrangements.
-- Before submitting, run `cd docs && pnpm run docs:build` and check the affected WebUI pages against the updated steps. Include the checked pages and validation results in the PR.
-
-##### Core
-
-We use Ruff as our code formatter and static analysis tool. Before submitting your code, please run the following commands to ensure your code adheres to the style guidelines:
+### 3. Local Build & Checks
 
 ```bash
-ruff format .
-ruff check .
+# Python lint, format & focused isolated tests
+ruff format --check <changed-files>
+ruff check <changed-files>
+python -m pytest <target-test-file>
+
+# Design token drift check
+node design/sync-tokens.mjs --check
+
+# Dashboard build
+cd dashboard && pnpm install --frozen-lockfile && pnpm run build
+
+# Companion UI build (reuses dashboard/node_modules)
+COMPANION_UI_DEPLOY=1 node companion-ui/build.mjs
 ```
 
-##### PR completeness checks (recommended)
+### 4. Docs & AGPL-3.0 Compliance
 
-To run a local validation flow close to CI, use:
-
-```bash
-make pr-test-neo
-```
-
-This command runs:
-- `uv sync --group dev`
-- `ruff format --check .` and `ruff check .`
-- Neo-related critical tests
-- a startup smoke test against `http://localhost:6185`
-
-For full validation, use:
-
-```bash
-make pr-test-full
-```
-
-For faster repeated runs (skip dependency sync and dashboard build), use:
-
-```bash
-make pr-test-full-fast
-```
+- Record Iris-specific changes in [`CHANGELOG.md`](./CHANGELOG.md) (keep upstream [`changelogs/`](./changelogs/) separate).
+- Keep [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) up to date when adding third-party code or dependencies.
+- Never remove or modify existing `LICENSE` files; document local modifications and dates on modified upstream files per AGPL-3.0 §5(a).

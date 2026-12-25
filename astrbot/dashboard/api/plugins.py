@@ -38,6 +38,7 @@ from astrbot.dashboard.services.config_service import (
     ConfigDisplayService,
     ConfigFileService,
 )
+from astrbot.dashboard.plugin_page_auth import PluginPageAuth
 from astrbot.dashboard.services.plugin_page_service import (
     PLUGIN_PAGE_ASSET_TOKEN_TYPE,
     PluginPageContentPayload,
@@ -81,10 +82,9 @@ async def require_plugin_view_token(request: Request) -> str:
     """
     token = request.path_params.get("token", "")
     try:
-        payload = jwt.decode(
+        payload = PluginPageAuth.decode_asset_token(
             token,
             request.app.state.jwt_secret,
-            algorithms=["HS256"],
         )
     except jwt.InvalidTokenError as exc:
         raise ApiError("Token 无效", status_code=401) from exc

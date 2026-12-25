@@ -1,10 +1,13 @@
 version: '3.8'
 
+# NOTE: AstrBot-Iris 暂不主推原生上游镜像 `soulter/astrbot:latest`（不包含 Iris 定制内核与预编译前端）。
+# 如需容器构建运行 AstrBot-Iris，请注释掉下方 `image:` 并取消注释 `build: .`。
 # When connecting to OneBot v11 Napcat, please use this compose file for one-click deployment: https://github.com/NapNeko/NapCat-Docker/blob/main/compose/astrbot.yml
 
 services:
   astrbot:
     image: soulter/astrbot:latest
+    # build: .
     container_name: astrbot
     restart: always
     security_opt:
