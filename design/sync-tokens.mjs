@@ -7,6 +7,12 @@ const coreRoot = path.resolve(__dirname, '..');
 const args = new Set(process.argv.slice(2));
 const CHECK_MODE = args.has('--check');
 const SKIP_SITE = args.has('--skip-site');
+const SITE_ONLY = args.has('--site-only');
+
+if (SKIP_SITE && SITE_ONLY) {
+  console.error('[design] Cannot combine --skip-site and --site-only.');
+  process.exit(1);
+}
 
 const tokens = JSON.parse(fs.readFileSync(path.join(__dirname, 'tokens.json'), 'utf8'));
 const d = tokens.dark;
@@ -437,14 +443,22 @@ function processDualMarkerFile(filePath, darkBlock, lightBlock, requiredInCheck)
 }
 
 // 1-3: Core required targets
-processFullFile(path.join(coreRoot, 'dashboard', 'src', 'theme', 'DarkTheme.ts'), darkThemeTs);
-processFullFile(path.join(coreRoot, 'dashboard', 'src', 'theme', 'LightTheme.ts'), lightThemeTs);
-processSingleMarkerFile(
-  path.join(coreRoot, 'companion-ui', 'src', 'shared', 'tokens.css'),
-  TOKEN_START,
-  TOKEN_END,
-  companionTokenBlock
-);
+if (SITE_ONLY) {
+  skipped.push(
+    'dashboard/src/theme/DarkTheme.ts (--site-only)',
+    'dashboard/src/theme/LightTheme.ts (--site-only)',
+    'companion-ui/src/shared/tokens.css (--site-only)'
+  );
+} else {
+  processFullFile(path.join(coreRoot, 'dashboard', 'src', 'theme', 'DarkTheme.ts'), darkThemeTs);
+  processFullFile(path.join(coreRoot, 'dashboard', 'src', 'theme', 'LightTheme.ts'), lightThemeTs);
+  processSingleMarkerFile(
+    path.join(coreRoot, 'companion-ui', 'src', 'shared', 'tokens.css'),
+    TOKEN_START,
+    TOKEN_END,
+    companionTokenBlock
+  );
+}
 
 // 4: site/styles.css (required in --check; marker-gated on write)
 processDualMarkerFile(

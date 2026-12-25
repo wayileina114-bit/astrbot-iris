@@ -74,6 +74,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Node.js
@@ -86,34 +87,69 @@ jobs:
           set -euo pipefail
           node - <<'JS'
           const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
           const sha = (process.env.GITHUB_SHA || 'dev').slice(0, 8);
-          const today = new Date().toISOString().slice(0, 10);
+          const gitLastMod = (() => {
+            const siteDate = execFileSync('git', ['log', '-1', '--format=%cs', '--', 'site'], { encoding: 'utf8' }).trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(siteDate)) return siteDate;
+            const repoDate = execFileSync('git', ['log', '-1', '--format=%cs'], { encoding: 'utf8' }).trim();
+            if (/^\d{4}-\d{2}-\d{2}$/.test(repoDate)) return repoDate;
+            throw new Error(`Unable to determine git lastmod date (got "${siteDate}" / "${repoDate}")`);
+          })();
 
           const indexPath = 'site/index.html';
           let html = fs.readFileSync(indexPath, 'utf8');
+          let htmlAssetsStamped = 0;
           html = html.replace(
-            /(href|src)="(\.\/(?:optics\.css|styles\.css|boot\.js|app\.js|optics\.js|i18n\.js))"/g,
-            `$1="$2?v=${sha}"`
+            /(href|src)="(\.\/(?:optics\.css|styles\.css|boot\.js|app\.js|optics\.js|i18n\.js))(?:\?v=[^"]*)?"/g,
+            (_, attr, asset) => {
+              htmlAssetsStamped += 1;
+              return `${attr}="${asset}?v=${sha}"`;
+            }
           );
+          let ogStamped = 0;
+          html = html.replace(
+            /(content="https:\/\/[^"]*\/assets\/og-cover\.jpg)(?:\?v=[^"]*)?(")/g,
+            (_, prefix, suffix) => {
+              ogStamped += 1;
+              return `${prefix}?v=${sha}${suffix}`;
+            }
+          );
+          if (htmlAssetsStamped < 6) {
+            throw new Error(`Expected >= 6 local asset stamps in ${indexPath}, got ${htmlAssetsStamped}`);
+          }
+          if (ogStamped !== 2) {
+            throw new Error(`Expected 2 og-cover.jpg stamps in ${indexPath}, got ${ogStamped}`);
+          }
           fs.writeFileSync(indexPath, html, 'utf8');
 
           const appPath = 'site/app.js';
           let appJs = fs.readFileSync(appPath, 'utf8');
+          let importsStamped = 0;
           appJs = appJs.replace(
-            /from\s+'(\.\/(?:i18n|optics)\.js)'/g,
-            `from '$1?v=${sha}'`
+            /(from\s+)(['"])(\.\/(?:i18n|optics)\.js)(?:\?v=[^'"]*)?\2/g,
+            (_, kw, q, mod) => {
+              importsStamped += 1;
+              return `${kw}${q}${mod}?v=${sha}${q}`;
+            }
           );
+          if (importsStamped < 2) {
+            throw new Error(`Expected >= 2 module import stamps in ${appPath}, got ${importsStamped}`);
+          }
           fs.writeFileSync(appPath, appJs, 'utf8');
 
           const sitemapPath = 'site/sitemap.xml';
           let xml = fs.readFileSync(sitemapPath, 'utf8');
           if (xml.includes('<lastmod>')) {
-            xml = xml.replace(/<lastmod>[^<]*<\/lastmod>/, `<lastmod>${today}</lastmod>`);
+            xml = xml.replace(/<lastmod>[^<]*<\/lastmod>/, `<lastmod>${gitLastMod}</lastmod>`);
           } else {
-            xml = xml.replace('</loc>', `</loc>\n    <lastmod>${today}</lastmod>`);
+            xml = xml.replace('</loc>', `</loc>\n    <lastmod>${gitLastMod}</lastmod>`);
+          }
+          if (!xml.includes(`<lastmod>${gitLastMod}</lastmod>`)) {
+            throw new Error(`Failed to stamp <lastmod>${gitLastMod}</lastmod> in ${sitemapPath}`);
           }
           fs.writeFileSync(sitemapPath, xml, 'utf8');
-          console.log(`Stamped ?v=${sha} and sitemap lastmod=${today}`);
+          console.log(`Stamped ?v=${sha} (html=${htmlAssetsStamped}, og=${ogStamped}, imports=${importsStamped}) and sitemap lastmod=${gitLastMod}`);
           JS
 
       - name: Setup Pages

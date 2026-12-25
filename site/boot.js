@@ -14,22 +14,31 @@
     return navLang.startsWith('zh') ? 'zh' : navLang ? 'en' : 'zh';
   };
 
-  const params = safeGet(() => new URLSearchParams(location.search));
-  const ut = params ? params.get('theme') : null;
-  const ul = params ? params.get('lang') : null;
+  const normalizeTheme = (raw) => {
+    if (typeof raw !== 'string') return null;
+    const val = raw.trim().toLowerCase();
+    return val === 'light' || val === 'dark' ? val : null;
+  };
 
-  const st = safeGet(() => window.localStorage.getItem('astrbot_iris_theme'));
-  const sl = safeGet(() => window.localStorage.getItem('astrbot_iris_lang'));
+  const normalizeLang = (raw) => {
+    if (typeof raw !== 'string') return null;
+    const val = raw.trim().toLowerCase();
+    if (/^zh(?:[-_]|$)/.test(val)) return 'zh';
+    if (/^en(?:[-_]|$)/.test(val)) return 'en';
+    return null;
+  };
+
+  const params = safeGet(() => new URLSearchParams(location.search));
+  const ut = normalizeTheme(params ? params.get('theme') : null);
+  const ul = normalizeLang(params ? params.get('lang') : null);
+
+  const st = normalizeTheme(safeGet(() => window.localStorage.getItem('astrbot_iris_theme')));
+  const sl = normalizeLang(safeGet(() => window.localStorage.getItem('astrbot_iris_lang')));
 
   const prefersLight = Boolean(safeGet(() => window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches));
 
-  const th = ut === 'light' || ut === 'dark' ? ut
-    : st === 'light' || st === 'dark' ? st
-    : prefersLight ? 'light' : 'dark';
-
-  const lg = ul === 'en' || ul === 'zh' ? ul
-    : sl === 'en' || sl === 'zh' ? sl
-    : resolveLocale();
+  const th = ut || st || (prefersLight ? 'light' : 'dark');
+  const lg = ul || sl || resolveLocale();
 
   const d = document.documentElement;
   d.setAttribute('data-theme', th);

@@ -12,7 +12,6 @@ import {
 const STORAGE_LANG_KEY = 'astrbot_iris_lang';
 const STORAGE_THEME_KEY = 'astrbot_iris_theme';
 
-const VALID_LANGS = new Set(['zh', 'en']);
 const VALID_THEMES = new Set(['dark', 'light']);
 const VALID_TABS = new Set(['memory', 'desk', 'mri', 'routing']);
 const VALID_LENSES = new Set(['resonance', 'associative', 'sleep']);
@@ -55,25 +54,45 @@ function sniffOs() {
   return raw.includes('win') ? 'win' : 'unix';
 }
 
+function normalizeLang(raw) {
+  if (typeof raw !== 'string') return null;
+  const val = raw.trim().toLowerCase();
+  if (/^zh(?:[-_]|$)/.test(val)) return 'zh';
+  if (/^en(?:[-_]|$)/.test(val)) return 'en';
+  return null;
+}
+
+function normalizeTheme(raw) {
+  if (typeof raw !== 'string') return null;
+  const val = raw.trim().toLowerCase();
+  return VALID_THEMES.has(val) ? val : null;
+}
+
+function normalizeEnum(raw, validSet) {
+  if (typeof raw !== 'string') return null;
+  const val = raw.trim().toLowerCase();
+  return validSet.has(val) ? val : null;
+}
+
 function resolveInitialState() {
   const params = new URLSearchParams(window.location.search);
-  const qLang = params.get('lang');
-  const qTheme = params.get('theme');
-  const qTab = params.get('tab');
-  const qLens = params.get('lens');
-  const qInstall = params.get('install');
-  const qOs = params.get('os');
+  const qLang = normalizeLang(params.get('lang'));
+  const qTheme = normalizeTheme(params.get('theme'));
+  const qTab = normalizeEnum(params.get('tab'), VALID_TABS);
+  const qLens = normalizeEnum(params.get('lens'), VALID_LENSES);
+  const qInstall = normalizeEnum(params.get('install'), VALID_INSTALL_TABS);
+  const qOs = normalizeEnum(params.get('os'), VALID_OS);
 
-  const storedLang = readStorage(STORAGE_LANG_KEY);
-  const storedTheme = readStorage(STORAGE_THEME_KEY);
+  const storedLang = normalizeLang(readStorage(STORAGE_LANG_KEY));
+  const storedTheme = normalizeTheme(readStorage(STORAGE_THEME_KEY));
 
   return {
-    lang: VALID_LANGS.has(qLang) ? qLang : VALID_LANGS.has(storedLang) ? storedLang : sniffLang(),
-    theme: VALID_THEMES.has(qTheme) ? qTheme : VALID_THEMES.has(storedTheme) ? storedTheme : sniffTheme(),
-    consoleTab: VALID_TABS.has(qTab) ? qTab : 'memory',
-    mriLens: VALID_LENSES.has(qLens) ? qLens : 'resonance',
-    installTab: VALID_INSTALL_TABS.has(qInstall) ? qInstall : 'release',
-    updateOs: VALID_OS.has(qOs) ? qOs : sniffOs(),
+    lang: qLang || storedLang || sniffLang(),
+    theme: qTheme || storedTheme || sniffTheme(),
+    consoleTab: qTab || 'memory',
+    mriLens: qLens || 'resonance',
+    installTab: qInstall || 'release',
+    updateOs: qOs || sniffOs(),
   };
 }
 
