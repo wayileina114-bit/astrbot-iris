@@ -4,6 +4,8 @@ import random
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 
+from aiocqhttp.exceptions import ActionFailed
+
 import astrbot.core.message.components as Comp
 from astrbot.core import logger
 from astrbot.core.message.components import BaseMessageComponent, ComponentType
@@ -420,6 +422,12 @@ class RespondStage(Stage):
             except PlatformSendBlocked:
                 event.set_extra("_streaming_finished", True)
                 logger.info("Platform guard blocked the remaining reply.")
+            except ActionFailed as exc:
+                event.set_extra("_streaming_finished", True)
+                logger.warning(
+                    "Streaming reply send failed (ActionFailed, retcode=%s)",
+                    getattr(exc, "retcode", "unknown"),
+                )
             finally:
                 onebot_reply_observer.reset(observer_token)
                 streaming_response_receipt.reset(receipt_token)

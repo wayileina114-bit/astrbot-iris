@@ -95,7 +95,7 @@ except ImportError:
 MAX_SUMMARY_AUTO_RETRIES = 2
 _SUMMARY_RETRY_BACKOFF_SECONDS = (30.0, 120.0)
 _TERMINAL_BLOCKING_CHUNK_STATES = frozenset(
-    {"unknown", "incomplete", "rejected", "blocked"}
+    {"unknown", "incomplete", "rejected", "blocked", "requested"}
 )
 
 SUMMARY_PROTOCOL = (
@@ -1019,25 +1019,51 @@ class HistorySummaries:
                 self._record_retryable_failure(domain, identity, now=finished_at)
             elif state in {"complete", "rejected", "stale"}:
                 self.reset_retry_state(domain, identity)
-            async with self.database.get_db() as session:
-                await session.execute(text("BEGIN IMMEDIATE"))
-                job = await session.get(model, (domain, identity))
-                if job is None or job.claim_token != token or job.state != "requested":
-                    raise ValueError("History summary claim changed before settlement")
-                job.state, job.result, job.updated_at = state, summary, finished_at
-                if isinstance(usage, TokenUsage):
-                    job.usage = json.dumps(
-                        usage.model_dump()
-                        if hasattr(usage, "model_dump")
-                        else {
-                            "input_other": getattr(usage, "input_other", 0),
-                            "input_cached": getattr(usage, "input_cached", 0),
-                            "output": getattr(usage, "output", 0),
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                await session.commit()
+            async def _settle():
+                async with self.database.get_db() as session:
+                    await session.execute(text("BEGIN IMMEDIATE"))
+                    job = await session.get(model, (domain, identity))
+                    if (
+                        job is None
+                        or job.claim_token != token
+                        or job.state != "requested"
+                    ):
+                        raise ValueError(
+                            "History summary claim changed before settlement"
+                        )
+                    job.state, job.result, job.updated_at = state, summary, finished_at
+                    if isinstance(usage, TokenUsage):
+                        job.usage = json.dumps(
+                            usage.model_dump()
+                            if hasattr(usage, "model_dump")
+                            else {
+                                "input_other": getattr(usage, "input_other", 0),
+                                "input_cached": getattr(usage, "input_cached", 0),
+                                "output": getattr(usage, "output", 0),
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                    await session.commit()
+
+            settle_task = asyncio.create_task(_settle())
+            while not settle_task.done():
+                try:
+                    await asyncio.shield(settle_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    break
+            if settle_task.done() and not settle_task.cancelled():
+                settle_exc = settle_task.exception()
+                if settle_exc is not None:
+                    if cancelled:
+                        logger.warning(
+                            "History summary settlement failed during cancellation (%s).",
+                            type(settle_exc).__name__,
+                        )
+                    else:
+                        raise settle_exc
         if cancelled:
             raise asyncio.CancelledError
         return domain, identity
@@ -1159,33 +1185,59 @@ class HistorySummaries:
                 )
             await session.commit()
         state, summary, cancelled = "partial", None, False
+        terminal_chunk_states = {
+            "rejected",
+            "stale",
+            "unknown",
+            "incomplete",
+            "requested",
+        }
         try:
-            for chunk in chunks:
-                if self._closed:
-                    break
-                await self._generate(
-                    event,
-                    conversation_id,
-                    start,
-                    stop,
-                    provider,
-                    instruction,
-                    authorize,
-                    snapshot,
-                    chunk=chunk,
-                )
-                current = await self._snapshot(
-                    event,
-                    conversation_id,
-                    start,
-                    stop,
-                    provider,
-                    instruction,
-                    authorize,
-                )
-                if current is None or current[:4] != snapshot[:4]:
-                    state = "stale"
-                    break
+            async with self.database.get_db() as session:
+                existing_states = (
+                    await session.execute(
+                        select(HistorySummaryChunk.state).where(
+                            HistorySummaryChunk.domain == domain,
+                            HistorySummaryChunk.part_id.in_(identifiers),
+                        )
+                    )
+                ).scalars().all()
+            if not any(s in terminal_chunk_states for s in existing_states):
+                for chunk in chunks:
+                    if self._closed:
+                        break
+                    await self._generate(
+                        event,
+                        conversation_id,
+                        start,
+                        stop,
+                        provider,
+                        instruction,
+                        authorize,
+                        snapshot,
+                        chunk=chunk,
+                    )
+                    async with self.database.get_db() as session:
+                        chunk_state = await session.scalar(
+                            select(HistorySummaryChunk.state).where(
+                                HistorySummaryChunk.domain == domain,
+                                HistorySummaryChunk.part_id == chunk["part_id"],
+                            )
+                        )
+                    if chunk_state in terminal_chunk_states:
+                        break
+                    current = await self._snapshot(
+                        event,
+                        conversation_id,
+                        start,
+                        stop,
+                        provider,
+                        instruction,
+                        authorize,
+                    )
+                    if current is None or current[:4] != snapshot[:4]:
+                        state = "stale"
+                        break
         except BaseException as exc:
             cancelled = isinstance(exc, asyncio.CancelledError)
             if not cancelled and not isinstance(exc, Exception):
@@ -1251,20 +1303,37 @@ class HistorySummaries:
                 self._record_retryable_failure(domain, identity, now=finished_at)
             elif state in {"complete", "rejected", "stale"}:
                 self.reset_retry_state(domain, identity)
-            async with self.database.get_db() as session:
-                await session.execute(text("BEGIN IMMEDIATE"))
-                job = await session.get(HistorySummaryPart, (domain, identity))
-                if (
-                    job is not None
-                    and job.claim_token == token
-                    and job.state == "preparing"
-                ):
-                    job.state, job.result, job.updated_at = (
-                        state,
-                        summary,
-                        finished_at,
+            async def _settle_part():
+                async with self.database.get_db() as session:
+                    await session.execute(text("BEGIN IMMEDIATE"))
+                    job = await session.get(HistorySummaryPart, (domain, identity))
+                    if (
+                        job is not None
+                        and job.claim_token == token
+                        and job.state == "preparing"
+                    ):
+                        job.state, job.result, job.updated_at = (
+                            state,
+                            summary,
+                            finished_at,
+                        )
+                        await session.commit()
+
+            settle_task = asyncio.create_task(_settle_part())
+            while not settle_task.done():
+                try:
+                    await asyncio.shield(settle_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    break
+            if settle_task.done() and not settle_task.cancelled():
+                settle_exc = settle_task.exception()
+                if settle_exc is not None:
+                    logger.warning(
+                        "History summary slice settlement failed (%s).",
+                        type(settle_exc).__name__,
                     )
-                    await session.commit()
         if cancelled:
             raise asyncio.CancelledError
         return domain, identity

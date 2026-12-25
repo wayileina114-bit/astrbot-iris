@@ -1145,7 +1145,13 @@ export default {
 
         const allTasks = [...updateTasks, ...deleteTasks]
         if (allTasks.length > 0) {
-          await Promise.all(allTasks)
+          const results = await Promise.all(allTasks)
+          const failed = results.find((res) => res?.data?.status !== 'ok')
+          if (failed) {
+            this.showError(failed.data?.message || this.tm('messages.saveError'))
+            this.saving = false
+            return
+          }
           this.showSuccess(this.tm('messages.saveSuccess'))
 
           // 更新或添加到列表
@@ -1187,10 +1193,15 @@ export default {
         // 如果两个列表都为空，删除配置
         if (config.enabled_plugins.length === 0 && config.disabled_plugins.length === 0) {
           if (this.editingRules.session_plugin_config) {
-            await sessionApi.deleteRules({
+            const delRes = await sessionApi.deleteRules({
               umo: this.selectedUmo.umo,
               rule_key: 'session_plugin_config',
             })
+            if (delRes?.data?.status !== 'ok') {
+              this.showError(delRes?.data?.message || this.tm('messages.saveError'))
+              this.saving = false
+              return
+            }
             delete this.editingRules.session_plugin_config
             let item = this.rulesList.find((u) => u.umo === this.selectedUmo.umo)
             if (item) delete item.rules.session_plugin_config
@@ -1241,10 +1252,15 @@ export default {
         // 如果 kb_ids 为空，删除配置
         if (config.kb_ids.length === 0) {
           if (this.editingRules.kb_config) {
-            await sessionApi.deleteRules({
+            const delRes = await sessionApi.deleteRules({
               umo: this.selectedUmo.umo,
               rule_key: 'kb_config',
             })
+            if (delRes?.data?.status !== 'ok') {
+              this.showError(delRes?.data?.message || this.tm('messages.saveError'))
+              this.saving = false
+              return
+            }
             delete this.editingRules.kb_config
             let item = this.rulesList.find((u) => u.umo === this.selectedUmo.umo)
             if (item) delete item.rules.kb_config

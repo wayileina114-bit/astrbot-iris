@@ -1364,6 +1364,74 @@ def _is_privacy_or_retraction_marker(payload) -> bool:
     return False
 
 
+def _privacy_marker_floor_revision(
+    payload: Mapping, row_revision: int
+) -> tuple[int, bool]:
+    """Return ``(floor_revision, is_inclusive_clean_floor)`` for a privacy marker.
+
+    Aligned with ``_privacy.min_valid_revision`` replay semantics: revisions
+    strictly below ``floor_revision`` are tainted. The marker row itself may
+    serve as a clean ancestor baseline only when it carries an explicit positive
+    ``min_valid_revision <= row_revision`` without hard deletion/redaction flags
+    or a retract/delete/redact/scrub operation.
+    """
+    privacy = payload.get("_privacy", payload.get("_privacy_tombstone"))
+    tombstone = payload.get("_privacy_tombstone")
+    has_hard_flag = any(
+        truthy(payload.get(flag))
+        for flag in (
+            "deleted",
+            "_deleted",
+            "redacted",
+            "_redacted",
+            "retracted",
+            "_retracted",
+            "scrubbed",
+            "_scrubbed",
+            "revoked",
+            "_revoked",
+            "scope_narrowed",
+            "_scope_narrowed",
+        )
+    )
+    has_explicit_floor = (
+        isinstance(privacy, Mapping)
+        and privacy.get("min_valid_revision") is not None
+        and not has_hard_flag
+    )
+    if has_explicit_floor:
+        raw_min = privacy.get("min_valid_revision")
+        if not isinstance(raw_min, (bool, float)):
+            try:
+                minimum = int(raw_min)
+            except (TypeError, ValueError, OverflowError):
+                minimum = 0
+            if minimum > 0:
+                hard_op = str(payload.get("operation") or "").strip().casefold() in {
+                    "retract",
+                    "delete",
+                    "redact",
+                    "scrub",
+                }
+                privacy_hard_flag = any(
+                    truthy(mapping.get(flag))
+                    for mapping in (privacy, tombstone)
+                    if isinstance(mapping, Mapping)
+                    for flag in (
+                        "redacted",
+                        "scrubbed",
+                        "revoked",
+                        "retracted",
+                        "deleted",
+                        "scope_narrowed",
+                    )
+                )
+                return minimum, (
+                    minimum <= row_revision and not hard_op and not privacy_hard_flag
+                )
+    return row_revision + 1, False
+
+
 def _rerank_document_text(row: Mapping) -> str:
     """Build concise rerank input text carrying date, subject, type, and reality context."""
     content = str(row.get("content") or "")
@@ -1710,7 +1778,11 @@ class MemoryService:
                 .order_by(CompanionRevision.revision.desc())
             )
         ).scalars()
+        floor_revision = 1
         for row in rows:
+            row_rev = getattr(row, "revision", None)
+            if type(row_rev) is int and row_rev < floor_revision:
+                return None
             try:
                 payload = json.loads(row.payload)
                 refs = json.loads(row.source_refs)
@@ -1734,9 +1806,19 @@ class MemoryService:
             ):
                 continue
             if _is_privacy_or_retraction_marker(payload):
-                # Fail closed: encountering a privacy/redaction/retraction barrier
-                # stops the ancestor walk rather than falling back to revision N-1.
-                return None
+                # Respect explicit _privacy.min_valid_revision floor semantics:
+                # fail closed for revisions below the floor while allowing a
+                # clean inclusive baseline at or above it.
+                if type(row_rev) is not int:
+                    return None
+                marker_floor, inclusive = _privacy_marker_floor_revision(
+                    payload, row_rev
+                )
+                floor_revision = max(floor_revision, marker_floor)
+                if row_rev < floor_revision:
+                    return None
+                if not inclusive or not str(payload.get("content") or "").strip():
+                    continue
             if refs:
                 heads = (
                     await session.execute(
@@ -3762,37 +3844,8 @@ class MemoryService:
                 floor_revision = max(floor_revision, row.revision + 1)
                 continue
             if _is_privacy_or_retraction_marker(payload):
-                privacy = payload.get("_privacy", payload.get("_privacy_tombstone"))
-                has_explicit_floor = (
-                    isinstance(privacy, Mapping)
-                    and privacy.get("min_valid_revision") is not None
-                    and not any(
-                        truthy(payload.get(flag))
-                        for flag in (
-                            "deleted",
-                            "_deleted",
-                            "redacted",
-                            "_redacted",
-                            "retracted",
-                            "_retracted",
-                            "scrubbed",
-                            "_scrubbed",
-                            "revoked",
-                            "_revoked",
-                        )
-                    )
-                )
-                if has_explicit_floor:
-                    try:
-                        minimum = int(privacy.get("min_valid_revision") or 0)
-                    except (TypeError, ValueError, OverflowError):
-                        minimum = row.revision + 1
-                    floor_revision = max(
-                        floor_revision,
-                        minimum if minimum > 0 else row.revision + 1,
-                    )
-                else:
-                    floor_revision = max(floor_revision, row.revision + 1)
+                marker_floor, _ = _privacy_marker_floor_revision(payload, row.revision)
+                floor_revision = max(floor_revision, marker_floor)
                 continue
             if revision_invalidates(
                 payload, marker_revision=row.revision, ref_revision=row.revision

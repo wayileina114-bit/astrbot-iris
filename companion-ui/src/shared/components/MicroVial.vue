@@ -16,11 +16,16 @@ const props = withDefaults(
 );
 
 const labelId = `od-vial-lbl-${getCurrentInstance()?.uid ?? '0'}`;
-const hasValue = computed(() => props.value !== null && props.value !== undefined && Number.isFinite(Number(props.value)));
+const hasValue = computed(() => {
+  if (props.value === null || props.value === undefined) return false;
+  const max = Number(props.max);
+  return Number.isFinite(Number(props.value)) && Number.isFinite(max) && max > 0;
+});
 const pct = computed(() => {
   if (!hasValue.value) return 0;
   const num = Number(props.value);
-  return Math.max(0, Math.min(100, Math.round((num / props.max) * 100)));
+  const max = Number(props.max);
+  return Math.max(0, Math.min(100, Math.round((num / max) * 100)));
 });
 </script>
 

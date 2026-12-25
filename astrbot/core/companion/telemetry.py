@@ -353,13 +353,20 @@ class MindTelemetryObserver:
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
         """Yield content-free records to one local SSE consumer."""
-        index = 0
+        last_seq = 0
         while True:
             with self._lock:
+                seq = self._sequence
                 records = list(self._ring)
-            while index < len(records):
-                yield dict(records[index])
-                index += 1
+            oldest_seq = seq - len(records)
+            if last_seq < oldest_seq:
+                # Jump forward when the consumer fell behind the ring buffer.
+                last_seq = oldest_seq
+            offset = last_seq - oldest_seq
+            while offset < len(records):
+                yield dict(records[offset])
+                offset += 1
+                last_seq += 1
             await asyncio.sleep(0.1)
 
 

@@ -1,5 +1,5 @@
 html {
-  .bg-success {
+  .bg-success:not(.v-snackbar__wrapper) {
     color: white !important;
   }
 }
@@ -103,9 +103,14 @@ pre, code, .markdown pre, .markdown code, .release-notes pre, .release-notes cod
   // Override code text color for dark mode
   --astrbot-code-color: rgb(var(--v-theme-on-surface-variant));
 
-  // Soften flat primary buttons for dark mode
+  // Ensure accessible contrast on dark-mode solid success and primary buttons
+  .bg-success:not(.v-snackbar__wrapper) {
+    color: #0d1117 !important;
+  }
+
   .v-btn--variant-flat.bg-primary {
-    background-color: rgba(var(--v-theme-primary), 0.85) !important;
+    background-color: #4e5ed8 !important;
+    color: #ffffff !important;
   }
 
   // Timeline dots: use a muted version

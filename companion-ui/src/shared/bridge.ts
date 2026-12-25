@@ -58,6 +58,7 @@ declare global {
 }
 
 const TIMEOUTS = {
+  ready: 15_000,
   apiGet: 30_000,
   apiPost: 120_000,
   download: 90_000,
@@ -220,7 +221,7 @@ export function getBridge(): PluginBridge | null {
   };
 
   cachedBridge = {
-    ready: () => raw.ready(),
+    ready: () => withTimeout(raw.ready(), TIMEOUTS.ready),
     apiGet: <T = any>(path: string, params?: Record<string, any>) =>
       withTimeout(raw.apiGet<T>(path, params), TIMEOUTS.apiGet),
     apiPost: <T = any>(path: string, body?: Record<string, any>) =>
@@ -308,13 +309,23 @@ export function sendHostShortcut(
 
 export function safeExternalUrl(raw: string | undefined | null): string {
   if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return '';
+  let parsed: URL;
   try {
-    const parsed = new URL(raw.trim(), window.location.origin);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.href;
+    parsed = new URL(trimmed);
   } catch {
-    return '';
+    const origin = window.location.origin;
+    if (!origin || origin === 'null') return '';
+    try {
+      parsed = new URL(trimmed, origin);
+    } catch {
+      return '';
+    }
   }
-  return '';
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+  if (parsed.username || parsed.password) return '';
+  return parsed.href.length <= 2048 ? parsed.href : '';
 }
 
 export function safeDataOrBlobImage(raw: string | undefined | null): string {

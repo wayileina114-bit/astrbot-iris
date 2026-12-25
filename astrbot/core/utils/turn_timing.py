@@ -119,6 +119,16 @@ VALID_OUTCOMES: frozenset[str] = frozenset(
         "unknown",
     }
 )
+NORMAL_TURN_OUTCOMES: frozenset[str] = frozenset(
+    {
+        "full_delivery",
+        "normal_silence",
+        "merged",
+        "passive_listened",
+        "follow_up_consumed",
+        "skipped",
+    }
+)
 
 REFERENCE_BINDING_SEGMENTS: tuple[str, ...] = (
     "issue_batch",
@@ -2102,14 +2112,17 @@ class TurnTiming:
         slow_threshold_ms: float = DEFAULT_SLOW_THRESHOLD_MS,
         include_details: bool = False,
         force: bool = False,
+        debug_log_fn: Callable[..., Any] | None = None,
     ) -> dict[str, Any] | None:
         """Emit one bounded, non-blocking summary line for this turn.
 
         Args:
-            log_fn: Logging callable such as `logger.info`.
+            log_fn: Logging callable such as `logger.info` for slow or abnormal turns.
             slow_threshold_ms: Threshold classifying a turn as slow.
             include_details: Force detailed breakdown even when fast and healthy.
             force: Emit even if this turn already emitted once.
+            debug_log_fn: Optional lower-severity callable (such as `logger.debug`)
+                used when the turn is fast, healthy, and has a normal outcome.
 
         Returns:
             The emitted summary dict, or `None` when disabled or already emitted.
@@ -2123,7 +2136,15 @@ class TurnTiming:
                 slow_threshold_ms=slow_threshold_ms,
             )
             encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
-            log_fn("Turn timing id=%s %s", self.turn_id, encoded)
+            target_log_fn = log_fn
+            if (
+                debug_log_fn is not None
+                and not payload.get("slow")
+                and not payload.get("failed")
+                and payload.get("outcome") in NORMAL_TURN_OUTCOMES
+            ):
+                target_log_fn = debug_log_fn
+            target_log_fn("Turn timing id=%s %s", self.turn_id, encoded)
             return payload
         except Exception:
             # Observability must never interrupt or fail a live turn.

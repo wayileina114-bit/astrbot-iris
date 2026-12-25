@@ -5,9 +5,10 @@
     size="x-small"
     variant="flat"
     :style="chipStyle"
-    :href="url"
-    target="_blank"
-    clickable
+    :href="url || undefined"
+    :target="url ? '_blank' : undefined"
+    :rel="url ? 'noopener noreferrer' : undefined"
+    :clickable="Boolean(url)"
   >
     <v-icon start size="x-small" color>mdi-link-variant</v-icon>
     <span>{{ domain || resultData.title || refIndex }}</span>
@@ -44,7 +45,18 @@ const resultData = computed(() => {
   return results?.[refIndex.value] || null;
 });
 
-const url = computed(() => resultData.value?.url || "");
+const url = computed(() => {
+  const raw = resultData.value?.url;
+  if (!raw || typeof raw !== "string") return "";
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:"
+      ? parsed.href
+      : "";
+  } catch {
+    return "";
+  }
+});
 
 const domain = computed(() => {
   if (!url.value) return "";

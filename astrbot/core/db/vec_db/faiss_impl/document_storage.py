@@ -1,10 +1,12 @@
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy import Column, DateTime, Text, bindparam
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import Field, MetaData, SQLModel, col, func, select, text
@@ -18,6 +20,7 @@ from astrbot.core.knowledge_base.retrieval.tokenizer import (
 
 FTS_TABLE_NAME = "documents_fts"
 FTS_REBUILD_BATCH_SIZE = 1000
+_METADATA_FILTER_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class BaseDocModel(SQLModel, table=False):
@@ -64,33 +67,21 @@ class DocumentStorage:
             # Create tables using SQLModel
             await conn.run_sync(BaseDocModel.metadata.create_all)
 
-            try:
-                await conn.execute(
-                    text(
-                        "ALTER TABLE documents ADD COLUMN kb_doc_id TEXT "
-                        "GENERATED ALWAYS AS (json_extract(metadata, '$.kb_doc_id')) STORED",
-                    ),
-                )
-                await conn.execute(
-                    text(
-                        "ALTER TABLE documents ADD COLUMN user_id TEXT "
-                        "GENERATED ALWAYS AS (json_extract(metadata, '$.user_id')) STORED",
-                    ),
-                )
-
-                # Create indexes
-                await conn.execute(
-                    text(
-                        "CREATE INDEX IF NOT EXISTS idx_documents_kb_doc_id ON documents(kb_doc_id)",
-                    ),
-                )
-                await conn.execute(
-                    text(
-                        "CREATE INDEX IF NOT EXISTS idx_documents_user_id ON documents(user_id)",
-                    ),
-                )
-            except BaseException:
-                pass
+            for ddl in (
+                "ALTER TABLE documents ADD COLUMN kb_doc_id TEXT "
+                "GENERATED ALWAYS AS (json_extract(metadata, '$.kb_doc_id')) STORED",
+                "ALTER TABLE documents ADD COLUMN user_id TEXT "
+                "GENERATED ALWAYS AS (json_extract(metadata, '$.user_id')) STORED",
+                "CREATE INDEX IF NOT EXISTS idx_documents_kb_doc_id ON documents(kb_doc_id)",
+                "CREATE INDEX IF NOT EXISTS idx_documents_user_id ON documents(user_id)",
+            ):
+                try:
+                    await conn.execute(text(ddl))
+                except OperationalError as exc:
+                    msg = str(exc).lower()
+                    if "duplicate column name" in msg or "already exists" in msg:
+                        continue
+                    raise
 
             await conn.execute(
                 text(
@@ -258,6 +249,8 @@ class DocumentStorage:
             query = select(Document)
 
             for key, val in metadata_filters.items():
+                if not isinstance(key, str) or not _METADATA_FILTER_KEY_RE.fullmatch(key):
+                    raise ValueError(f"Invalid metadata filter key: {key!r}")
                 query = query.where(
                     text(f"json_extract(metadata, '$.{key}') = :filter_{key}"),
                 ).params(**{f"filter_{key}": val})
@@ -424,6 +417,8 @@ class DocumentStorage:
             query = select(Document)
 
             for key, val in metadata_filters.items():
+                if not isinstance(key, str) or not _METADATA_FILTER_KEY_RE.fullmatch(key):
+                    raise ValueError(f"Invalid metadata filter key: {key!r}")
                 query = query.where(
                     text(f"json_extract(metadata, '$.{key}') = :filter_{key}"),
                 ).params(**{f"filter_{key}": val})
@@ -454,6 +449,10 @@ class DocumentStorage:
 
             if metadata_filters:
                 for key, val in metadata_filters.items():
+                    if not isinstance(key, str) or not _METADATA_FILTER_KEY_RE.fullmatch(
+                        key
+                    ):
+                        raise ValueError(f"Invalid metadata filter key: {key!r}")
                     query = query.where(
                         text(f"json_extract(metadata, '$.{key}') = :filter_{key}"),
                     ).params(**{f"filter_{key}": val})

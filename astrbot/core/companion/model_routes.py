@@ -50,14 +50,17 @@ def _name(value):
     return value.strip()[:300] if isinstance(value, str) and value.isprintable() else ""
 
 
-def _assignments(values, schema, *, companion, path=(), slot=""):
+def _assignments(values, schema, *, companion, path=(), emit_path=(), slot=""):
     """Visit declared model fields without serializing surrounding configuration."""
+    out_prefix = emit_path or path
     for key, meta in schema.items():
         if not isinstance(meta, Mapping):
             continue
         value = values.get(key)
         nested = (*path, key)
+        emit_nested = (*out_prefix, key)
         key_path = ".".join(nested)
+        emitted_key_path = ".".join(emit_nested)
         kind = meta.get("type")
         if kind == "object":
             if isinstance(value, Mapping) or companion:
@@ -66,10 +69,11 @@ def _assignments(values, schema, *, companion, path=(), slot=""):
                     meta.get("items", {}),
                     companion=companion,
                     path=nested,
+                    emit_path=emit_nested,
                     slot=slot,
                 )
         elif kind == "template_list" and isinstance(value, list):
-            for item in value:
+            for index, item in enumerate(value):
                 if not isinstance(item, Mapping):
                     continue
                 template = _name(item.get("__template_key") or item.get("template"))
@@ -79,6 +83,7 @@ def _assignments(values, schema, *, companion, path=(), slot=""):
                     fields,
                     companion=companion,
                     path=nested,
+                    emit_path=(*emit_nested, str(index)),
                     slot=_name(item.get("id")),
                 )
         elif kind == "string":
@@ -113,7 +118,7 @@ def _assignments(values, schema, *, companion, path=(), slot=""):
             yield (
                 path[0] if path else "",
                 {
-                    "path": key_path,
+                    "path": emitted_key_path,
                     "task": f"{slot} · {label}" if slot else label,
                     "value": _name(value),
                     "kind": "direct"

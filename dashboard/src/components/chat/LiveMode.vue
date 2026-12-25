@@ -81,6 +81,14 @@ const isProcessing = ref(false);  // 是否在处理
 
 // WebSocket
 let ws: WebSocket | null = null;
+let wsConnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearWsConnectTimer() {
+    if (wsConnectTimer) {
+        clearTimeout(wsConnectTimer);
+        wsConnectTimer = null;
+    }
+}
 
 // 音频相关
 let audioContext: AudioContext | null = null;
@@ -177,9 +185,6 @@ async function startLiveMode() {
         analyser.fftSize = 256;
         analyser.smoothingTimeConstant = 0.5;
 
-        // 启动能量更新循环
-        updateBotEnergy();
-
         // 3. 启动 VAD 录音
         await vadRecording.startRecording(
             // onSpeechStart 回调
@@ -238,6 +243,8 @@ async function startLiveMode() {
 
         isActive.value = true;
         isListening.value = true;
+        // Start energy loop only after isActive is true so rAF reschedules itself.
+        updateBotEnergy();
 
     } catch (error) {
         console.error('启动 Live Mode 失败:', error);
@@ -262,9 +269,12 @@ async function stopLiveMode() {
     }
 
     // 关闭 WebSocket
+    clearWsConnectTimer();
+    streamingBotActive = false;
     if (ws) {
-        ws.close();
+        const socket = ws;
         ws = null;
+        socket.close();
     }
 
     isActive.value = false;
@@ -283,60 +293,115 @@ function connectWebSocket(): Promise<void> {
 
         const wsUrl = chatApi.liveWebSocketUrl(token);
 
-        ws = new WebSocket(wsUrl);
+        const socket = new WebSocket(wsUrl);
+        ws = socket;
+        let settled = false;
+        clearWsConnectTimer();
+        wsConnectTimer = setTimeout(() => {
+            wsConnectTimer = null;
+            if (ws !== socket || settled) return;
+            if (socket.readyState !== WebSocket.OPEN) {
+                settled = true;
+                try {
+                    socket.close();
+                } catch {
+                    // ignore close errors on timed-out socket
+                }
+                reject(new Error('WebSocket 连接超时'));
+            }
+        }, 5000);
 
-        ws.onopen = () => {
+        socket.onopen = () => {
+            if (ws !== socket) return;
+            clearWsConnectTimer();
+            settled = true;
             console.log('[Live Mode] WebSocket 连接成功');
             resolve();
         };
 
-        ws.onerror = (error) => {
+        socket.onerror = (error) => {
+            if (ws !== socket) return;
+            clearWsConnectTimer();
             console.error('[Live Mode] WebSocket 错误:', error);
-            reject(error);
-        };
-
-        ws.onmessage = handleWebSocketMessage;
-
-        ws.onclose = () => {
-            console.log('[Live Mode] WebSocket 连接关闭');
-        };
-
-        // 超时处理
-        setTimeout(() => {
-            if (ws?.readyState !== WebSocket.OPEN) {
-                reject(new Error('WebSocket 连接超时'));
+            if (!settled) {
+                settled = true;
+                reject(error);
             }
-        }, 5000);
+        };
+
+        socket.onmessage = handleWebSocketMessage;
+
+        socket.onclose = () => {
+            console.log('[Live Mode] WebSocket 连接关闭');
+            if (!settled) {
+                settled = true;
+                reject(new Error('WebSocket 连接已关闭'));
+            }
+            if (ws !== socket) return;
+            clearWsConnectTimer();
+            ws = null;
+            streamingBotActive = false;
+            if (isActive.value || isListening.value || isProcessing.value) {
+                isActive.value = false;
+                isListening.value = false;
+                isProcessing.value = false;
+            }
+        };
     });
 }
 
 // 这些函数不再需要，VAD 库会自动处理语音检测和音频上传
 
+let streamingBotActive = false;
+
 function handleWebSocketMessage(event: MessageEvent) {
+    if (event.target && ws && event.target !== ws) return;
     try {
         const message = JSON.parse(event.data);
         const msgType = message.t;
 
         switch (msgType) {
             case 'user_msg':
+                streamingBotActive = false;
                 messages.value.push({
                     type: 'user',
                     text: message.data.text
                 });
                 break;
 
-            case 'bot_text_chunk':
+            case 'bot_text_chunk': {
+                const chunkText = String(message.data?.text ?? '');
+                if (streamingBotActive && messages.value.length > 0) {
+                    const last = messages.value[messages.value.length - 1];
+                    if (last.type === 'bot') {
+                        last.text += chunkText;
+                        break;
+                    }
+                }
                 messages.value.push({
                     type: 'bot',
-                    text: message.data.text
+                    text: chunkText
                 });
+                streamingBotActive = true;
                 break;
+            }
 
             case 'bot_msg':
+                if (streamingBotActive && messages.value.length > 0) {
+                    const last = messages.value[messages.value.length - 1];
+                    if (last.type === 'bot') {
+                        last.text = message.data.text;
+                        streamingBotActive = false;
+                        isProcessing.value = false;
+                        isListening.value = true;
+                        break;
+                    }
+                }
                 messages.value.push({
                     type: 'bot',
                     text: message.data.text
                 });
+                streamingBotActive = false;
                 isProcessing.value = false;
                 isListening.value = true;
                 break;
@@ -353,12 +418,14 @@ function handleWebSocketMessage(event: MessageEvent) {
 
             case 'end':
                 // 处理完成
+                streamingBotActive = false;
                 isProcessing.value = false;
                 isListening.value = true;
                 break;
 
             case 'error':
                 console.error('[Live Mode] 错误:', message.data);
+                streamingBotActive = false;
                 alert('处理出错: ' + message.data);
                 isProcessing.value = false;
                 isListening.value = true;
@@ -638,7 +705,7 @@ onBeforeUnmount(() => {
 
 .status-text {
     font-size: 24px;
-    color: var(--v-theme-on-surface);
+    color: rgb(var(--v-theme-on-surface));
     margin-bottom: 40px;
     font-family: 'Outfit', sans-serif;
 }

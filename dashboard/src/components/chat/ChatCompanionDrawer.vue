@@ -126,8 +126,8 @@ function kindLabelOf(rawKind: unknown): string {
 
 function normalizeUnitPct(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  const scaled = value <= 1 ? value * 100 : value;
-  return Math.max(0, Math.min(100, Math.round(scaled)));
+  // desk.mood values are strictly defined in [0.0, 1.0].
+  return Math.max(0, Math.min(100, Math.round(value * 100)));
 }
 
 function parseDeskState(data: Record<string, unknown>) {
@@ -135,10 +135,8 @@ function parseDeskState(data: Record<string, unknown>) {
     data.cat_posture && typeof data.cat_posture === "object"
       ? (data.cat_posture as Record<string, unknown>)
       : null;
-  if (posture) {
-    postureLabel.value = str(posture.label, 32);
-    postureLine.value = str(posture.line, 120);
-  }
+  postureLabel.value = posture ? str(posture.label, 32) : "";
+  postureLine.value = posture ? str(posture.line, 120) : "";
 
   const skyRaw = str(data.sky_phase, 32).toLowerCase();
   skyLabel.value = SKY_LABELS[skyRaw] || str(data.sky_phase, 24);
@@ -147,9 +145,7 @@ function parseDeskState(data: Record<string, unknown>) {
     data.clock && typeof data.clock === "object"
       ? (data.clock as Record<string, unknown>)
       : null;
-  if (clock) {
-    localTime.value = str(clock.local_time, 16);
-  }
+  localTime.value = clock ? str(clock.local_time, 16) : "";
 
   const moodObj =
     data.mood && typeof data.mood === "object"
@@ -168,6 +164,8 @@ function parseDeskState(data: Record<string, unknown>) {
       }
     }
     moodChips.value = chips;
+  } else {
+    moodChips.value = [];
   }
 
   const notes: DeskNoteItem[] = [];
@@ -297,6 +295,8 @@ async function fetchCompanionState() {
     hasLoaded.value = true;
     if (okCount === 0) {
       errorHint.value = "暂时连不上伴生空间，请确认插件已启用并完成鉴权。";
+    } else if (okCount === 1) {
+      errorHint.value = "部分伴生状态同步失败，当前展示可能不是最新。";
     }
   } finally {
     if (fetchAbort === controller) {
@@ -399,6 +399,9 @@ function openCompanion(query?: Record<string, string>) {
           </div>
 
           <div v-else key="content" class="sync-content-stack">
+            <div v-if="errorHint" class="sync-state sync-state--muted" role="status">
+              <p class="sync-empty-copy">{{ errorHint }}</p>
+            </div>
           <section
             v-if="postureLabel || postureLine || skyLabel || moodChips.length"
             class="sync-card"

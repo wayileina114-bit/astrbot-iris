@@ -85,6 +85,7 @@ export const INDEX_STATE_LABELS: Record<string, string> = {
 
 export const SAVE_STATE_LABELS: Record<string, string> = {
   saved: '已保存',
+  saved_reload_failed: '已保存，但重载失败',
   available: '已同步',
   committed: '已提交',
   stale: '版本过期',
@@ -136,21 +137,27 @@ export const MOOD_LABELS: Record<string, string> = {
 export function mapLabel(
   dict: Record<string, string>,
   raw: string | null | undefined,
-  fallback = '',
+  fallback?: string,
 ): string {
   const key = String(raw ?? '').trim();
-  if (!key) return fallback;
+  if (!key) return fallback ?? '';
   const lower = key.toLowerCase();
-  return dict[key] ?? dict[lower] ?? fallback ?? key;
+  if (Object.hasOwn(dict, key)) return dict[key];
+  if (Object.hasOwn(dict, lower)) return dict[lower];
+  return fallback ?? key;
 }
 
 export function formatApiState(raw: string | null | undefined): string {
   const key = String(raw ?? '').trim().toLowerCase();
   if (!key) return '未知状态';
-  return SAVE_STATE_LABELS[key] ?? JOB_STATE_LABELS[key] ?? INDEX_STATE_LABELS[key] ?? '异常状态';
+  if (Object.hasOwn(SAVE_STATE_LABELS, key)) return SAVE_STATE_LABELS[key];
+  if (Object.hasOwn(JOB_STATE_LABELS, key)) return JOB_STATE_LABELS[key];
+  if (Object.hasOwn(INDEX_STATE_LABELS, key)) return INDEX_STATE_LABELS[key];
+  return '异常状态';
 }
 
 export function normalizeUnitPercent(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
   const n = Number(raw);
   if (!Number.isFinite(n)) return null;
   const pct = n > 1 ? n : n * 100;

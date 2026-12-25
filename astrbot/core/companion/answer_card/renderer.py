@@ -11,8 +11,10 @@ from .lecture import plot_html
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 
-_LECTURE_OPEN_RE = re.compile(r"(?m)^ {0,3}~{4,}lecture[ \t]*$")
-_LECTURE_CLOSE_RE = re.compile(r"(?m)^ {0,3}~{4,}[ \t]*$")
+_LECTURE_OPEN_RE = re.compile(r"^ {0,3}(~{4,})lecture[ \t]*$")
+_FENCE_RE = re.compile(r"^ {0,3}(~{3,}|`{3,})(.*)$")
+_RENDER_TIMEOUT_SECONDS = 30.0
+_MAX_RENDER_PAGES = 12
 _PLOT_FENCE_RE = re.compile(r"```answer-plot[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)\r?\n```", re.DOTALL)
 _DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
@@ -23,27 +25,63 @@ _RICH_STRUCTURE_RE = re.compile(
 
 
 def _unwrap_lecture_blocks(content: str) -> tuple[str, bool]:
-    """Unwrap outer ~~~~lecture fences while quoting any nested lecture fences."""
+    """Unwrap outer ~~~~lecture fences while preserving nested fences."""
     lines = content.splitlines()
     out: list[str] = []
     depth = 0
+    outer_fence_len = 0
+    inner_fence_char = ""
+    inner_fence_len = 0
     saw_lecture = False
     for line in lines:
-        if _LECTURE_OPEN_RE.match(line):
+        open_match = _LECTURE_OPEN_RE.match(line)
+        if open_match and inner_fence_len == 0:
             saw_lecture = True
             if depth == 0:
                 depth = 1
+                outer_fence_len = len(open_match.group(1))
                 continue
             # Render any nested lecture fences as quoted source, not another layout.
             depth += 1
             out.append("> " + line)
             continue
-        if depth > 0 and _LECTURE_CLOSE_RE.match(line):
-            depth -= 1
-            if depth == 0:
-                continue
-            out.append("> " + line)
-            continue
+        if depth > 0:
+            fence_match = _FENCE_RE.match(line)
+            if fence_match:
+                fence_token = fence_match.group(1)
+                fence_char = fence_token[0]
+                fence_len = len(fence_token)
+                rest = fence_match.group(2).strip()
+                if inner_fence_len > 0:
+                    if (
+                        fence_char == inner_fence_char
+                        and not rest
+                        and fence_len >= inner_fence_len
+                    ):
+                        inner_fence_char = ""
+                        inner_fence_len = 0
+                    out.append("> " + line if depth > 1 else line)
+                    continue
+                if fence_char == "`":
+                    # Backtick info strings cannot contain backticks in CommonMark.
+                    if "`" not in rest:
+                        inner_fence_char = "`"
+                        inner_fence_len = fence_len
+                    out.append("> " + line if depth > 1 else line)
+                    continue
+                if not rest and fence_len >= outer_fence_len and depth == 1:
+                    depth = 0
+                    outer_fence_len = 0
+                    continue
+                if not rest and depth > 1:
+                    depth -= 1
+                    out.append("> " + line)
+                    continue
+                if rest or fence_len < outer_fence_len:
+                    inner_fence_char = "~"
+                    inner_fence_len = fence_len
+                    out.append("> " + line if depth > 1 else line)
+                    continue
         out.append("> " + line if depth > 1 else line)
     return "\n".join(out), saw_lecture
 
@@ -389,94 +427,104 @@ class CardRenderer:
                 )
 
             try:
-                await context.route("**/*", local_resource)
-                page = await context.new_page()
-                await page.set_content(document_html, wait_until="load")
-                await page.evaluate(
-                    """() => {
-                    for (const image of document.querySelectorAll('.content img')) {
-                        const span = document.createElement('span');
-                        span.textContent = '[图片' + (image.alt ? '：' + image.alt : '') + ']';
-                        image.replaceWith(span);
-                    }
-                    for (const element of document.querySelectorAll('.content pre, .content svg')) {
-                        const available = element.parentElement.clientWidth;
-                        if (available > 0 && element.scrollWidth > available) {
-                            element.style.maxWidth = available + 'px';
+                async with asyncio.timeout(_RENDER_TIMEOUT_SECONDS):
+                    await context.route("**/*", local_resource)
+                    page = await context.new_page()
+                    await page.set_content(document_html, wait_until="load")
+                    await page.evaluate(
+                        """() => {
+                        for (const image of document.querySelectorAll('.content img')) {
+                            const span = document.createElement('span');
+                            span.textContent = '[图片' + (image.alt ? '：' + image.alt : '') + ']';
+                            image.replaceWith(span);
                         }
-                    }
-                    }"""
-                )
-                await page.evaluate(
-                    """async () => {
-                    if (window.katex) {
-                        for (const el of document.querySelectorAll('.content .math')) {
-                            try {
-                                window.katex.render(el.textContent, el, {
-                                    displayMode: el.classList.contains('display'),
-                                    throwOnError: false,
-                                    strict: 'ignore',
-                                });
-                            } catch (e) {}
+                        for (const element of document.querySelectorAll('.content pre, .content svg')) {
+                            const available = element.parentElement.clientWidth;
+                            if (available > 0 && element.scrollWidth > available) {
+                                element.style.maxWidth = available + 'px';
+                            }
                         }
-                    }
-                    if (document.fonts && document.fonts.ready) {
-                        await document.fonts.ready;
-                    }
-                    }"""
-                )
-                dims = await page.evaluate(
-                    """() => {
-                    const el = document.querySelector('.content');
-                    const rectBottom = el ? Math.ceil(el.getBoundingClientRect().bottom + window.scrollY + 28) : 0;
-                    const scrollH = Math.ceil(Math.max(
-                        document.documentElement ? document.documentElement.scrollHeight : 0,
-                        document.body ? document.body.scrollHeight : 0
-                    ));
-                    const scrollW = Math.ceil(Math.max(
-                        document.documentElement ? document.documentElement.scrollWidth : 0,
-                        document.body ? document.body.scrollWidth : 0
-                    ));
-                    return {
-                        width: Math.max(1, Math.min(844, scrollW || 844)),
-                        height: Math.max(1, Math.min(rectBottom || scrollH || 1, scrollH || rectBottom || 1)),
-                    };
-                    }"""
-                )
-                clip_width = int(dims["width"])
-                total_height = int(dims["height"])
-                max_page_height = 6000
-                pages: list[bytes] = []
-                if total_height > max_page_height:
-                    # Split evenly so the last page is never a tiny sliver.
-                    page_count = -(-total_height // max_page_height)
-                    max_page_height = -(-total_height // page_count)
-                if total_height <= max_page_height:
-                    pages.append(
-                        await page.screenshot(
-                            type="png",
-                            full_page=True,
-                            clip={"x": 0, "y": 0, "width": clip_width, "height": total_height},
-                        )
+                        }"""
                     )
-                else:
-                    offset = 0
-                    while offset < total_height:
-                        clip_height = min(max_page_height, total_height - offset)
+                    await page.evaluate(
+                        """async () => {
+                        if (window.katex) {
+                            for (const el of document.querySelectorAll('.content .math')) {
+                                try {
+                                    window.katex.render(el.textContent, el, {
+                                        displayMode: el.classList.contains('display'),
+                                        throwOnError: false,
+                                        strict: 'ignore',
+                                    });
+                                } catch (e) {}
+                            }
+                        }
+                        if (document.fonts && document.fonts.ready) {
+                            await document.fonts.ready;
+                        }
+                        }"""
+                    )
+                    dims = await page.evaluate(
+                        """() => {
+                        const el = document.querySelector('.content');
+                        const rectBottom = el ? Math.ceil(el.getBoundingClientRect().bottom + window.scrollY + 28) : 0;
+                        const scrollH = Math.ceil(Math.max(
+                            document.documentElement ? document.documentElement.scrollHeight : 0,
+                            document.body ? document.body.scrollHeight : 0
+                        ));
+                        const scrollW = Math.ceil(Math.max(
+                            document.documentElement ? document.documentElement.scrollWidth : 0,
+                            document.body ? document.body.scrollWidth : 0
+                        ));
+                        return {
+                            width: Math.max(1, Math.min(844, scrollW || 844)),
+                            height: Math.max(1, Math.min(rectBottom || scrollH || 1, scrollH || rectBottom || 1)),
+                        };
+                        }"""
+                    )
+                    clip_width = int(dims["width"])
+                    total_height = int(dims["height"])
+                    max_page_height = 6000
+                    pages: list[bytes] = []
+                    if total_height > max_page_height:
+                        # Split evenly so the last page is never a tiny sliver.
+                        page_count = -(-total_height // max_page_height)
+                        if page_count > _MAX_RENDER_PAGES:
+                            raise ValueError(
+                                f"Answer card exceeds maximum page limit ({page_count} > {_MAX_RENDER_PAGES})"
+                            )
+                        max_page_height = -(-total_height // page_count)
+                    if total_height <= max_page_height:
                         pages.append(
                             await page.screenshot(
                                 type="png",
                                 full_page=True,
                                 clip={
                                     "x": 0,
-                                    "y": offset,
+                                    "y": 0,
                                     "width": clip_width,
-                                    "height": clip_height,
+                                    "height": total_height,
                                 },
                             )
                         )
-                        offset += clip_height
-                return pages
+                    else:
+                        offset = 0
+                        while offset < total_height:
+                            clip_height = min(max_page_height, total_height - offset)
+                            pages.append(
+                                await page.screenshot(
+                                    type="png",
+                                    full_page=True,
+                                    clip={
+                                        "x": 0,
+                                        "y": offset,
+                                        "width": clip_width,
+                                        "height": clip_height,
+                                    },
+                                )
+                            )
+                            offset += clip_height
+                    return pages
             finally:
                 await context.close()
 

@@ -205,4 +205,25 @@ watch(() => props.initialTab, (val) => {
   .cdx-body { padding: 0 12px 20px; }
   .cdx-body > * { padding-top: 12px; }
 }
+
+@media print {
+  .cdx-shell {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .cdx-bar {
+    display: none !important;
+  }
+  .cdx-body,
+  .cdx-body.is-split {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  .cdx-body > * {
+    padding-top: 0 !important;
+  }
+}
 </style>

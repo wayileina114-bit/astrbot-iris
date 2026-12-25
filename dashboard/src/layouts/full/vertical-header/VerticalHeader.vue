@@ -1176,7 +1176,7 @@ onMounted(async () => {
               'action-btn',
               isChatPath ? 'chat-action-btn' : 'mr-4',
             ]"
-            :color="isChatPath ? undefined : 'var(--v-theme-surface)'"
+            :color="isChatPath ? undefined : 'surface'"
             :variant="isChatPath ? 'text' : 'flat'"
             rounded="sm"
             icon
@@ -2686,6 +2686,13 @@ html[data-astrbot-desktop-platform='macos'] .top-header.chat-mode-header.chat-mo
   width: 74px !important;
   min-width: 74px !important;
   justify-content: center;
+}
+
+@media (max-width: 600px) {
+  .top-header .header-actions .action-btn {
+    width: 32px !important;
+    min-width: 32px !important;
+  }
 }
 
 .header-caption-btns {

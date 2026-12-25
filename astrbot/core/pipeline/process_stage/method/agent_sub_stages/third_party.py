@@ -252,6 +252,8 @@ class ThirdPartyAgentSubStage(Stage):
                     result_content_type=ResultContentType.STREAMING_FINISH,
                 ),
             )
+            # Second yield lets downstream ResultDecorateStage observe STREAMING_FINISH.
+            yield
 
     async def _handle_non_streaming_response(
         self,

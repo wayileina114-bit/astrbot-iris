@@ -743,7 +743,7 @@ const handleBridgeRequest = async (message) => {
       anchor.remove();
       setTimeout(() => {
         URL.revokeObjectURL(blobUrl);
-      }, 0);
+      }, 10_000);
       sendBridgeResponse(
         requestId,
         true,
@@ -790,6 +790,9 @@ const handleBridgeRequest = async (message) => {
         return;
       }
       if (!response.ok) {
+        if (response.status === 401) {
+          postToIframe({ kind: "auth_changed", reason: "http_401" }, requestViewEpoch);
+        }
         const errorMessage = await getFetchErrorMessage(
           response,
           `Plugin SSE request failed with status ${response.status}.`,
@@ -1004,7 +1007,7 @@ watch([currentRouteQueryKey, () => shellBus.routeReinvokeSeq], () => {
     sendIframeContext();
   }
 });
-watch([locale, () => customizer.uiTheme], () => {
+watch([locale, () => customizer.uiTheme, () => customizer.isDark], () => {
   if (!loading.value && iframeReady && plugin.value && page.value && iframeSrc.value) {
     sendIframeContext();
   }

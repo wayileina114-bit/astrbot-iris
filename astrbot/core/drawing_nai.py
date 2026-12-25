@@ -452,16 +452,18 @@ def translate_nai_tags(prompt):
             )
         joined = "".join(rebuilt)
         joined = re.sub(r"\s*,\s*", ", ", joined)
-        return joined.strip()
+        return joined
 
-    token_pattern = re.compile(f"({_QUOTED_TEXT.pattern})|([^\"'“‘「『《]+)")
+    token_pattern = re.compile(
+        f"(?P<quoted>{_QUOTED_TEXT.pattern})|([^\"'“‘「『《]+|[\"'“‘「『《])"
+    )
     out: list[str] = []
     for token in token_pattern.finditer(prompt):
-        if token.lastindex is not None and token.lastindex <= _QUOTED_TEXT.groups:
+        if token.group("quoted") is not None:
             out.append(token.group(0))
         else:
             out.append(translate_segment(token.group(0)))
-    return "".join(out)
+    return "".join(out).strip()
 
 
 def nai_headcount(characters):

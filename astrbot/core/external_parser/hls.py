@@ -11,7 +11,11 @@ from urllib.parse import urljoin, urlsplit
 
 import m3u8
 
-from astrbot.core.source_images import ResourceSizeError, SourceImages
+from astrbot.core.source_images import (
+    ResourceSizeError,
+    SourceImages,
+    _is_public_redirect_host,
+)
 from astrbot.core.utils.source_media_probe import probe_media, run_media_command
 
 
@@ -49,11 +53,24 @@ class HlsPlan:
 
 
 def _uri(base: str, raw) -> str:
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str):
         raise ValueError("HLS URI is missing")
-    resolved = urljoin(base, raw.strip())
-    parsed = urlsplit(resolved)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    target = raw.strip()
+    if not target or "\r" in target or "\n" in target:
+        raise ValueError("HLS URI is missing")
+    try:
+        resolved = urljoin(base, target)
+        parsed = urlsplit(resolved)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("HLS URI scheme or host is invalid") from exc
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or not _is_public_redirect_host(parsed.hostname)
+    ):
         raise ValueError("HLS URI scheme or host is invalid")
     return resolved
 

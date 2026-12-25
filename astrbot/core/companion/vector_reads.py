@@ -454,7 +454,6 @@ class CompanionVectorReads:
         exact_input = (request_kind == "source_numeric_preparation_v2") & (
             request_identity == logical
         )
-        candidate_input = legacy_input | exact_input
 
         def same_input(job):
             recorded = json.loads(job.request)
@@ -514,17 +513,23 @@ class CompanionVectorReads:
                     event, prepared, [], read_only=True, check_all_sources=True
                 ) as (session, _evidence):
                     if previous is None and not post_check and not in_post_settlement_auth():
-                        unresolved = await session.execute(
-                            select(
-                                ExternalActionJob.request, ExternalActionJob.source_refs
-                            ).where(
-                                ExternalActionJob.account == account,
-                                ExternalActionJob.namespace == namespace,
-                                ExternalActionJob.fingerprint != fingerprint,
-                                ExternalActionJob.state.in_(["requested", "unknown"]),
-                                candidate_input,
-                            )
+                        unresolved_base = select(
+                            ExternalActionJob.request, ExternalActionJob.source_refs
+                        ).where(
+                            ExternalActionJob.account == account,
+                            ExternalActionJob.namespace == namespace,
+                            ExternalActionJob.fingerprint != fingerprint,
+                            ExternalActionJob.state.in_(["requested", "unknown"]),
+                            func.json_valid(ExternalActionJob.request),
                         )
+                        # Split legacy and exact lookups with UNION ALL so SQLite
+                        # can satisfy json_valid(request) via ix_numeric_receipt_candidate.
+                        unresolved_matches = (
+                            unresolved_base.where(legacy_input)
+                            .union_all(unresolved_base.where(exact_input))
+                            .subquery()
+                        )
+                        unresolved = await session.execute(select(unresolved_matches))
                         if any(same_input(job) for job in unresolved):
                             return ActionAuthorizationDenied.UNRESOLVED_SUBMISSION
                 actual = current()

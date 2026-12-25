@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useDelayedLoading } from '../../../../dashboard/src/utils/livingMotion';
-import { BookOpen, RefreshCw, Search, Sparkles } from '@lucide/vue';
+import { BookOpen, Download, Printer, RefreshCw, Search, Sparkles } from '@lucide/vue';
 import type { PluginBridge } from '@shared/bridge';
 import { DIARY_KIND_LABELS, mapLabel } from '@shared/labels';
 import type { DiarySummary } from '@shared/types';
@@ -41,6 +41,67 @@ const filtered = computed(() => {
 });
 
 const wordCount = computed(() => detailText.value.replace(/\s+/g, '').length);
+
+function quoteYaml(value: string): string {
+  return `"${String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r\n|\r|\n|\u2028|\u2029/g, ' ')}"`;
+}
+
+function safeFileSegment(value: string): string {
+  const cleaned = String(value ?? '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-')
+    .replace(/\s+/g, '_')
+    .replace(/^[-._]+|[-._]+$/g, '')
+    .slice(0, 48);
+  return cleaned || 'diary';
+}
+
+function exportCurrentMarkdown() {
+  if (!selected.value || !detailText.value) return;
+  const entry = selected.value;
+  const title = cleanTitle(entry);
+  const kindLabel = detailKind.value || entry.kind || '';
+  const content = [
+    '---',
+    `title: ${quoteYaml(title)}`,
+    `date: ${quoteYaml(entry.date)}`,
+    ...(kindLabel ? [`kind: ${quoteYaml(mapLabel(DIARY_KIND_LABELS, kindLabel, kindLabel))}`] : []),
+    `revision: ${entry.revision}`,
+    '---',
+    '',
+    `# ${title}`,
+    '',
+    detailText.value.trimEnd(),
+    '',
+  ].join('\n');
+  const filename = `iris-diary-${safeFileSegment(entry.date)}-${safeFileSegment(title)}.md`;
+  try {
+    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    emit('toast', 'ok', `已导出 ${filename}`);
+  } catch {
+    emit('toast', 'err', '导出 Markdown 失败');
+  }
+}
+
+function printCurrentDiary() {
+  if (!selected.value || !detailText.value) return;
+  try {
+    window.print();
+  } catch {
+    emit('toast', 'warn', '当前环境不支持直接打印，可改用导出 MD');
+  }
+}
 
 function cleanTitle(entry: DiarySummary) {
   const t = (entry.title || '').replace(/^#+\s*/, '').trim();
@@ -222,6 +283,12 @@ onMounted(() => {
       <template v-if="selected" #actions>
         <span class="od-pill od-pill--mono">{{ wordCount }} 字</span>
         <span class="od-pill od-pill--mono">REV {{ selected.revision }}</span>
+        <button type="button" class="od-btn od-btn--sm od-btn--icon" aria-label="导出 Markdown" title="导出 Markdown" :disabled="loadingDetail || !detailText" @click="exportCurrentMarkdown">
+          <Download :size="13" />
+        </button>
+        <button type="button" class="od-btn od-btn--sm od-btn--icon" aria-label="打印手札" title="打印手札" :disabled="loadingDetail || !detailText" @click="printCurrentDiary">
+          <Printer :size="13" />
+        </button>
         <button type="button" class="od-btn od-btn--sm" :disabled="naming || loadingDetail" @click="authorTitle">
           <Sparkles :size="13" />
           <span>{{ naming ? '构思中…' : '让猫猫起标题' }}</span>
@@ -285,6 +352,11 @@ onMounted(() => {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-muted);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.dy-search-wrap:focus-within {
+  border-bottom-color: var(--border-focus);
+  box-shadow: inset 0 -1px 0 var(--border-focus);
 }
 .dy-search-wrap input {
   flex: 1;
@@ -379,5 +451,60 @@ onMounted(() => {
   .dy-reader { height: auto; }
   .dy-reader :deep(.od-panel-body) { overflow-y: visible; }
   .dy-list { max-height: 220px; }
+}
+
+@media print {
+  .dy-layout {
+    display: block;
+    height: auto;
+    max-width: none;
+  }
+  .dy-list-card,
+  .dy-reader :deep(.od-panel-actions),
+  .iris-load-bar {
+    display: none !important;
+  }
+  .dy-reader {
+    border: 0 !important;
+    box-shadow: none !important;
+    background: #fff !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    height: auto !important;
+  }
+  .dy-reader :deep(.od-panel-head) {
+    background: #fff !important;
+    border-bottom: 1px solid #d4d4d8 !important;
+    padding: 0 0 12px !important;
+    margin-bottom: 16px;
+  }
+  .dy-reader :deep(.od-panel-title) {
+    color: #111 !important;
+    font-size: 18px !important;
+  }
+  .dy-reader :deep(.od-panel-sub) {
+    color: #52525b !important;
+  }
+  .dy-reader :deep(.od-panel-body) {
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+  .dy-reader-stage {
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+  .dy-article {
+    max-width: 100%;
+    margin: 0;
+  }
+  .dy-article .od-pill {
+    color: #3f3f46 !important;
+    background: #f4f4f5 !important;
+    border: 1px solid #d4d4d8 !important;
+    box-shadow: none !important;
+  }
+  .dy-body {
+    color: #111 !important;
+  }
 }
 </style>

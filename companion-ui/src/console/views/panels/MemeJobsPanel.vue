@@ -57,16 +57,20 @@ async function operate(op: 'start' | 'pause' | 'resume' | 'recover') {
     emit('toast', 'warn', '结果未决，请核对子任务记录后确认恢复');
     return;
   }
+  const normalizedConcurrency = Number.isFinite(Number(concurrency.value))
+    ? Math.max(1, Math.min(16, Math.round(Number(concurrency.value))))
+    : 2;
+  concurrency.value = normalizedConcurrency;
   reviewJob.value = '';
   const epoch = ++generation;
   busy.value = true;
   try {
     const body: Record<string, any> =
       op === 'start'
-        ? { operation: op, pack_id: packId.value, mode: mode.value, force: force.value, concurrency: concurrency.value }
+        ? { operation: op, pack_id: packId.value, mode: mode.value, force: force.value, concurrency: normalizedConcurrency }
         : { operation: op, job_id: job.value?.job_id };
     if (op === 'recover') body.expected_revision = job.value?.review_revision;
-    if (op === 'resume') body.concurrency = concurrency.value;
+    if (op === 'resume') body.concurrency = normalizedConcurrency;
     const key = JSON.stringify(body);
     if (op !== 'pause') {
       const id = requests.get(key) ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
@@ -122,7 +126,7 @@ onMounted(() => { if (props.bridgeReady) void load(); });
           { label: '仅重试失败项', value: 'retry_failed' },
         ]"
       />
-      <input v-model.number="concurrency" class="od-input mono" type="number" min="1" max="8" aria-label="并发数" />
+      <input v-model.number="concurrency" class="od-input mono" type="number" min="1" max="16" aria-label="并发数" />
     </div>
 
     <div class="mj-actions">

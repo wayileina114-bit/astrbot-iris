@@ -455,17 +455,17 @@
                                                                 size="x-small"
                                                                 color="warning"
                                                                 variant="tonal"
-                                                                @click="revokeApiKey(item.key_id)"
+                                                                @click="requestApiKeyAction('revoke', item.key_id)"
                                                             >
-                                                                {{ tm('apiKey.revoke') }}
+                                                                {{ apiKeyConfirmAction.type === 'revoke' && apiKeyConfirmAction.keyId === item.key_id ? t('core.common.confirm') : tm('apiKey.revoke') }}
                                                             </v-btn>
                                                             <v-btn
                                                                 size="x-small"
                                                                 color="error"
                                                                 variant="tonal"
-                                                                @click="deleteApiKey(item.key_id)"
+                                                                @click="requestApiKeyAction('delete', item.key_id)"
                                                             >
-                                                                {{ tm('apiKey.delete') }}
+                                                                {{ apiKeyConfirmAction.type === 'delete' && apiKeyConfirmAction.keyId === item.key_id ? t('core.common.confirm') : tm('apiKey.delete') }}
                                                             </v-btn>
                                                         </div>
                                                     </td>
@@ -1062,9 +1062,20 @@ const handleConfigSave2faConfirm = async (payload) => {
 };
 
 const handleConfigSave2faCancel = () => {
-    if (systemConfigLastSavedSnapshot.value) {
+    if (systemConfigLastSavedSnapshot.value && systemConfigData.value) {
         try {
-            systemConfigData.value = JSON.parse(systemConfigLastSavedSnapshot.value);
+            const saved = JSON.parse(systemConfigLastSavedSnapshot.value);
+            // Revert only the 2FA section so unrelated pending edits are preserved.
+            if (saved?.dashboard && typeof saved.dashboard === 'object') {
+                if (!systemConfigData.value.dashboard) {
+                    systemConfigData.value.dashboard = {};
+                }
+                if ('totp' in saved.dashboard) {
+                    systemConfigData.value.dashboard.totp = saved.dashboard.totp;
+                } else {
+                    delete systemConfigData.value.dashboard.totp;
+                }
+            }
         } catch (_) {
             // Ignore invalid snapshots.
         }
@@ -1149,6 +1160,27 @@ const createApiKey = async () => {
     }
 };
 
+const apiKeyConfirmAction = ref({ type: '', keyId: '', timer: null });
+
+const requestApiKeyAction = async (type, keyId) => {
+    const current = apiKeyConfirmAction.value;
+    if (current.type === type && current.keyId === keyId) {
+        if (current.timer) clearTimeout(current.timer);
+        apiKeyConfirmAction.value = { type: '', keyId: '', timer: null };
+        if (type === 'revoke') {
+            await revokeApiKey(keyId);
+        } else {
+            await deleteApiKey(keyId);
+        }
+        return;
+    }
+    if (current.timer) clearTimeout(current.timer);
+    const timer = setTimeout(() => {
+        apiKeyConfirmAction.value = { type: '', keyId: '', timer: null };
+    }, 4000);
+    apiKeyConfirmAction.value = { type, keyId, timer };
+};
+
 const revokeApiKey = async (keyId) => {
     try {
         const res = await apiKeyApi.revoke(keyId);
@@ -1229,6 +1261,10 @@ onUnmounted(() => {
     if (systemConfigAutoSaveTimer.value) {
         clearTimeout(systemConfigAutoSaveTimer.value);
         systemConfigAutoSaveTimer.value = null;
+    }
+    if (apiKeyConfirmAction.value.timer) {
+        clearTimeout(apiKeyConfirmAction.value.timer);
+        apiKeyConfirmAction.value = { type: '', keyId: '', timer: null };
     }
 });
 </script>

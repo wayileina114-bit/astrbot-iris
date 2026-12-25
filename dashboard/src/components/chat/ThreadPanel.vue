@@ -39,7 +39,7 @@
           :placeholder="tm('thread.placeholder')"
           rows="1"
           :disabled="sending"
-          @keydown.enter.exact.prevent="send"
+          @keydown.enter.exact="handleEnter"
         ></textarea>
         <v-btn
           class="thread-send-button"
@@ -57,7 +57,7 @@
 
 <script setup lang="ts">
 import "@/components/chat/chatPanelTransition.css";
-import { nextTick, ref, watch } from "vue";
+import { nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { chatApi } from "@/api/v1";
 import { fetchWithAuth } from "@/api/http";
 import {
@@ -98,12 +98,32 @@ const messages = ref<ChatRecord[]>([]);
 const draft = ref("");
 const sending = ref(false);
 const messagesEl = ref<HTMLElement | null>(null);
+let activeAbort: AbortController | null = null;
+let threadLoadSeq = 0;
+
+function cancelActiveRequest() {
+  if (activeAbort) {
+    activeAbort.abort();
+    activeAbort = null;
+    sending.value = false;
+  }
+}
+
+function handleEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  void send();
+}
+
+onBeforeUnmount(cancelActiveRequest);
 
 watch(
   () => props.thread?.thread_id,
   (threadId) => {
+    cancelActiveRequest();
+    threadLoadSeq += 1;
     if (threadId) {
-      loadThread(threadId);
+      loadThread(threadId, threadLoadSeq);
     } else {
       messages.value = [];
     }
@@ -115,13 +135,19 @@ function close() {
   emit("update:modelValue", false);
 }
 
-async function loadThread(threadId: string) {
+async function loadThread(threadId: string, loadSeq = threadLoadSeq) {
   try {
     const response = await chatApi.getThread(threadId);
+    if (loadSeq !== threadLoadSeq || props.thread?.thread_id !== threadId) {
+      return;
+    }
     const history = response.data?.data?.history || [];
     messages.value = history.map(normalizeRecord);
     scrollToBottom();
   } catch (error) {
+    if (loadSeq !== threadLoadSeq || props.thread?.thread_id !== threadId) {
+      return;
+    }
     console.error("Failed to load thread:", error);
     messages.value = [];
   }
@@ -155,7 +181,9 @@ async function send() {
   const threadBotRecord = messages.value[messages.value.length - 1];
   scrollToBottom();
 
+  cancelActiveRequest();
   const abort = new AbortController();
+  activeAbort = abort;
   sending.value = true;
   try {
     const selection = props.getProviderSelection();
@@ -184,13 +212,20 @@ async function send() {
       scrollToBottom();
     });
   } catch (error) {
+    if ((error as Error)?.name === "AbortError") return;
+    if (!draft.value.trim()) {
+      draft.value = text;
+    }
     appendPlain(
       threadBotRecord,
       `\n\n${String((error as Error)?.message || error)}`,
     );
     console.error("Failed to send thread message:", error);
   } finally {
-    sending.value = false;
+    if (activeAbort === abort) {
+      activeAbort = null;
+      sending.value = false;
+    }
   }
 }
 
@@ -218,6 +253,9 @@ async function handleButtonClick(payload: {
     scrollToBottom();
   };
 
+  cancelActiveRequest();
+  const abort = new AbortController();
+  activeAbort = abort;
   sending.value = true;
   try {
     const response = await fetchWithAuth(
@@ -235,6 +273,7 @@ async function handleButtonClick(payload: {
           ],
           flags: buildChatRequestFlags(),
         }),
+        signal: abort.signal,
       },
     );
     if (!response.ok || !response.body) {
@@ -249,6 +288,7 @@ async function handleButtonClick(payload: {
       scrollToBottom();
     });
   } catch (error) {
+    if ((error as Error)?.name === "AbortError") return;
     showBotRecord();
     appendPlain(
       botRecord,
@@ -256,7 +296,10 @@ async function handleButtonClick(payload: {
     );
     console.error("Failed to send thread button interaction:", error);
   } finally {
-    sending.value = false;
+    if (activeAbort === abort) {
+      activeAbort = null;
+      sending.value = false;
+    }
   }
 }
 
@@ -288,24 +331,32 @@ async function readSseStream(
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  const emitChunk = (chunk: string) => {
+    const data = chunk
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    if (!data) return;
+    try {
+      onPayload(JSON.parse(data));
+    } catch (error) {
+      console.error("Failed to parse thread SSE payload:", error, data);
+    }
+  };
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
+    buffer = buffer.replace(/\r\n/g, "\n");
     const chunks = buffer.split("\n\n");
     buffer = chunks.pop() || "";
-    for (const chunk of chunks) {
-      const data = chunk
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
-      if (!data) continue;
-      try {
-        onPayload(JSON.parse(data));
-      } catch (error) {
-        console.error("Failed to parse thread SSE payload:", error, data);
-      }
+    for (const chunk of chunks) emitChunk(chunk);
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const chunk of buffer.replace(/\r\n/g, "\n").split("\n\n")) {
+      emitChunk(chunk);
     }
   }
 }

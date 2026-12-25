@@ -31,6 +31,7 @@
       class="html-genui-frame"
       :srcdoc="renderedSrcdoc"
       :sandbox="sandboxPolicy"
+      referrerpolicy="no-referrer"
       title="Generated HTML UI preview"
       loading="lazy"
     ></iframe>
@@ -42,8 +43,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 
 const RENDER_THROTTLE_MS = 500;
-const sandboxPolicy =
-  "allow-forms allow-modals allow-pointer-lock allow-popups allow-scripts";
+const sandboxPolicy = "allow-scripts";
 
 const props = defineProps<{
   node?: {
@@ -153,8 +153,8 @@ function buildHeadExtras(dark: boolean) {
   const bg = dark ? "#111827" : "#ffffff";
   const fg = dark ? "#f9fafb" : "#111827";
   return `<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<base target="_blank">
 <style>
   :root { color-scheme: ${dark ? "dark" : "light"}; }
   * { box-sizing: border-box; }

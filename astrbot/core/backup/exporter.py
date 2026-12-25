@@ -8,9 +8,11 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 import zipfile
 import zlib
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -32,6 +34,7 @@ from .constants import (
     KB_METADATA_MODELS,
     MAIN_DB_MODELS,
     OPTIONAL_CONFIG_FILES,
+    OPTIONAL_DATA_FILES,
     get_backup_directories,
 )
 from .importer import AstrBotImporter
@@ -210,6 +213,12 @@ class AstrBotExporter:
                     if config_path.is_file():
                         content = config_path.read_bytes()
                         member = f"config/{name}"
+                        zf.writestr(member, content)
+                        self._add_checksum(member, content)
+                for rel_name, (member, _label) in OPTIONAL_DATA_FILES.items():
+                    data_file_path = data_dir / rel_name
+                    if data_file_path.is_file():
+                        content = data_file_path.read_bytes()
                         zf.writestr(member, content)
                         self._add_checksum(member, content)
                 if progress_callback:
@@ -588,6 +597,10 @@ class AstrBotExporter:
                         # 跳过 .pyc 文件
                         if file.endswith(".pyc"):
                             continue
+                        if dir_name == "companion_soul" and file.endswith(
+                            (".db-wal", ".db-shm", ".db-journal")
+                        ):
+                            continue
 
                         file_path = Path(root) / file
                         if file_path.is_symlink():
@@ -598,19 +611,49 @@ class AstrBotExporter:
                             archive_path = (
                                 f"directories/{dir_name}/{rel_path.as_posix()}"
                             )
-                            size = file_path.stat().st_size
-                            compression = (
-                                self._original_media_compression(file_path, size)
-                                if dir_name == "companion_media"
-                                and len(rel_path.parts) == 1
-                                and file_path.suffix == ".media"
-                                else None
-                            )
-                            zf.write(
-                                str(file_path),
-                                archive_path,
-                                compress_type=compression,
-                            )
+                            if (
+                                dir_name == "companion_soul"
+                                and file_path.suffix == ".db"
+                            ):
+                                with tempfile.TemporaryDirectory(
+                                    prefix="astrbot-sqlite-snap-"
+                                ) as snap_dir:
+                                    snap_path = Path(snap_dir) / file_path.name
+                                    raw_resolved = str(file_path.resolve())
+                                    if raw_resolved.startswith("\\\\?\\UNC\\"):
+                                        plain_src = Path(
+                                            "\\\\" + raw_resolved[8:]
+                                        )
+                                    else:
+                                        plain_src = Path(
+                                            raw_resolved.removeprefix("\\\\?\\")
+                                        )
+                                    src_uri = f"{plain_src.as_uri()}?mode=ro"
+                                    with (
+                                        closing(
+                                            sqlite3.connect(src_uri, uri=True)
+                                        ) as src_conn,
+                                        closing(
+                                            sqlite3.connect(str(snap_path))
+                                        ) as dst_conn,
+                                    ):
+                                        src_conn.backup(dst_conn)
+                                    size = snap_path.stat().st_size
+                                    zf.write(str(snap_path), archive_path)
+                            else:
+                                size = file_path.stat().st_size
+                                compression = (
+                                    self._original_media_compression(file_path, size)
+                                    if dir_name == "companion_media"
+                                    and len(rel_path.parts) == 1
+                                    and file_path.suffix == ".media"
+                                    else None
+                                )
+                                zf.write(
+                                    str(file_path),
+                                    archive_path,
+                                    compress_type=compression,
+                                )
                             file_count += 1
                             total_size += size
                         except Exception as e:

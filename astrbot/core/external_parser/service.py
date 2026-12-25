@@ -407,19 +407,23 @@ class HostParser:
         for record in reversed(records):
             payload = record["payload"]
             observation = payload.pop("original", None)
-            if payload["site"] == "bilibili" and "selection" not in payload:
-                part = observation["pages"][payload["page"] - 1]
-                payload["selection"] = {
-                    "bvid": observation["bvid"],
-                    "aid": observation["aid"],
-                    "cid": part["cid"],
-                    "page": payload["page"],
-                }
-                payload["availability"] = {
-                    key: observation[key]
-                    for key in ("state", "rights")
-                    if key in observation
-                }
+            if payload["site"] == "bilibili":
+                from .bilibili import trim_bilibili_observation
+
+                if "selection" not in payload:
+                    part = observation["pages"][payload["page"] - 1]
+                    payload["selection"] = {
+                        "bvid": observation["bvid"],
+                        "aid": observation["aid"],
+                        "cid": part["cid"],
+                        "page": payload["page"],
+                    }
+                    payload["availability"] = {
+                        key: observation[key]
+                        for key in ("state", "rights")
+                        if key in observation
+                    }
+                observation = trim_bilibili_observation(observation)
             child = record["repost_id"]
             if child:
                 payload["dependencies"] = [references[child]]

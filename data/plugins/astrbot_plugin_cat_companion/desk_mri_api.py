@@ -1147,8 +1147,17 @@ async def shutdown_desk_mri_runtime() -> None:
                 task.cancel()
                 pending.append(task)
         hub.ritual_reactions.clear()
+        for task in (
+            *list(hub.cat_reply_inflight.values()),
+            *list(hub.cat_reply_inflight_requests.values()),
+        ):
+            if not task.done():
+                task.cancel()
+                pending.append(task)
+        hub.cat_reply_inflight.clear()
+        hub.cat_reply_inflight_requests.clear()
     if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*dict.fromkeys(pending), return_exceptions=True)
 
 
 def _pick_free_desk_spot(existing_items: list[dict]) -> tuple[float, float]:
@@ -4318,7 +4327,7 @@ class DeskMriApiMixin:
                 error.headers.update(PULSE_HEADERS)
                 return error
             value = body.get(field)
-            if body.keys() != {field} or not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
+            if body.keys() != {field} or not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", value):
                 return json_response({"state": "invalid_request"}, status_code=400, headers=PULSE_HEADERS)
 
             if (denied := self._life_page_guard()) is not None:
@@ -4357,9 +4366,10 @@ class DeskMriApiMixin:
             store, _, _ = self._hub_paths()
             now = time.time()
             today = datetime.fromtimestamp(now, ZoneInfo(PULSE_TIMEZONE)).replace(hour=0, minute=0, second=0, microsecond=0)
+            week_start = today - timedelta(days=today.weekday())
             facts = await asyncio.to_thread(
                 VitalityEventStore(getattr(store, "db_path", None)).list_facts_in_window,
-                persona_id, start_ts=today.timestamp(), end_ts=now,
+                persona_id, start_ts=week_start.timestamp(), end_ts=now,
                 exclude_kinds=("dream_saved",),
             )
             context = self._resolve_runtime_handles()["context"]
@@ -4378,6 +4388,8 @@ class DeskMriApiMixin:
                 owner_scope, persona_id, value, eligible_facts=[asdict(fact) for fact in facts],
                 generate_fn=generate_fn, tz_name=PULSE_TIMEZONE, now_ts=now,
             )
+            if status == 200 and capsule.get("state") in {"sealed", "unavailable"}:
+                _LIVE_BUS.publish("desk")
             return json_response(capsule, status_code=status, headers=PULSE_HEADERS)
         except Exception as exc:
             logger.debug("Desk capsule %s unavailable (%s)", action, type(exc).__name__)
@@ -4888,7 +4900,7 @@ class DeskMriApiMixin:
         return json_response(
             {
                 "ok": True,
-                "item": saved_item,
+                "item": self._item_public(saved_item),
                 "version": _desk_card_version(saved_item),
                 "inbox_pending": pending,
             },
@@ -5560,7 +5572,7 @@ class DeskMriApiMixin:
                 pass
         _notify_living_hooks(handles.get("context"), persona_id, section="soul")
         _LIVE_BUS.publish("desk")
-        return json_response({"ok": True, "item": item, "deduplicated": deduplicated}, status_code=200 if deduplicated else 201, headers=HUB_HEADERS)
+        return json_response({"ok": True, "item": self._item_public(item), "deduplicated": deduplicated}, status_code=200 if deduplicated else 201, headers=HUB_HEADERS)
 
     @staticmethod
     def _write_media(target: Path, raw: bytes) -> None:
@@ -5819,7 +5831,14 @@ class DeskMriApiMixin:
                         except Exception:
                             pass
         _LIVE_BUS.publish("desk")
-        return json_response({"ok": True, "action": action, "item": item}, headers=HUB_HEADERS)
+        return json_response(
+            {
+                "ok": True,
+                "action": action,
+                "item": self._item_public(item) if isinstance(item, dict) else item,
+            },
+            headers=HUB_HEADERS,
+        )
 
     async def _telemetry_values(self, telemetry, *, include_turn_mood=True) -> dict[str, Any]:
         if telemetry is None:

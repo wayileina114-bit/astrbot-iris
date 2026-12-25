@@ -23,7 +23,7 @@ import {
   type PluginBridge,
   type ThemePolarity,
 } from '@shared/bridge';
-import type { NavTarget } from '@shared/nav';
+import { HASH_ALIASES, type NavTarget } from '@shared/nav';
 import type { DeskState, LifeOverview, StatusPayload } from '@shared/types';
 import CommandPalette from '@shared/components/CommandPalette.vue';
 import StatusLed from '@shared/components/StatusLed.vue';
@@ -121,6 +121,8 @@ const focusMriNode = ref<string>('');
 const paletteOpen = ref(false);
 const bridgeReady = ref(false);
 const initError = ref('');
+const initErrorKind = ref<'unauthorized' | 'error'>('error');
+let isDisposed = false;
 const statusData = ref<StatusPayload | null>(null);
 const deskDrafts = new Map<string, { text: string; link: string; receipt?: string }>();
 const deskData = ref<DeskState | null>(null);
@@ -278,16 +280,17 @@ function parseInitialRoute() {
 function parseHash() {
   const raw = window.location.hash.replace(/^#/, '').trim();
   if (!raw || raw === 'overview') { instrument.value = 'home'; focusMriNode.value = ''; return; }
-  if (raw === 'shared-desk') { instrument.value = 'desk'; focusMriNode.value = ''; return; }
-  if (raw === 'subconscious-mri') { instrument.value = 'mri'; return; }
-  if (raw === 'diaries' || raw === 'thoughts' || raw === 'life') {
-    codexTab.value = raw;
+  const aliased = Object.hasOwn(HASH_ALIASES, raw) ? HASH_ALIASES[raw].screen : raw;
+  if (aliased === 'shared-desk') { instrument.value = 'desk'; focusMriNode.value = ''; return; }
+  if (aliased === 'subconscious-mri') { instrument.value = 'mri'; return; }
+  if (aliased === 'diaries' || aliased === 'thoughts' || aliased === 'life') {
+    codexTab.value = aliased;
     instrument.value = 'codex';
     focusMriNode.value = '';
     return;
   }
-  if (RACK_MODULE_IDS.has(raw)) {
-    rackModule.value = raw;
+  if (RACK_MODULE_IDS.has(aliased)) {
+    rackModule.value = aliased;
     instrument.value = 'rack';
     focusMriNode.value = '';
   }
@@ -317,6 +320,7 @@ function invalidateScope(event: Event) {
   if (reason === 'bridge_http_401' || reason === 'http_401') {
     bridgeReady.value = false;
     initError.value = '登录状态已失效';
+    initErrorKind.value = 'unauthorized';
     bridge.value?.updatePresence?.({
       active: false,
       text: '',
@@ -668,9 +672,10 @@ onMounted(async () => {
 
   if (!bridge.value) {
     bridge.value = await waitForBridge(3000);
+    if (isDisposed) return;
     bridgeChecked.value = true;
   }
-  if (!bridge.value) return;
+  if (!bridge.value || isDisposed) return;
   try {
     if (isHostEmbedded.value) {
       if (bridge.value.hostHeaderSlot) {
@@ -693,6 +698,7 @@ onMounted(async () => {
       });
     }
     await bridge.value.ready();
+    if (isDisposed) return;
     bridge.value = navigationBridge(bridge.value);
     for (const name of invalidations) document.addEventListener(name, invalidateScope);
     disposeContext = bridge.value.onContext?.((ctx: any) => {
@@ -718,14 +724,18 @@ onMounted(async () => {
     }
     bridgeReady.value = true;
     await updatePage(false);
+    if (isDisposed) return;
     pushPresence();
   } catch (err: any) {
+    if (isDisposed) return;
     initError.value = err?.message || '初始化失败';
+    initErrorKind.value = /401|unauth|登录/i.test(initError.value) ? 'unauthorized' : 'error';
     showToast('err', `初始化失败：${initError.value}`, 0);
   }
 });
 
 onBeforeUnmount(() => {
+  isDisposed = true;
   generation += 1;
   snapshots.clear();
   entering.clear();
@@ -817,7 +827,7 @@ onBeforeUnmount(() => {
         <AlertTriangle :size="14" />
         <span>当前未检测到 AstrBot 桥接环境（仅展示界面框架）。</span>
       </div>
-      <div v-else-if="initError" class="nso-banner" role="alert" data-error-kind="unauthorized">
+      <div v-else-if="initError" class="nso-banner" role="alert" :data-error-kind="initErrorKind">
         <AlertTriangle :size="14" />
         <span>{{ initError }}</span>
       </div>
@@ -1203,5 +1213,38 @@ onBeforeUnmount(() => {
   .nso-nav-label { display: none; }
   .nso-nav-btn { padding: 0 9px; }
   .nso-topbar { gap: 6px; padding: 0 8px; }
+}
+
+@media print {
+  .nso-root {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+  .nso-topbar,
+  .nso-toast,
+  .nso-banner {
+    display: none !important;
+  }
+  .nso-stage {
+    height: auto !important;
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+}
+</style>
+
+<style>
+@media print {
+  html,
+  body,
+  #app {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #fff !important;
+    color: #111 !important;
+  }
 }
 </style>
