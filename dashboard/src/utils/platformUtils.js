@@ -18,7 +18,7 @@ export function getPlatformIcon(name) {
     return new URL('@/assets/images/platform_logos/onebot.png', import.meta.url).href
   } else if (name === 'qq_official' || name === 'qq_official_webhook') {
     return new URL('@/assets/images/platform_logos/qq.png', import.meta.url).href
-  } else if (name === 'weixin_oc' || name === 'weixin_oc') {
+  } else if (name === 'weixin_oc') {
     return new URL('@/assets/images/platform_logos/wechat.png', import.meta.url).href
   } else if (name === 'wecom' || name === 'wecom_ai_bot') {
     return new URL('@/assets/images/platform_logos/wecom.png', import.meta.url).href
@@ -36,8 +36,6 @@ export function getPlatformIcon(name) {
     return new URL('@/assets/images/platform_logos/slack.svg', import.meta.url).href
   } else if (name === 'kook') {
     return new URL('@/assets/images/platform_logos/kook.png', import.meta.url).href
-  } else if (name === 'vocechat') {
-    return new URL('@/assets/images/platform_logos/vocechat.png', import.meta.url).href
   } else if (name === 'satori' || name === 'Satori') {
     return new URL('@/assets/images/platform_logos/satori.png', import.meta.url).href
   } else if (name === 'misskey') {

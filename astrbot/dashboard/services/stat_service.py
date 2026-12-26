@@ -582,7 +582,7 @@ class StatService:
             start_time = time.time()
 
             async with (
-                public_http_session() as session,
+                public_http_session(use_env_proxy=True) as session,
                 session.get(
                     test_url,
                     timeout=aiohttp.ClientTimeout(total=10),
@@ -598,8 +598,10 @@ class StatService:
         except StatServiceError:
             raise
         except Exception as exc:
-            logger.error(traceback.format_exc())
-            raise StatServiceError(f"Error: {exc!s}") from exc
+            logger.warning("Network check failed (%s)", type(exc).__name__)
+            raise StatServiceError(
+                f"Network check failed ({type(exc).__name__})"
+            ) from exc
 
     async def test_pypi_index_connection(self, index_url: str | None) -> dict:
         """Check whether a PyPI index (mirror) answers requests.
@@ -628,7 +630,9 @@ class StatService:
 
             start_time = time.time()
             async with (
-                public_http_session() as session,
+                public_http_session(
+                    use_env_proxy=True, trusted_mirror=self.config.get("pypi_index_url")
+                ) as session,
                 session.get(
                     f"{normalized_url}/",
                     # Some mirrors reject non-pip user agents, so mimic pip itself.
@@ -645,8 +649,10 @@ class StatService:
         except StatServiceError:
             raise
         except Exception as exc:
-            logger.error(traceback.format_exc())
-            raise StatServiceError(f"Error: {exc!s}") from exc
+            logger.warning("Network check failed (%s)", type(exc).__name__)
+            raise StatServiceError(
+                f"Network check failed ({type(exc).__name__})"
+            ) from exc
 
     async def measure_pypi_index_speed(self, index_url: str | None) -> dict:
         """Download a real wheel from a PyPI index and report the throughput.
@@ -678,7 +684,9 @@ class StatService:
             if parsed.scheme not in ("http", "https") or not parsed.netloc:
                 raise StatServiceError("index_url must be a valid http(s) URL")
 
-            async with public_http_session() as session:
+            async with public_http_session(
+                use_env_proxy=True, trusted_mirror=self.config.get("pypi_index_url")
+            ) as session:
                 # pip ships a single platform independent wheel and every mirror
                 # serves the same file, which keeps the numbers comparable.
                 package_page_url = f"{normalized_url}/pip/"
@@ -782,8 +790,10 @@ class StatService:
         except StatServiceError:
             raise
         except Exception as exc:
-            logger.error(traceback.format_exc())
-            raise StatServiceError(f"Error: {exc!s}") from exc
+            logger.warning("Network check failed (%s)", type(exc).__name__)
+            raise StatServiceError(
+                f"Network check failed ({type(exc).__name__})"
+            ) from exc
 
     async def measure_ghproxy_speed(self, proxy_url: str | None) -> dict:
         """Download a repository file through a GitHub proxy and report throughput.
@@ -810,7 +820,7 @@ class StatService:
             start_time = time.time()
             received = 0
             async with (
-                public_http_session() as session,
+                public_http_session(use_env_proxy=True) as session,
                 session.get(
                     test_url,
                     timeout=aiohttp.ClientTimeout(total=_SPEED_SAMPLE_SECONDS + 5),
@@ -837,8 +847,10 @@ class StatService:
         except StatServiceError:
             raise
         except Exception as exc:
-            logger.error(traceback.format_exc())
-            raise StatServiceError(f"Error: {exc!s}") from exc
+            logger.warning("Network check failed (%s)", type(exc).__name__)
+            raise StatServiceError(
+                f"Network check failed ({type(exc).__name__})"
+            ) from exc
 
     def get_changelog(self, version: str | None) -> dict:
         try:

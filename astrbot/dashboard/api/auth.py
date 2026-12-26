@@ -329,7 +329,20 @@ async def require_system_scope(request: Request) -> AuthContext:
 async def optional_system_auth(request: Request) -> AuthContext | None:
     if not _has_auth_credentials(request):
         return None
-    return await require_system_scope(request)
+    try:
+        return await require_system_scope(request)
+    except ApiError as exc:
+        # A browser may keep a stale cookie across first-time setup.
+        # AuthService.setup still enforces the bootstrap-only password policy.
+        if (
+            exc.status_code == 401
+            and isinstance(exc.__cause__, jwt.ExpiredSignatureError)
+            and request.cookies.get(DASHBOARD_JWT_COOKIE_NAME)
+            and not request.headers.get("Authorization")
+            and not _extract_raw_api_key(request)
+        ):
+            return None
+        raise
 
 
 async def _login(

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useDelayedLoading, useReceipt } from '../../../../dashboard/src/utils/livingMotion';
 import { Check as ReceiptCheck } from '@lucide/vue';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   Cpu,
   Database,
@@ -115,6 +115,9 @@ const activeSubtab = ref(
 const snapshot = ref<SettingsSnapshot | null>(null);
 const draft = ref<Record<string, any>>({});
 const loading = ref(false);
+const readError = ref(false);
+let disposed = false;
+onBeforeUnmount(() => { disposed = true; });
 const hasLoaded = ref(false);
 const showProgress = useDelayedLoading(() => (loading.value || (!hasLoaded.value && props.bridgeReady)) && !snapshot.value);
 const saving = ref(false);
@@ -211,16 +214,21 @@ async function loadSettings(manual = false) {
   loading.value = true;
   try {
     const data = await props.bridge.apiGet<SettingsSnapshot>('page/settings', { section: section.value });
+    if (disposed) return;
     if (data?.state === 'available' && Array.isArray(data.fields)) {
+      readError.value = false;
       snapshot.value = data;
       if (manual) refreshed.confirm();
       const edits = Object.entries(draft.value).filter(([key, value]) => before[key] !== value);
       syncDraftFromSnapshot(data);
       for (const [key, value] of edits) if (key in draft.value) draft.value[key] = value;
     } else {
+      readError.value = true;
       emit('toast', 'warn', '无法读取此分组的配置');
     }
   } catch {
+    if (disposed) return;
+    readError.value = true;
     emit('toast', 'warn', '读取配置失败，请确认插件接口已就绪');
   } finally {
     loading.value = false;
@@ -285,6 +293,9 @@ async function save() {
   }
 }
 
+watch(() => props.initialSubtab, (tab) => {
+  activeSubtab.value = tabs.value.find(t => t.id === tab)?.id ?? tabs.value[0]?.id ?? 'settings';
+});
 watch(activeSubtab, (tab) => {
   if (tab === 'settings' && !snapshot.value && props.bridgeReady) void loadSettings();
 });
@@ -313,6 +324,8 @@ onMounted(() => {
         :key="tab.id"
         type="button"
         class="st-tab"
+        role="tab"
+        :aria-selected="activeSubtab === tab.id"
         :class="{ 'is-active': activeSubtab === tab.id }"
         @click="activeSubtab = tab.id"
       >
@@ -352,8 +365,10 @@ onMounted(() => {
     <form v-else class="st-form" @submit.prevent="save">
       <div v-if="showProgress" class="iris-load-bar" role="progressbar" aria-busy="true" aria-label="正在读取设置" />
       <div class="st-toolbar">
-        <span class="st-status" :class="{ 'is-dirty': changedFields.length > 0 }">
-          {{ !snapshot ? (loading || !hasLoaded ? (showProgress ? '正在读取设置' : '') : '配置未同步') : changedFields.length ? `有 ${changedFields.length} 项待保存修改（保存后自动重载插件）` : '已同步当前生效配置' }}
+        <span class="st-status" role="status" :class="{ 'is-dirty': readError || changedFields.length > 0 }"
+              :data-state="readError ? 'error' : loading || !hasLoaded ? 'loading' : 'ready'">
+          <template v-if="readError">{{ snapshot ? '无法读取配置，已保留上次读取内容' : '无法读取配置，请重试' }}</template>
+          <template v-else>{{ !snapshot ? (loading || !hasLoaded ? (showProgress ? '正在读取设置' : '') : '配置未同步') : changedFields.length ? `有 ${changedFields.length} 项待保存修改（保存后自动重载插件）` : '已同步当前生效配置' }}</template>
         </span>
         <div class="st-toolbar-btns">
           <button type="button" class="od-btn od-btn--sm" :disabled="loading || saving" @click="loadSettings(true)">

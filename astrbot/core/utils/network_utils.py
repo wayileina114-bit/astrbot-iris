@@ -77,15 +77,12 @@ def log_connection_failure(
             "http_proxy", os.environ.get("https_proxy", "")
         )
 
-    if effective_proxy:
-        logger.error(
-            f"[{provider_label}] Network or proxy connection failed ({error_type}). "
-            f"Proxy: {effective_proxy}; error: {error}"
-        )
-    else:
-        logger.error(
-            f"[{provider_label}] Network connection failed ({error_type}): {error}"
-        )
+    logger.error(
+        "[%s] Network connection failed (%s, proxy_configured=%s)",
+        provider_label,
+        error_type,
+        bool(effective_proxy),
+    )
 
 
 def create_proxy_client(
@@ -119,7 +116,7 @@ def create_proxy_client(
     """
     resolved_verify = _SYSTEM_SSL_CTX if verify is None else verify
     if proxy:
-        logger.info(f"[{provider_label}] Using proxy: {proxy}")
+        logger.info("[%s] Using configured proxy", provider_label)
         return httpx_module.AsyncClient(
             proxy=proxy, verify=resolved_verify, headers=headers
         )

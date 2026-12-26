@@ -40,6 +40,7 @@ const activeJack = ref<string | null>(null);
 const search = ref('');
 const { copied, copy } = useCopyFeedback();
 const errorText = ref('');
+const lastReadTime = ref('');
 const editableIndex = ref<Record<string, EditableMeta>>({});
 const failedSections = ref<string[]>([]);
 const isStale = ref(false);
@@ -520,6 +521,7 @@ async function load(manual = false) {
         return;
       }
       snapshot.value = data;
+      lastReadTime.value = new Date().toLocaleTimeString();
       await loadEditableIndex();
       if (disposed) return;
       if (manual) refreshed.confirm();
@@ -527,7 +529,7 @@ async function load(manual = false) {
     } else throw new Error('unavailable');
   } catch {
     if (disposed) return;
-    errorText.value = snapshot.value ? '刷新失败，当前显示可能已过期' : '暂时无法读取模型分工';
+    errorText.value = snapshot.value ? '模型配置刷新失败，上次读取 ' + lastReadTime.value : '暂时无法读取模型分工';
     isStale.value = Boolean(snapshot.value);
   } finally {
     loading.value = false;

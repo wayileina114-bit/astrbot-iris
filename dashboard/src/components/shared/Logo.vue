@@ -5,9 +5,7 @@
         <img width="80" src="/favicon.svg" alt="AstrBot Logo">
       </div>
       <div class="logo-text">
-        <h2 
-          v-html="formatTitle(title || t('core.header.logoTitle'))"
-        ></h2>
+        <h2>{{ titleParts[0] }}<template v-if="titleParts[1]"><wbr> {{ titleParts[1] }}</template></h2>
         <h4 class="hint-text">{{ subtitle || t('core.header.accountDialog.title') }}</h4>
       </div>
     </div>
@@ -15,6 +13,7 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue';
 import { useI18n } from '@/i18n/composables';
 
 const { t } = useI18n();
@@ -27,15 +26,12 @@ const props = withDefaults(defineProps<{
   subtitle: ''
 })
 
-// 智能格式化标题，在小屏幕上允许在合适位置换行
-const formatTitle = (title: string) => {
-  // 如果标题包含 "AstrBot" 和其他文字，在它们之间添加换行机会
-  if (title.includes('AstrBot ') || title.includes('AstrBot')) {
-    // 处理 "AstrBot 仪表盘" 或 "AstrBot Dashboard" 等格式
-    return title.replace(/(AstrBot)\s+(.+)/, '$1<wbr> $2');
-  }
-  return title;
-}
+// Keep the optional break without treating the title as markup.
+const titleParts = computed(() => {
+  const title = props.title || t('core.header.logoTitle');
+  const parts = /^(.*?AstrBot)\s+(.+)$/s.exec(title);
+  return parts ? [parts[1], parts[2]] : [title];
+});
 </script>
 
 <style scoped>

@@ -1037,7 +1037,7 @@ class SQLiteDatabase(BaseDatabase):
                 conditions.append(
                     or_(
                         *(
-                            col(ConversationV2.user_id).like(f"%:{msg_type}:%")
+                            col(ConversationV2.user_id).contains(f":{msg_type}:", autoescape=True)
                             for msg_type in message_types
                         )
                     )

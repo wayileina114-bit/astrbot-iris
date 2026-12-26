@@ -3380,14 +3380,12 @@ def _owner_private_event(config, event):
         missing = object()
         for field, expected in (
             ("sub_type", "friend"), ("message_type", "private"), ("post_type", "message"),
-            ("user_id", sender), ("self_id", getattr(event, "get_self_id", lambda: "")()),
+            ("user_id", sender), ("self_id", str(getattr(event, "get_self_id", lambda: "")() or "")),
         ):
             value = raw.get(field, missing) if isinstance(raw, Mapping) else getattr_static(raw, field, missing)
-            if value is missing and field != "sub_type":
-                continue
-            if str(value) != expected:
+            if value is missing or not expected or str(value) != str(expected):
                 return False
-        if getattr(event, "get_group_id", lambda: "")() or sender == getattr(event, "get_self_id", lambda: "")():
+        if getattr(event, "get_group_id", lambda: "")() or sender == str(getattr(event, "get_self_id", lambda: "")()):
             return False
     identity = _mapping(_mapping(config).get("identity"))
     owners = identity.get("owner_ids", [])

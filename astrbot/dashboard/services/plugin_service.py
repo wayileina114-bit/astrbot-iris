@@ -1007,7 +1007,7 @@ class PluginService:
         for url in source.urls:
             try:
                 async with (
-                    public_http_session(ssl=ssl_context) as session,
+                    public_http_session(ssl=ssl_context, use_env_proxy=True) as session,
                     session.get(url) as response,
                 ):
                     if response.status == 200:
@@ -1107,14 +1107,14 @@ class PluginService:
         try:
             ssl_context = ssl.create_default_context(cafile=certifi.where())
             async with (
-                public_http_session(ssl=ssl_context) as session,
+                public_http_session(ssl=ssl_context, use_env_proxy=True) as session,
                 session.get(md5_url) as response,
             ):
                 if response.status == 200:
                     data = await response.json()
                     return data.get("md5", "")
         except Exception as exc:
-            logger.debug(f"Failed to fetch remote MD5: {exc}")
+            logger.debug("Failed to fetch remote MD5 (%s)", type(exc).__name__)
         return None
 
     async def is_cache_valid(self, source: RegistrySource) -> bool:

@@ -1,6 +1,5 @@
 import asyncio
 import inspect
-import os
 import re
 import shutil
 import tempfile
@@ -13,7 +12,11 @@ import httpx
 
 from astrbot.core import logger
 from astrbot.core.repository import GitHubRepository
-from astrbot.core.utils.archive import extract_member, validate_archive
+from astrbot.core.utils.archive import (
+    MAX_DOWNLOAD_BYTES,
+    extract_member,
+    validate_archive,
+)
 from astrbot.core.utils.io import ensure_dir
 from astrbot.core.utils.version_comparator import VersionComparator
 
@@ -114,8 +117,10 @@ class _RepoZipUpdater:
                     )
                     with target_path.open("wb") as file:
                         async for chunk in response.aiter_bytes(8192):
-                            file.write(chunk)
                             downloaded_size += len(chunk)
+                            if downloaded_size > MAX_DOWNLOAD_BYTES:
+                                raise ValueError("Repository download exceeds size limit")
+                            file.write(chunk)
                             elapsed_time = max(time.time() - start_time, 1)
                             await _emit_progress(
                                 {
@@ -335,17 +340,35 @@ class _RepoZipUpdater:
 
     @staticmethod
     def _resolve_archive_root_dir(entries: list[str]) -> str:
-        # Compute the common directory in one pass. It need not have a ZIP entry.
-        parents = []
+        """Preserve inner folders unless a plugin manifest identifies the root.
+
+        Args:
+            entries: Member names from the validated archive.
+
+        Returns:
+            One common wrapper, or the unambiguous plugin root shared by all files.
+        """
+        wrapper = ""
+        manifest_root = None
+        files = []
         for name in entries:
-            path = PurePosixPath(name.replace("\\", "/"))
-            if not path.parts:
+            parts = PurePosixPath(name.replace("\\", "/")).parts
+            if not parts:
                 continue
-            parent = path if name.endswith(("/", "\\")) else path.parent
-            if not parent.parts:
+            if len(parts) == 1 and not name.endswith(("/", "\\")):
                 return ""
-            parents.append(str(parent))
-        return os.path.commonpath(parents) if parents else ""
+            if wrapper and parts[0] != wrapper:
+                return ""
+            wrapper = parts[0]
+            if not name.endswith(("/", "\\")):
+                files.append(parts)
+                if parts[-1] in {"metadata.yaml", "metadata.yml"}:
+                    manifest_root = parts[:-1]
+        if manifest_root and all(
+            parts[:len(manifest_root)] == manifest_root for parts in files
+        ):
+            return "/".join(manifest_root)
+        return wrapper
 
     def _format_name(self, name: str) -> str:
         return name.replace("-", "_").lower()

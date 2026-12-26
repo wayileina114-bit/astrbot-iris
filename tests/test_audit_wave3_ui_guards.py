@@ -99,3 +99,20 @@ def test_companion_ui_theme_tokens_and_mri_hud_backdrop_contract():
     for selector in (".mri-hud {", ".mri-controls {", ".mri-zoom-dock {"):
         block = mri.split(selector, 1)[1].split("}", 1)[0]
         assert "backdrop-filter" not in block
+
+
+def test_vue_navigation_retains_responsive_theme_parity():
+    tokens = COMPANION_TOKENS_CSS.read_text(encoding="utf-8")
+    for theme in ("dark", "light"):
+        palette = tokens.split(f'[data-theme="{theme}"] {{', 1)[1].split("}", 1)[0]
+        for name in ("--bg-rail:", "--text-primary:", "--bg-hover:", "--border-subtle:"):
+            assert name in palette
+
+    shell = (MRI_VIEW.parents[1] / "App.vue").read_text(encoding="utf-8")
+    topbar = shell.split(".nso-topbar {", 1)[1].split("}", 1)[0]
+    assert "var(--bg-rail)" in topbar and "var(--border-subtle)" in topbar
+    assert "overflow-x: auto" in shell.split(".nso-nav {", 1)[1].split("}", 1)[0]
+    assert "var(--text-primary)" in shell.split(".nso-nav-btn.is-active {", 1)[1].split("}", 1)[0]
+    compact = shell.split("@media (max-width: 720px)", 1)[1].split("@media print", 1)[0]
+    assert ".nso-nav-label { display: none;" in compact and ".nso-topbar {" in compact
+    assert "@media (max-width: 900px)" in shell

@@ -3,7 +3,9 @@
 import asyncio
 import ipaddress
 import socket
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
+from urllib.request import getproxies_environment, proxy_bypass_environment
 
 import aiohttp
 import httpx
@@ -118,39 +120,110 @@ class _PublicResolver(aiohttp.ThreadedResolver):
         return records
 
 
-def public_http_session(*, ssl=True) -> aiohttp.ClientSession:
-    """Create a session for public downloads with connection-time address checks.
+class _PublicDownloads:
+    """Apply the same target policy before every GET and redirect."""
+
+    def __init__(self, direct, operator, proxies, mirror):
+        self.direct = direct
+        self.operator = operator
+        self.proxies = proxies
+        self.mirror = mirror
+
+    @asynccontextmanager
+    async def get(self, target, *, headers=None, timeout=None, allow_redirects=True):
+        """Follow bounded redirects without forwarding credentials or implicit netrc auth.
+
+        Args:
+            target: Public download URL or the configured package index.
+            headers: Optional user agent for package index compatibility.
+            timeout: Request timeout covering all redirect hops.
+            allow_redirects: Return the first response when disabled.
+
+        Yields:
+            The final response with a bounded lifetime.
+
+        Raises:
+            ValueError: Invalid credentials, address, redirect, or proxy.
+        """
+        url = URL(target)
+        agent = {"User-Agent": headers["User-Agent"]} if headers and "User-Agent" in headers else {}
+        timeout = timeout or aiohttp.ClientTimeout(total=30)
+        mirror = self.mirror
+        async with asyncio.timeout(timeout.total):
+            for _ in range(10):
+                if (
+                    url.scheme not in {"https", "http"}
+                    or not url.host
+                    or url.user is not None
+                    or url.password is not None
+                ):
+                    raise ValueError("Invalid HTTP target")
+                trusted = bool(
+                    mirror
+                    and url.origin() == mirror.origin()
+                    and (url.path.rstrip("/") + "/").startswith(mirror.path.rstrip("/") + "/")
+                    and ".." not in url.path.split("/")
+                    and "\\" not in url.path
+                )
+                proxy = None
+                if not trusted:
+                    # A public hop must not grant access back to a private mirror.
+                    mirror = None
+                    if not _is_public_redirect_host(url.host):
+                        raise ValueError("Non-public HTTP target")
+                    configured = self.proxies.get(url.scheme) or self.proxies.get("all")
+                    if configured and not proxy_bypass_environment(url.raw_authority, self.proxies):
+                        proxy = URL(configured)
+                        if proxy.scheme not in {"http", "https"} or not proxy.host:
+                            raise ValueError("Invalid operator proxy")
+                        # With a proxy, the connector resolves the proxy itself.
+                        # Validate destination DNS locally before handing it off.
+                        await _ensure_public_http_target(str(url))
+                session = self.operator if proxy or trusted else self.direct
+                async with session.get(
+                    url, headers=agent, timeout=timeout, proxy=proxy, allow_redirects=False,
+                ) as response:
+                    location = response.headers.get("Location") or response.headers.get("URI")
+                    if not allow_redirects or response.status not in {301, 302, 303, 307, 308} or not location:
+                        yield response
+                        return
+                    next_url = url.join(URL(location))
+                    if url.scheme == "https" and next_url.scheme != "https":
+                        raise ValueError("Insecure HTTP redirect")
+                    url = next_url
+            raise ValueError("Too many HTTP redirects")
+
+
+@asynccontextmanager
+async def public_http_session(*, ssl=True, use_env_proxy=False, trusted_mirror=None):
+    """Use isolated transports for public DNS and operator-selected endpoints.
 
     Args:
-        ssl: Verified TLS settings for the connector.
+        ssl: Verified TLS settings for both connectors.
+        use_env_proxy: Read environment proxies without inheriting netrc credentials.
+        trusted_mirror: Exact package index from saved operator configuration.
 
-    Returns:
-        A session for use as an async context manager.
+    Yields:
+        A read-only download client that checks each destination.
     """
-    async def check_url(_session, _ctx, params):
-        url = params.url
-        response = getattr(params, "response", None)
-        if response is not None:
-            location = response.headers.get("Location") or response.headers.get("URI")
-            if not location:
-                return
-            url = url.join(URL(location))
-            if params.url.scheme == "https" and url.scheme != "https":
-                raise ValueError("Insecure HTTP redirect")
-        if (
-            url.scheme not in {"https", "http"}
-            or url.user is not None
-            or url.password is not None
-            or not _is_public_redirect_host(url.host or "")
-        ):
-            raise ValueError("Non-public HTTP target")
-
-    trace = aiohttp.TraceConfig()
-    trace.on_request_start.append(check_url)
-    trace.on_request_redirect.append(check_url)
-    return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(ssl=ssl, resolver=_PublicResolver()),
-        timeout=aiohttp.ClientTimeout(total=30),
-        trace_configs=[trace],
-        cookie_jar=aiohttp.DummyCookieJar(),
-    )
+    proxies = getproxies_environment() if use_env_proxy else {}
+    mirror = None
+    if trusted_mirror:
+        candidate = URL(trusted_mirror)
+        if (candidate.scheme in {"http", "https"} and candidate.host
+                and candidate.user is None and candidate.password is None
+                and not candidate.query_string and not candidate.fragment):
+            mirror = candidate
+    async with (
+        aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(ssl=ssl, resolver=_PublicResolver()),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trust_env=False,
+        ) as direct,
+        aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(ssl=ssl),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trust_env=False,
+        ) as operator,
+    ):
+        yield _PublicDownloads(direct, operator, proxies, mirror)

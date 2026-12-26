@@ -293,6 +293,7 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
         registry = tool_mgr.get_full_tool_set()
         handoffs = {tool.name for tool in tool_mgr.func_list if isinstance(tool, HandoffTool)}
         persona_tools = event.get_extra("_handoff_persona_tools")
+        main_tools = event.get_extra("_handoff_main_tools")
         plugins = getattr(event, "plugins_name", None)
         candidates = (
             [*registry, *runtime_computer_tools.values()] if tools is None else tools
@@ -300,11 +301,17 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
         toolset = ToolSet()
         for item in candidates:
             name = item if isinstance(item, str) else item.name
-            if name in handoffs or (persona_tools is not None and name not in persona_tools):
+            if name in handoffs:
                 continue
-            tool = registry.get_tool(name) or runtime_computer_tools.get(name)
-            if tool is None and isinstance(item, FunctionTool):
-                tool = item
+            runtime_tool = runtime_computer_tools.get(name)
+            if runtime_tool is not None and main_tools is not None and name not in main_tools:
+                continue
+            if persona_tools is not None and name not in persona_tools:
+                if not (persona_tools and runtime_tool and main_tools and name in main_tools):
+                    continue
+            # Treat inline objects as references. Only the guarded registration
+            # or the selected runtime's builtin supplies executable code.
+            tool = runtime_tool or registry.get_tool(name)
             if tool is None or not tool.active or isinstance(tool, HandoffTool):
                 continue
             if plugins is not None:

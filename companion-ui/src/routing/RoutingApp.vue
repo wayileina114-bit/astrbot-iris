@@ -28,9 +28,28 @@ function feedback(tone: string, text: string) {
 }
 const isHostEmbedded = ref(new URLSearchParams(window.location.search).get('embed') === 'host');
 const hostHeaderSlot = ref(false);
+const headerPending = ref(isHostEmbedded.value);
+let headerTimer: ReturnType<typeof setTimeout> | undefined;
 const refreshNonce = ref(0);
 const bridge = ref<PluginBridge | null>(getBridge());
 const bridgeReady = ref(false);
+const identityVersion = ref(0);
+const scopeEvents = ['iris:auth-changed', 'iris:session-reset', 'iris:source-revoked'];
+function invalidateScope(event: Event) {
+  identityVersion.value++;
+  clearTimeout(timer);
+  toast.value = null;
+  const reason = (event as CustomEvent).detail?.reason;
+  if (reason === 'context_identity_changed' || event.type === 'iris:source-revoked') {
+    if (bridge.value && !bridgeConnecting.value) {
+      bridgeError.value = '';
+      bridgeReady.value = true;
+    }
+  } else {
+    bridgeReady.value = false;
+    bridgeError.value = '登录状态已变化，请确认账号后重新读取模型配置。';
+  }
+}
 const bridgeConnecting = ref(false);
 const bridgeError = ref('');
 const theme = ref<ThemePolarity>(detectInitialTheme());
@@ -40,7 +59,17 @@ let unsubContext: (() => void) | undefined;
 let unsubHeaderCmd: (() => void) | undefined;
 let unsubHostCaps: (() => void) | undefined;
 
+function updateHeaderSlot(active: boolean) {
+  clearTimeout(headerTimer);
+  headerPending.value = false;
+  if (hostHeaderSlot.value === active) return;
+  hostHeaderSlot.value = active;
+  if (active) pushHeaderSlot();
+  else bridge.value?.setHeaderSlot?.({ active: false, tabs: [] });
+}
+
 function cleanupBridgeListeners() {
+  updateHeaderSlot(false);
   unsubContext?.();
   unsubHeaderCmd?.();
   unsubHostCaps?.();
@@ -70,11 +99,8 @@ onBeforeUnmount(() => {
   isDisposed = true;
   clearTimeout(timer);
   window.removeEventListener('keydown', onEmbeddedKeydown);
+  for (const name of scopeEvents) document.removeEventListener(name, invalidateScope);
   cleanupBridgeListeners();
-  if (hostHeaderSlot.value) {
-    const raw = (window as any).AstrBotPluginView;
-    if (typeof raw?.setHeaderSlot === 'function') raw.setHeaderSlot({ active: false });
-  }
 });
 
 function toggleTheme() {
@@ -91,11 +117,16 @@ function toggleTheme() {
 async function connectBridge() {
   if (bridgeConnecting.value) return;
   bridgeConnecting.value = true;
+  const initialVersion = identityVersion.value;
   bridgeError.value = '';
   bridgeReady.value = false;
   cleanupBridgeListeners();
+  headerPending.value = isHostEmbedded.value;
+  if (headerPending.value) {
+    headerTimer = setTimeout(() => { headerPending.value = false; }, 1200);
+  }
   try {
-    const activeBridge = bridge.value ?? getBridge() ?? await waitForBridge(3000);
+    const activeBridge = getBridge() ?? await waitForBridge(3000);
     if (isDisposed) return;
     bridge.value = activeBridge;
     if (!activeBridge) {
@@ -103,30 +134,27 @@ async function connectBridge() {
       return;
     }
     if (isHostEmbedded.value) {
-      unsubHostCaps = bridge.value.onHostCapabilities?.((caps) => {
+      unsubHostCaps = activeBridge.onHostCapabilities?.((caps) => {
         if (isDisposed) return;
-        hostHeaderSlot.value = Boolean(caps.headerSlot);
-        if (hostHeaderSlot.value) pushHeaderSlot();
+        if (typeof caps.headerSlot === 'boolean') updateHeaderSlot(caps.headerSlot);
       });
-      unsubHeaderCmd = bridge.value.onHeaderCommand?.((cmd) => {
+      unsubHeaderCmd = activeBridge.onHeaderCommand?.((cmd) => {
         if (cmd?.kind === 'action' && cmd?.id === 'refresh') refreshNonce.value += 1;
       });
     }
-    await bridge.value.ready();
-    if (isDisposed) return;
-    unsubContext = bridge.value.onContext?.((ctx: any) => {
+    await activeBridge.ready();
+    if (isDisposed || (identityVersion.value !== initialVersion && bridgeError.value)) return;
+    unsubContext = activeBridge.onContext?.((ctx: any) => {
       if (typeof ctx?.isDark === 'boolean') {
         theme.value = ctx.isDark ? 'dark' : 'light';
         applyTheme(theme.value, false);
       }
       if (typeof ctx?.hostHeaderSlot === 'boolean' && isHostEmbedded.value) {
-        hostHeaderSlot.value = ctx.hostHeaderSlot;
-        if (hostHeaderSlot.value) pushHeaderSlot();
+        if (ctx.hostHeaderSlot || !headerPending.value) updateHeaderSlot(ctx.hostHeaderSlot);
       }
     });
-    if (isHostEmbedded.value && bridge.value.hostHeaderSlot && !hostHeaderSlot.value) {
-      hostHeaderSlot.value = true;
-      pushHeaderSlot();
+    if (isHostEmbedded.value && activeBridge.hostHeaderSlot && !hostHeaderSlot.value) {
+      updateHeaderSlot(true);
     }
     bridgeReady.value = true;
   } catch (err) {
@@ -143,13 +171,14 @@ async function connectBridge() {
 
 onMounted(async () => {
   window.addEventListener('keydown', onEmbeddedKeydown);
+  for (const name of scopeEvents) document.addEventListener(name, invalidateScope);
   await connectBridge();
 });
 </script>
 
 <template>
   <div class="rtp-shell">
-    <header v-if="!hostHeaderSlot" class="rtp-bar od-prism-top">
+    <header v-if="!headerPending && !hostHeaderSlot" class="rtp-bar od-prism-top">
       <div class="rtp-brand">
         <span class="mono rtp-eyebrow">PATCH // ROUTING</span>
         <h1>模型分工配线架</h1>
@@ -172,7 +201,7 @@ onMounted(async () => {
           {{ bridgeConnecting ? '重连中…' : '重试连接' }}
         </button>
       </div>
-      <PatchBayView @toast="feedback" :bridge="bridge" :bridge-ready="bridgeReady" :refresh-nonce="refreshNonce" :theme="theme" />
+      <PatchBayView v-if="bridgeReady" :key="identityVersion" @toast="feedback" :bridge="bridge" :bridge-ready="bridgeReady" :refresh-nonce="refreshNonce" :theme="theme" />
     </main>
     <Transition name="rtp-toast">
       <div
@@ -263,7 +292,7 @@ onMounted(async () => {
   opacity: 0;
   transform: translateY(10px) scale(0.97);
 }
-.rtp-shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.rtp-shell { display: flex; flex-direction: column; height: 100%; overflow: hidden; }
 .rtp-bar {
   height: 46px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
   padding: 0 18px;

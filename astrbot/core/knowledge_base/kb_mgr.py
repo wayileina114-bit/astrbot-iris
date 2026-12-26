@@ -1,4 +1,7 @@
+import asyncio
 import copy
+import shutil
+from functools import wraps
 from pathlib import Path
 
 from sqlalchemy.exc import IntegrityError  # type: ignore
@@ -20,6 +23,25 @@ FILES_PATH = get_astrbot_knowledge_base_path()
 DB_PATH = Path(FILES_PATH) / "kb.db"
 """Knowledge Base storage root directory"""
 CHUNKER = RecursiveCharacterChunker()
+
+
+def _serialize_changes(method):
+    """Serialize catalog mutations without blocking lookups and retrieval.
+
+    Args:
+        method: Operation that replaces a helper or changes the KB catalog.
+
+    Returns:
+        A coroutine protected by one lock per manager.
+    """
+    @wraps(method)
+    async def serialized(self, *args, **kwargs):
+        if not hasattr(self, "_catalog_lock"):
+            self._catalog_lock = asyncio.Lock()
+        async with self._catalog_lock:
+            return await method(self, *args, **kwargs)
+
+    return serialized
 
 
 class KnowledgeBaseManager:
@@ -64,6 +86,7 @@ class KnowledgeBaseManager:
         await self.kb_db.migrate_to_v1()
         logger.info(f"KnowledgeBase database initialized: {DB_PATH}")
 
+    @_serialize_changes
     async def load_kbs(self) -> None:
         """加载所有知识库实例"""
         kb_records = await self.kb_db.list_kbs()
@@ -91,6 +114,7 @@ class KnowledgeBaseManager:
             if previous is not None:
                 await previous.terminate()
 
+    @_serialize_changes
     async def create_kb(
         self,
         kb_name: str,
@@ -125,11 +149,17 @@ class KnowledgeBaseManager:
             top_m_final=top_m_final if top_m_final is not None else 5,
         )
         kb_helper = None
+        owned_dir = None
+        kb_id = kb.kb_id
         try:
             async with self.kb_db.get_db() as session:
                 session.add(kb)
                 await session.flush()
-
+                # Claim only a new UUID directory. Never delete a prior
+                # installation or an existing recovery directory on rollback.
+                candidate = Path(FILES_PATH).resolve() / kb_id
+                candidate.mkdir(exist_ok=False)
+                owned_dir = candidate
                 kb_helper = KBHelper(
                     kb_db=self.kb_db,
                     kb=kb,
@@ -148,8 +178,22 @@ class KnowledgeBaseManager:
             logger.exception("创建知识库失败")
             raise
         finally:
-            if kb_helper is not None and kb_helper is not self.kb_insts.get(kb.kb_id):
-                await kb_helper.terminate()
+            if owned_dir is not None and kb_id not in self.kb_insts:
+                try:
+                    if kb_helper is not None:
+                        await kb_helper.terminate()
+                    # A cancelled commit may already have reached SQLite.
+                    if (
+                        await self.kb_db.get_kb_by_id(kb_id) is None
+                        and owned_dir.exists()
+                        and not owned_dir.is_symlink()
+                        and not owned_dir.is_junction()
+                        and owned_dir.resolve() == owned_dir
+                        and owned_dir.parent == Path(FILES_PATH).resolve()
+                    ):
+                        await asyncio.to_thread(shutil.rmtree, owned_dir)
+                except Exception as cleanup_error:
+                    logger.warning("Retained unconfirmed KB directory %s (%s)", kb_id, type(cleanup_error).__name__)
 
     async def get_kb(self, kb_id: str) -> KBHelper | None:
         """获取知识库实例"""
@@ -176,18 +220,23 @@ class KnowledgeBaseManager:
 
         return None
 
+    @_serialize_changes
     async def delete_kb(self, kb_id: str) -> bool:
         """删除知识库实例"""
         kb_helper = await self.get_kb(kb_id)
         if not kb_helper:
             return False
 
-        await kb_helper.delete_vec_db()
+        # A failed or rolled-back delete must leave both the mapped helper
+        # and its files usable. Retire files only after confirmed commit.
         async with self.kb_db.get_db() as session:
-            await session.delete(kb_helper.kb)
+            await session.delete(copy.deepcopy(kb_helper.kb))
             await session.commit()
-
         self.kb_insts.pop(kb_id, None)
+        try:
+            await kb_helper.delete_vec_db()
+        except Exception as exc:
+            logger.warning("KB %s removed, disk cleanup incomplete (%s)", kb_id, type(exc).__name__)
         return True
 
     async def list_kbs(self) -> list[KnowledgeBase]:
@@ -195,6 +244,7 @@ class KnowledgeBaseManager:
         kbs = [kb_helper.kb for kb_helper in self.kb_insts.values()]
         return kbs
 
+    @_serialize_changes
     async def update_kb(
         self,
         kb_id: str,
@@ -258,6 +308,8 @@ class KnowledgeBaseManager:
                 return kb_helper
             async with self.kb_db.get_db() as session:
                 session.add(kb)
+                await session.flush()
+                await session.refresh(kb)
                 await session.commit()
             new_helper.init_error = None
             self.kb_insts[kb_id] = new_helper

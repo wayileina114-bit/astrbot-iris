@@ -268,9 +268,33 @@ def _merge_environment_variables(env: dict) -> dict:
         "appdata", "comspec", "home", "homedrive", "homepath", "localappdata",
         "path", "pathext", "programdata", "programfiles", "systemdrive",
         "systemroot", "temp", "tmp", "username", "userprofile", "windir",
+        "programfiles(x86)", "programw6432", "commonprogramfiles",
+        "commonprogramfiles(x86)", "commonprogramw6432", "lang", "lc_all",
+        "pythonutf8", "pythonioencoding", "ssl_cert_file", "ssl_cert_dir",
+        "requests_ca_bundle", "curl_ca_bundle", "node_extra_ca_certs",
+        "http_proxy", "https_proxy", "no_proxy", "all_proxy",
     }
     for key, value in os.environ.items():
         if key.lower() in inherited and key.lower() not in supplied:
+            if key.lower() in {"http_proxy", "https_proxy", "all_proxy"}:
+                from urllib.parse import urlsplit
+
+                try:
+                    proxy = urlsplit(value)
+                    if (
+                        proxy.scheme not in {"http", "https", "socks4", "socks5", "socks5h"}
+                        or not proxy.hostname
+                        or proxy.port == 0
+                        or proxy.username is not None
+                        or proxy.password is not None
+                        or proxy.query
+                        or proxy.fragment
+                        or proxy.path not in {"", "/"}
+                        or "\\" in value
+                    ):
+                        continue
+                except ValueError:
+                    continue
             merged[key] = value
     return merged
 

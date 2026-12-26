@@ -508,7 +508,7 @@ async def _validate_neo_connectivity(post_config: dict) -> str | None:
     except ValueError:
         return "⚠️ Bay 地址格式有误，已跳过健康检查。"
 
-    access_token = sandbox.get("shipyard_neo_access_token", "")
+    access_token = str(sandbox.get("shipyard_neo_access_token") or "").strip()
     if not access_token:
         from astrbot.core.computer.computer_client import _discover_bay_credentials
 
@@ -522,8 +522,8 @@ async def _validate_neo_connectivity(post_config: dict) -> str | None:
 
     import aiohttp
 
-    if local and target.port != 8114 and not computer_client._discover_bay_credentials(endpoint):
-        return "⚠️ 本地 Bay 端口不在默认配置中，已跳过健康检查。"
+    # An explicit or discovered token establishes the configured endpoint.
+    # Never forward it to the unauthenticated check or follow a redirect.
     health_url = f"{endpoint}/health"
     try:
         async with (aiohttp.ClientSession() if local else public_http_session()) as session:

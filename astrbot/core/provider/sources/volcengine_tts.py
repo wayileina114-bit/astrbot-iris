@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import uuid
+from pathlib import Path
 
 import aiohttp
 
@@ -95,11 +96,7 @@ class ProviderVolcengineTTS(TTSProvider):
                             f"volcengine_tts_{generate_timestamp_id()}.mp3",
                         )
 
-                        loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(
-                            None,
-                            lambda: open(file_path, "wb").write(audio_data),
-                        )
+                        await asyncio.to_thread(Path(file_path).write_bytes, audio_data)
 
                         return file_path
                     raise ValueError("Volcengine TTS returned no audio")

@@ -52,6 +52,7 @@ const props = defineProps<{
   theme: ThemePolarity;
   refreshNonce: number;
   drafts: Map<string, DeskDraft>;
+  previews: Map<string, string>;
 }>();
 
 const emit = defineEmits<{
@@ -72,8 +73,22 @@ const sideTab = ref<'compose' | 'capsules' | 'dreams'>('compose');
 const sideOpen = ref(false);
 const composeInputEl = ref<HTMLTextAreaElement | null>(null);
 const activeItem = ref<DeskItem | null>(null);
+const lightboxUrl = ref('');
+let modalRevision = 0;
 let modalReturnFocusEl: HTMLElement | null = null;
-const mediaUrls = ref<Record<string, string>>({});
+const mediaUrls = ref<Record<string, string>>(Object.create(null));
+const failedMedia = ref(new Set<string>());
+
+function previewId(item: DeskItem): string {
+  return JSON.stringify([desk.value?.draft_scope, item.id, item.version, mediaCacheKey(item)]);
+}
+
+function mediaFailed(item: DeskItem) {
+  const key = mediaCacheKey(item);
+  failedMedia.value.add(key);
+  delete mediaUrls.value[key];
+  props.previews.delete(previewId(item));
+}
 const loadingMedia = new Set<string>();
 
 // View mode (Gallery / Compact List) + day-100 search filter
@@ -200,16 +215,23 @@ const filteredItems = computed<DeskItem[]>(() => {
 const explicitPinnedItems = computed<DeskItem[]>(() => filteredItems.value.filter((i) => i.pinned === true));
 const spotlightItems = computed<DeskItem[]>(() => {
   if (viewMode.value !== 'gallery' || normalizedQuery.value) return [];
-  if (explicitPinnedItems.value.length) return explicitPinnedItems.value;
+  if (explicitPinnedItems.value.length) return explicitPinnedItems.value.slice(0, stageLimit.value);
   const list = filteredItems.value;
   if (!list.length) return [];
-  return list.length >= 4 ? list.slice(0, 2) : list.slice(0, 1);
+  return list.slice(0, Math.min(stageLimit.value, list.length >= 4 ? 2 : 1));
 });
 const hasExplicitPins = computed(() => explicitPinnedItems.value.length > 0);
 const spotlightIds = computed(() => new Set(spotlightItems.value.map((i) => i.id)));
+const stageLimit = computed(() => {
+  const limit = desk.value?.limits?.stage_limit;
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : 9;
+});
+const galleryOverflow = computed(() =>
+  normalizedQuery.value ? [] : filteredItems.value.slice(Math.max(spotlightItems.value.length, stageLimit.value)),
+);
 const galleryItems = computed<DeskItem[]>(() => {
   if (viewMode.value !== 'gallery' || normalizedQuery.value) return filteredItems.value;
-  return filteredItems.value.filter((i) => !spotlightIds.value.has(i.id));
+  return filteredItems.value.slice(0, stageLimit.value).filter((i) => !spotlightIds.value.has(i.id));
 });
 const showWhisper = computed(
   () => hasLoaded.value && !loadError.value && !normalizedQuery.value && items.value.length > 0 && items.value.length <= 5,
@@ -420,15 +442,22 @@ const vPreview = {
   beforeUnmount: releasePreview,
 };
 
-async function loadMediaFor(item: DeskItem) {
+async function loadMediaFor(item: DeskItem, lightbox = false) {
   if (!props.bridge) return;
   const key = mediaCacheKey(item);
   const epoch = mediaEpoch;
-  const token = epoch + ':' + key;
-  if (!key || closed || mediaUrls.value[key] || loadingMedia.has(token)) return;
+  const revision = modalRevision;
+  const token = (lightbox ? 'modal:' + revision + ':' : '') + epoch + ':' + key;
+  if (!key || closed || (!lightbox && mediaUrls.value[key]) || loadingMedia.has(token)) return;
+  const cached = !lightbox && props.previews.get(previewId(item));
+  if (cached) {
+    mediaUrls.value[key] = cached;
+    return;
+  }
   const payload = (item.payload && typeof item.payload === 'object' ? item.payload : {}) as Record<string, any>;
   const rawUrl = String(payload.media || item.media || '');
 
+  if (lightbox && !rawUrl.startsWith('/astrbot_plugin_cat_companion/page/life/artifact?')) return;
   loadingMedia.add(token);
   try {
     let apiPath = 'page/desk/media';
@@ -436,13 +465,14 @@ async function loadMediaFor(item: DeskItem) {
     if (rawUrl.startsWith('/astrbot_plugin_cat_companion/page/')) {
       const parsed = new URL(rawUrl, 'http://companion.local');
       apiPath = parsed.pathname.slice('/astrbot_plugin_cat_companion/'.length);
+      if (!['page/life/artifact', 'page/desk/media'].includes(apiPath)) return;
       const allowed = apiPath === 'page/life/artifact'
-        ? ['entry_id', 'index', 'sha256', 'format']
+        ? ['entry_id', 'index', 'sha256']
         : ['sha256'];
       for (const k of allowed) {
         if (parsed.searchParams.has(k)) params[k] = parsed.searchParams.get(k);
       }
-      params.format = apiPath === 'page/life/artifact' ? (params.format || 'thumbnail') : 'json';
+      params.format = apiPath === 'page/life/artifact' ? (lightbox ? 'lightbox' : 'thumbnail') : 'json';
     } else if (item.sha256) {
       params = { sha256: item.sha256, format: 'json' };
     } else {
@@ -450,10 +480,23 @@ async function loadMediaFor(item: DeskItem) {
     }
     const res = await props.bridge.apiGet<any>(apiPath, params);
     const data = typeof res === 'string' ? res : res?.image || res?.data_url || res?.data || '';
-    const safe = safeDataOrBlobImage(data) || safeExternalUrl(data);
-    if (safe && !closed && epoch === mediaEpoch) mediaUrls.value[key] = safe;
+    const safe = safeDataOrBlobImage(data);
+    if (closed || epoch !== mediaEpoch) return;
+    if (lightbox) {
+      if (revision === modalRevision && safe) lightboxUrl.value = safe;
+      return;
+    }
+    if (!safe) { mediaFailed(item); return; }
+    failedMedia.value.delete(key);
+    mediaUrls.value[key] = safe;
+    // Cache only scoped, content-addressed thumbnails in this document.
+    if (desk.value?.draft_scope && safe.length <= 512 * 1024 &&
+        /(?:^|[?&]sha256=)[a-f0-9]{64}(?:$|&)/i.test(key)) {
+      if (props.previews.size >= 12) props.previews.delete(props.previews.keys().next().value!);
+      props.previews.set(previewId(item), safe);
+    }
   } catch {
-    // ignore missing photo preview
+    if (!lightbox && !closed && epoch === mediaEpoch) mediaFailed(item);
   } finally {
     loadingMedia.delete(token);
   }
@@ -463,14 +506,34 @@ function capsuleStateOf(cap: any): string {
   return String(cap?.state || cap?.status || 'sealed').trim().toLowerCase();
 }
 
+function setModalItem(item: DeskItem) {
+  modalRevision++;
+  lightboxUrl.value = '';
+  activeItem.value = item;
+  void loadMediaFor(item);
+  void loadMediaFor(item, true);
+}
+
 function openItemModal(item: DeskItem, e?: Event) {
   const trigger = (e?.currentTarget as HTMLElement | null) ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
   modalReturnFocusEl = trigger;
-  activeItem.value = item;
-  void loadMediaFor(item);
+  setModalItem(item);
+  void nextTick(() => document.querySelector<HTMLButtonElement>('.dk-modal-head button')?.focus());
+}
+
+function modalImageFailed(event: Event) {
+  const image = event.currentTarget as HTMLImageElement;
+  const item = activeItem.value;
+  if (closed || !item || image.dataset.modalRevision !== String(modalRevision)) return;
+  const current = lightboxUrl.value || mediaUrls.value[mediaCacheKey(item)];
+  if (image.getAttribute('src') !== current) return;
+  if (lightboxUrl.value) lightboxUrl.value = '';
+  else mediaFailed(item);
 }
 
 function closeItemModal() {
+  modalRevision++;
+  lightboxUrl.value = '';
   activeItem.value = null;
   const target = modalReturnFocusEl;
   modalReturnFocusEl = null;
@@ -503,17 +566,21 @@ async function load() {
       }
       mediaEpoch++;
       pending.clear();
+      failedMedia.value.clear();
       const currentKeys = new Set((res.items || []).map(mediaCacheKey));
+      if (desk.value?.draft_scope !== res.draft_scope) mediaUrls.value = Object.create(null);
       for (const key of Object.keys(mediaUrls.value)) {
         if (!currentKeys.has(key)) delete mediaUrls.value[key];
       }
       desk.value = res;
+      const validPreviews = new Set((res.items || []).map(previewId));
+      for (const id of props.previews.keys()) if (!validPreviews.has(id)) props.previews.delete(id);
       hasLoaded.value = true;
       loadError.value = '';
       if (activeItem.value) {
         const updated = (res.items || []).find(row => row.id === activeItem.value?.id);
         if (!updated) closeItemModal();
-        else { activeItem.value = updated; void loadMediaFor(updated); }
+        else setModalItem(updated);
       }
     } else {
       loadError.value = '书桌状态暂不可用';
@@ -644,8 +711,13 @@ async function dropNote() {
     if (result.inbox_pending) emit('toast', 'warn', '便签已放好，生活收件箱尚未同步，请勿重复投递');
     else emit('toast', 'ok', '便签已放到书桌上');
     await load();
-  } catch {
-    emit('toast', 'err', '投递结果未确认，保留原稿，可原样重试');
+  } catch (err) {
+    if (closed) return;
+    if (extractApiError(err).code === 'desk_full') {
+      emit('toast', 'warn', '书桌已满，取消一张卡片的置顶后再试');
+    } else {
+      emit('toast', 'err', '投递结果未确认，保留原稿，可原样重试');
+    }
   } finally {
     dropping.value = false;
   }
@@ -671,7 +743,7 @@ async function requestCatReply() {
   } catch (err: any) {
     const info = extractApiError(err);
     if (info.code === 'desk_full') {
-      emit('toast', 'warn', '书桌卡片已满，请确认是否有不再需要的卡片可撤回');
+      emit('toast', 'warn', '书桌已满，取消一张卡片的置顶后再试');
     } else if (info.code === 'desk_note_stale' || info.code === 'desk_note_revoked') {
       emit('toast', 'warn', '便签已变更，正在刷新书桌后可重试');
       await load();
@@ -702,7 +774,9 @@ async function itemAction(item: DeskItem, action: 'pin' | 'unpin' | 'dismiss') {
       hasLoaded.value = false;
       confirmRemove.value = null;
       mediaEpoch++;
-      mediaUrls.value = {};
+      mediaUrls.value = Object.create(null);
+      props.previews.clear();
+      failedMedia.value.clear();
       pending.clear();
       opened.value = null;
       capsules.value = [];
@@ -841,6 +915,7 @@ onBeforeUnmount(() => {
             <StatusLed :state="desk?.presence?.status === 'live' ? 'live' : 'idle'" :size="6" />
             <span>{{ loadError ? '同步失败' : hasLoaded ? `${items.length} 张` : (showProgress ? '同步中…' : '') }}</span>
           </span>
+          <span v-if="hasLoaded" class="dk-badge dk-inbox">{{ typeof desk?.unread_inbox === 'number' ? '未读 ' + desk.unread_inbox + ' 条' : '收件箱待同步' }}</span>
           <span v-if="desk?.sky_phase?.label" class="dk-badge">{{ desk.sky_phase.label }}</span>
         </div>
 
@@ -1030,6 +1105,7 @@ onBeforeUnmount(() => {
                     v-for="item in spotlightItems"
                     v-preview="item"
                     :key="item.id"
+                    :data-item-id="item.id"
                     class="dk-card is-spotlight"
                     :class="[
                       `tone-${getCardMeta(item).tone}`,
@@ -1084,9 +1160,10 @@ onBeforeUnmount(() => {
                       :src="mediaUrls[mediaCacheKey(item)]"
                       :alt="getCardMeta(item).title"
                       class="dk-card-img"
+                      @error="mediaFailed(item)"
                       @click="(e) => openItemModal(item, e)"
                     />
-                    <div v-else-if="getCardMeta(item).isImage" class="dk-img-skeleton mono">PHOTO</div>
+                    <div v-else-if="getCardMeta(item).isImage" class="dk-img-skeleton mono">{{ failedMedia.has(mediaCacheKey(item)) ? '照片暂时无法显示' : 'PHOTO' }}</div>
 
                     <h3 class="dk-card-title">{{ getCardMeta(item).title }}</h3>
                     <p v-if="getCardMeta(item).body" class="dk-card-body">{{ getCardMeta(item).body }}</p>
@@ -1128,6 +1205,7 @@ onBeforeUnmount(() => {
                     v-for="item in galleryItems"
                     v-preview="item"
                     :key="item.id"
+                    :data-item-id="item.id"
                     class="dk-card"
                     :class="[
                       `tone-${getCardMeta(item).tone}`,
@@ -1182,9 +1260,10 @@ onBeforeUnmount(() => {
                       :src="mediaUrls[mediaCacheKey(item)]"
                       :alt="getCardMeta(item).title"
                       class="dk-card-img"
+                      @error="mediaFailed(item)"
                       @click="(e) => openItemModal(item, e)"
                     />
-                    <div v-else-if="getCardMeta(item).isImage" class="dk-img-skeleton mono">PHOTO</div>
+                    <div v-else-if="getCardMeta(item).isImage" class="dk-img-skeleton mono">{{ failedMedia.has(mediaCacheKey(item)) ? '照片暂时无法显示' : 'PHOTO' }}</div>
 
                     <h3 class="dk-card-title">{{ getCardMeta(item).title }}</h3>
                     <p v-if="getCardMeta(item).body" class="dk-card-body">{{ getCardMeta(item).body }}</p>
@@ -1214,6 +1293,14 @@ onBeforeUnmount(() => {
                   </article>
                 </TransitionGroup>
               </section>
+
+              <details v-if="galleryOverflow.length" class="dk-overflow">
+                <summary>更多卡片（{{ galleryOverflow.length }}）</summary>
+                <button v-for="item in galleryOverflow" :key="item.id" type="button"
+                        class="od-btn od-btn--sm" @click="(e) => openItemModal(item, e)">
+                  {{ getCardMeta(item).title }}
+                </button>
+              </details>
 
               <!-- Poetic lower-desk breathing whisper for sparse desks -->
               <div v-if="showWhisper" class="dk-whisper">
@@ -1368,11 +1455,14 @@ onBeforeUnmount(() => {
           </header>
           <div class="dk-modal-body">
             <img
-              v-if="mediaCacheKey(activeItem) && mediaUrls[mediaCacheKey(activeItem)]"
-              :src="mediaUrls[mediaCacheKey(activeItem)]"
+              v-if="lightboxUrl || mediaUrls[mediaCacheKey(activeItem)]"
+              :src="lightboxUrl || mediaUrls[mediaCacheKey(activeItem)]"
               :alt="getCardMeta(activeItem).title"
               class="dk-modal-img"
+              :data-modal-revision="modalRevision"
+              @error="modalImageFailed"
             />
+            <p v-else-if="failedMedia.has(mediaCacheKey(activeItem))" role="status">照片暂时无法显示</p>
             <p class="dk-modal-text">{{ getCardMeta(activeItem).body || '（无正文）' }}</p>
             <div v-if="getCardMeta(activeItem).tags.length" class="dk-tags">
               <span v-for="tag in getCardMeta(activeItem).tags" :key="tag" class="dk-tag">{{ tag }}</span>
@@ -2465,7 +2555,19 @@ onBeforeUnmount(() => {
   flex: 1;
   font-size: 14px;
 }
+.dk-overflow {
+  width: 100%;
+  padding: 12px;
+  background: var(--bg-rail);
+  color: var(--text-primary);
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.dk-overflow summary { cursor: pointer; }
+.dk-overflow button { margin: 4px; max-width: 100%; white-space: normal; }
 .dk-modal-body {
+  min-height: 0;
+  overflow-wrap: anywhere;
   padding: 14px;
   overflow-y: auto;
   display: flex;

@@ -47,7 +47,16 @@ def test_download_repository_uses_head_without_metadata_lookup(
     requested_urls = []
 
     class ArchiveResponse:
-        content = archive.getvalue()
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def iter_bytes(self, chunk_size):
+            assert chunk_size <= 65536
+            yield archive.getvalue()[:10]
+            yield archive.getvalue()[10:]
 
         def raise_for_status(self):
             return None
@@ -62,7 +71,8 @@ def test_download_repository_uses_head_without_metadata_lookup(
         def __exit__(self, exc_type, exc, tb):
             return False
 
-        def get(self, url):
+        def stream(self, method, url):
+            assert method == "GET"
             requested_urls.append(url)
             return ArchiveResponse()
 

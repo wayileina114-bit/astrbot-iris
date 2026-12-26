@@ -21,6 +21,7 @@ const props = defineProps<{
   theme?: ThemePolarity;
   refreshNonce: number;
   initialModule?: string;
+  initialSubtab?: string;
 }>();
 
 const emit = defineEmits<{
@@ -126,6 +127,7 @@ onBeforeUnmount(() => observer?.disconnect());
           v-else
           :key="active"
           :screen="(active as ScreenId)"
+          :initial-subtab="initialSubtab"
           :bridge="bridge"
           :bridge-ready="bridgeReady"
           :refresh-nonce="refreshNonce"

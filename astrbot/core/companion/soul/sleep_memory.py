@@ -528,9 +528,25 @@ class SleepMemoryEngine:
             "continuity_keys": merged_ckeys,
             "continuity_members": members_map,
         }
-        packed_json = json.dumps(packed, ensure_ascii=False)
-
         def write(conn):
+            # Preserve retry state from this exact scope inside the same write
+            # transaction. A concurrent successful dream must not be retried.
+            previous = conn.execute(
+                "SELECT built_at, atmosphere_summary_json FROM sleep_digests "
+                "WHERE persona_id=? AND domain_hash=? AND scope_tag=? AND valid_until>?",
+                (persona_id, domain_hash, scope, now),
+            ).fetchone()
+            if previous and day_key(previous[0], tz=effective_tz) == day_key(now, tz=effective_tz):
+                try:
+                    deps = json.loads(previous[1]).get("_deps", {})
+                    retry_at = deps.get("dream_retry_at")
+                    failures = deps.get("dream_failures")
+                except (AttributeError, TypeError, ValueError):
+                    retry_at, failures = None, None
+                if isinstance(retry_at, (int, float)) and isinstance(failures, int) and 0 < failures < 3:
+                    packed["_deps"].update(dream_retry_at=retry_at, dream_failures=failures)
+                    compiled.update(dream_retry_at=retry_at, dream_failures=failures)
+            packed_json = json.dumps(packed, ensure_ascii=False)
             conn.execute(
                 "INSERT INTO sleep_digests VALUES (?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(persona_id,domain_hash) DO UPDATE SET "
@@ -566,12 +582,13 @@ class SleepMemoryEngine:
         except Exception as exc:
             from astrbot.core.provider.sources.request_retry import (
                 BackgroundProviderCoolingDown,
+                BackgroundProviderError,
                 _is_retryable_provider_request_error,
                 is_rate_limit_error,
             )
 
             if retry is not None and (
-                isinstance(exc, (TimeoutError, BackgroundProviderCoolingDown))
+                isinstance(exc, (TimeoutError, BackgroundProviderCoolingDown, BackgroundProviderError))
                 or is_rate_limit_error(exc)
                 or _is_retryable_provider_request_error(exc, retry_rate_limits=True)
             ):

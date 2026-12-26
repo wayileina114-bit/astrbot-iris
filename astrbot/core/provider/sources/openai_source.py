@@ -49,11 +49,7 @@ from astrbot.core.utils.media_utils import (
     describe_media_ref,
     resolve_media_ref_to_base64_data,
 )
-from astrbot.core.utils.network_utils import (
-    create_proxy_client,
-    is_connection_error,
-    log_connection_failure,
-)
+from astrbot.core.utils.network_utils import create_proxy_client
 from astrbot.core.utils.string_utils import normalize_and_dedupe_strings
 from astrbot.core.utils.turn_timing import current_turn_timing, get_turn_timing
 
@@ -69,6 +65,7 @@ from .request_retry import (
     REQUEST_RETRY_ATTEMPTS,
     is_rate_limit_error,
     retry_provider_request,
+    wait_for_provider_retry,
 )
 
 chat_completion_timing: ContextVar[dict[str, float] | None] = ContextVar(
@@ -2171,71 +2168,33 @@ class ProviderOpenAIOfficial(Provider):
         """
         if isinstance(e, ProviderContentBlockedError):
             raise e
-        has_images = self._context_contains_image(payloads.get("messages", []))
-        if image_fallback_used or not has_images:
+        if image_fallback_used:
             raise e
-
-        error_text = "\n".join(self._extract_error_text_candidates(e)).lower()
-        is_known_image_failure = (
-            self._is_content_moderated_upload_error(e)
-            or "not a vlm" in error_text
-            or "invalid_attachment" in error_text
-            or "invalid attachment" in error_text
-            or "download attachment" in error_text
-        )
-        if is_known_image_failure:
-            def strip_images(messages: list) -> list:
-                stripped = []
-                for message in messages:
-                    if not isinstance(message, dict):
-                        stripped.append(message)
-                        continue
-                    content = message.get("content")
-                    if not isinstance(content, list):
-                        stripped.append(message)
-                        continue
-                    stripped.append(
-                        {
-                            **message,
-                            "content": [
-                                part
-                                for part in content
-                                if not (
-                                    isinstance(part, dict)
-                                    and part.get("type") == "image_url"
-                                )
-                            ],
-                        }
-                    )
-                return stripped
-
-            payloads["messages"] = strip_images(payloads.get("messages", []))
-            context_query = strip_images(context_query)
-            return (
-                False,
-                chosen_key,
-                available_api_keys,
-                payloads,
-                context_query,
-                func_tool,
-                True,
-            )
-        if is_rate_limit_error(e) and chosen_key in available_api_keys:
-            available_api_keys.remove(chosen_key)
-            if available_api_keys and retry_cnt + 1 < max_retries and not getattr(
-                getattr(e, "usage", None), "total", 0
-            ):
-                logger.warning("Provider rate limit; trying another configured key.")
-                return (
-                    False, random.choice(available_api_keys), available_api_keys,
-                    payloads, context_query, func_tool, image_fallback_used,
+        if self._context_contains_image(payloads.get("messages", [])):
+            error_text = "\n".join(self._extract_error_text_candidates(e)).lower()
+            if self._is_content_moderated_upload_error(e) or any(
+                marker in error_text
+                for marker in (
+                    "content_moderated", "content-moderated", "invalid_attachment",
+                    "invalid attachment", "download attachment", "not a vlm",
                 )
-        if is_connection_error(e):
-            log_connection_failure("OpenAI", e, self.provider_config.get("proxy", ""))
-        # _query/_query_stream have already consumed the remaining bounded
-        # transport retry budget. Retrying here would multiply that budget
-        # once per outer key/image fallback cycle.
-        raise e
+            ):
+                raise ProviderContentBlockedError(
+                    "The provider rejected the image input.",
+                    usage=getattr(e, "usage", None),
+                ) from e
+        if retry_cnt + 1 >= max_retries or getattr(getattr(e, "usage", None), "total", 0):
+            raise e
+        if is_rate_limit_error(e) and len(available_api_keys) > 1:
+            available_api_keys = [k for k in available_api_keys if k != chosen_key]
+            chosen_key = random.choice(available_api_keys)
+            logger.warning("Rate limited, switching to another configured key.")
+        else:
+            await wait_for_provider_retry(e, attempt=retry_cnt + 1, limit=max_retries)
+        return (
+            False, chosen_key, available_api_keys, payloads, context_query,
+            func_tool, image_fallback_used,
+        )
 
     async def text_chat(
         self,
@@ -2279,7 +2238,7 @@ class ProviderOpenAIOfficial(Provider):
             source="OpenAI",
         )
         available_api_keys = list(dict.fromkeys(self.api_keys)) or [""]
-        chosen_key = random.choice(available_api_keys)
+        chosen_key = getattr(self, "_selected_key", None) or random.choice(available_api_keys)
         image_fallback_used = False
 
         last_exception = None
@@ -2310,7 +2269,7 @@ class ProviderOpenAIOfficial(Provider):
                     llm_response = await self._query(
                         payloads,
                         func_tool,
-                        request_max_retries=max(1, max_retries - retry_cnt),
+                        request_max_retries=1,  # The outer loop owns the attempt budget.
                         **query_kwargs,
                     )
                     break
@@ -2409,7 +2368,7 @@ class ProviderOpenAIOfficial(Provider):
             source="OpenAI",
         )
         available_api_keys = list(dict.fromkeys(self.api_keys)) or [""]
-        chosen_key = random.choice(available_api_keys)
+        chosen_key = getattr(self, "_selected_key", None) or random.choice(available_api_keys)
         image_fallback_used = False
 
         last_exception = None
@@ -2441,7 +2400,7 @@ class ProviderOpenAIOfficial(Provider):
                         self._query_stream(
                             payloads,
                             func_tool,
-                            request_max_retries=max(1, max_retries - retry_cnt),
+                            request_max_retries=1,  # The outer loop owns the attempt budget.
                             **query_kwargs,
                         )
                     ) as stream:
@@ -2501,7 +2460,9 @@ class ProviderOpenAIOfficial(Provider):
     def set_key(self, key) -> None:
         self.client = self._client_for_key(key)
         self.chosen_api_key = key
-        self.api_keys = [key]
+        self._selected_key = key
+        if key not in self.api_keys:
+            self.api_keys = [*self.api_keys, key]
 
     async def assemble_context(
         self,

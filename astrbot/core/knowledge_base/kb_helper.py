@@ -224,7 +224,16 @@ class KBHelper:
 
         await self.terminate()
         if self.kb_dir.exists():
-            shutil.rmtree(self.kb_dir)
+            root = Path(self.kb_root_dir).resolve()
+            target = self.kb_dir.resolve()
+            if (
+                target.parent != root
+                or target.name != self.kb.kb_id
+                or self.kb_dir.is_symlink()
+                or self.kb_dir.is_junction()
+            ):
+                raise ValueError("Invalid knowledge base directory")
+            await asyncio.to_thread(shutil.rmtree, target)
 
     async def terminate(self) -> None:
         async with self._vector_lock():

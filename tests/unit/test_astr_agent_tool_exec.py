@@ -841,3 +841,31 @@ def test_handoff_intersects_persona_and_session_permissions(monkeypatch, explici
     assert isinstance(result.get_tool("allowed"), _PermissionGuardedTool)
     event.set_extra("_handoff_persona_tools", frozenset())
     assert FunctionToolExecutor._build_handoff_toolset(run, tools) is None
+
+
+def test_handoff_resolves_inline_references_and_runtime_from_main_request():
+    mgr = FunctionToolManager()
+    event = _DummyEvent()
+    event.plugins_name = []
+    ctx = SimpleNamespace(
+        get_config=lambda **_kw: {"provider_settings": {"computer_use_runtime": "local"}},
+        get_llm_tool_manager=lambda: mgr,
+    )
+    run = ContextWrapper(context=SimpleNamespace(event=event, context=ctx))
+    inline = FunctionTool(name="plugin_inline", description="inline", parameters={})
+    resolve = FunctionToolExecutor._build_handoff_toolset
+    assert resolve(run, [inline]) is None
+    mgr.func_list = [FunctionTool(name="plugin_inline", description="registered", parameters={})]
+    registered = resolve(run, [inline])
+    assert isinstance(registered.get_tool("plugin_inline"), _PermissionGuardedTool)
+    event.set_extra("_handoff_persona_tools", frozenset({"other"}))
+    event.set_extra("_handoff_main_tools", frozenset({"astrbot_execute_python"}))
+    allowed = resolve(run, [inline, "astrbot_execute_python", "astrbot_execute_shell"])
+    assert [tool.name for tool in allowed] == ["astrbot_execute_python"]
+    assert resolve(run, [inline]) is None
+    assert resolve(run, []) is None
+    event.set_extra("_handoff_main_tools", frozenset())
+    assert resolve(run, None) is None
+    event.set_extra("_handoff_persona_tools", frozenset())
+    event.set_extra("_handoff_main_tools", frozenset({"astrbot_execute_python"}))
+    assert resolve(run, None) is None

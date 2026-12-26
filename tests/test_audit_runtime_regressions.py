@@ -67,7 +67,7 @@ def test_background_failures_back_off_and_success_resets(monkeypatch):
     monkeypatch.setattr(request_retry, "_BACKGROUND_FAILURES", {})
     error = RuntimeError()
     error.status_code = 502
-    for expected_delay in (120, 900):
+    for expected_delay in (15, 60, 300, 900):
         with pytest.raises(RuntimeError) as caught, request_retry.background_provider_call("a"):
             raise error
         assert caught.value is error

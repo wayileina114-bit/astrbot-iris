@@ -68,6 +68,7 @@ def download_repository(
         httpx.HTTPError: If the repository archive cannot be downloaded.
     """
     from astrbot.core.repository import GitHubRepository
+    from astrbot.core.utils.archive import MAX_DOWNLOAD_BYTES
     from astrbot.core.zip_updater import _RepoZipUpdater
 
     temp_dir = Path(tempfile.mkdtemp())
@@ -85,11 +86,19 @@ def download_repository(
         if proxy:
             download_url = f"{proxy.rstrip('/')}/{download_url}"
 
-        with httpx.Client(follow_redirects=True, trust_env=True) as client:
-            response = client.get(download_url)
+        archive = temp_dir / "package.zip"
+        with (
+            httpx.Client(follow_redirects=True, trust_env=True) as client,
+            client.stream("GET", download_url) as response,
+        ):
             response.raise_for_status()
-            archive = temp_dir / "package.zip"
-            archive.write_bytes(response.content)
+            size = 0
+            with archive.open("xb") as output:
+                for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                    size += len(chunk)
+                    if size > MAX_DOWNLOAD_BYTES:
+                        raise ValueError("Repository download exceeds size limit")
+                    output.write(chunk)
         _RepoZipUpdater()._extract_archive(str(archive), str(target_path), replace_tree=True)
     finally:
         if temp_dir.exists():

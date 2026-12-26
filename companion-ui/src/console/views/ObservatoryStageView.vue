@@ -268,13 +268,17 @@ const heroImg = computed(() =>
   isLight.value ? './scenes/atelier-hero-dawn.webp' : './scenes/atelier-hero-nocturne.webp',
 );
 
-const deskLive = computed(() => props.desk?.presence?.status === 'live');
+const deskLive = computed(() => !props.stale && props.desk?.state_meta?.status !== 'stale' &&
+  props.desk?.presence?.status === 'live');
+const memoryCount = computed(() => props.status?.records?.entries?.memory?.available);
 const postureTitle = computed(() => {
   const p = deskLive.value ? props.desk?.cat_posture : null;
   if (p && (p.label || p.mood_tag)) {
     return [p.label || p.mood_tag, p.ears ? `猫耳·${p.ears}` : '', p.tail ? `尾巴·${p.tail}` : ''].filter(Boolean).join(' · ');
   }
-  return props.life?.state?.current_activity || '猫猫正在书桌畔守夜';
+  if (deskLive.value && props.desk?.presence?.activity_kind) return props.desk.presence.activity_kind;
+  const lastActivity = props.life?.state?.current_activity;
+  return lastActivity ? '上次记录 · ' + lastActivity : '等待活动记录';
 });
 
 const postureLine = computed(() => {
@@ -298,9 +302,9 @@ const skyTitle = computed(() =>
     : undefined,
 );
 
-const warmth = computed(() => maybe01(props.desk?.mood?.warmth ?? props.desk?.mood?.valence));
-const energy = computed(() => maybe01(props.desk?.mood?.energy ?? props.desk?.mood?.arousal));
-const curiosity = computed(() => maybe01(props.desk?.mood?.curiosity));
+const warmth = computed(() => !deskLive.value ? null : maybe01(props.desk?.mood?.warmth ?? props.desk?.mood?.valence));
+const energy = computed(() => !deskLive.value ? null : maybe01(props.desk?.mood?.energy ?? props.desk?.mood?.arousal));
+const curiosity = computed(() => !deskLive.value ? null : maybe01(props.desk?.mood?.curiosity));
 
 function maybe01(v: unknown): number | null {
   if (v === null || v === undefined || v === '') return null;
@@ -362,6 +366,7 @@ const activeArc = computed(() => props.life?.active_obsessions?.[0] || props.des
           <span class="ps-clock">{{ clockText }}</span>
           <span class="ps-sep">·</span>
           <span class="ps-sky" :title="skyTitle">{{ displaySkyLabel }}</span>
+          <span class="ps-memory">记忆 <span>{{ memoryCount ?? '—' }}</span></span>
           <span v-if="desk?.unread_inbox" class="ps-inbox">未读 {{ desk.unread_inbox }}</span>
         </div>
 
@@ -407,7 +412,7 @@ const activeArc = computed(() => props.life?.active_obsessions?.[0] || props.des
               <div class="ps-kicker mono">
                 <Sparkles :size="11" />
                 <span>此刻心境</span>
-                <span v-if="stale" class="ps-stale-dot" title="心境数据待重新同步">上次读数</span>
+                <span v-if="!deskLive" class="ps-stale-dot" title="心境数据待重新同步">{{ desk ? '上次同步' : '待同步' }}</span>
               </div>
               <strong class="ps-mood-phrase serif">{{ moodTonePhrase }}</strong>
               <div class="ps-mood-pills" aria-label="情绪底色">

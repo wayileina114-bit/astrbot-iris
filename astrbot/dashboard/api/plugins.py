@@ -302,12 +302,13 @@ def _plugin_page_error_response(status_code: int, message: str):
     )
 
 
-def _plugin_page_payload_response(payload: PluginPageContentPayload):
+def _plugin_page_payload_response(payload: PluginPageContentPayload, request: Request):
     return Response(
         content=payload.content,
         media_type=payload.content_type,
         headers=PluginPageService.build_security_headers(
-            asset=not payload.content_type.lower().startswith("text/html")
+            asset=not payload.content_type.lower().startswith("text/html"),
+            request_url=str(request.url),
         ),
     )
 
@@ -319,13 +320,14 @@ async def _serve_plugin_page_bridge_sdk(
 ):
     try:
         payload = await page_service.serve_bridge_sdk(
+            request_url=str(request.url),
             asset_token=request.query_params.get("asset_token", "").strip(),
             locale=_get_request_locale(request),
             theme=_get_request_theme(request),
         )
     except PluginPageServiceError as exc:
         return _plugin_page_error_response(exc.status_code, exc.public_message)
-    return _plugin_page_payload_response(payload)
+    return _plugin_page_payload_response(payload, request)
 
 
 async def _get_plugin_page_entry_config(
@@ -1225,7 +1227,7 @@ async def get_plugin_view_token_asset(
         )
     except PluginPageServiceError as exc:
         return _plugin_page_error_response(exc.status_code, exc.public_message)
-    return _plugin_page_payload_response(payload)
+    return _plugin_page_payload_response(payload, request)
 
 
 @legacy_router.get("/api/plugin/get")

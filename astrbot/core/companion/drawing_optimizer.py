@@ -397,7 +397,7 @@ class DrawingOptimizer:
             if current != request:
                 return False
             async with self.drawing.context.companion._feedback_transaction(
-                event, event.get_extra("_companion_prepared"), []
+                event, event.get_extra("_companion_prepared"), [], read_only=True
             ):
                 pass
         except (ValueError, TypeError, KeyError, RuntimeError, OSError):

@@ -61,6 +61,8 @@ const renderedHtml = ref("");
 const isDark = computed(() => theme.global.current.value.dark);
 
 const MARKDOWN_SANITIZE_OPTIONS = {
+  ALLOW_DATA_ATTR: false,
+  ALLOW_ARIA_ATTR: false,
   ALLOWED_TAGS: [
     "h1",
     "h2",
@@ -93,12 +95,6 @@ const MARKDOWN_SANITIZE_OPTIONS = {
     "summary",
     "div",
     "span",
-    "input",
-    "button",
-    "svg",
-    "rect",
-    "path",
-    "polyline",
   ],
   ALLOWED_ATTR: [
     "href",
@@ -107,25 +103,10 @@ const MARKDOWN_SANITIZE_OPTIONS = {
     "title",
     "class",
     "id",
-    "target",
-    "rel",
-    "type",
-    "checked",
-    "disabled",
     "open",
     "align",
     "width",
     "height",
-    "viewBox",
-    "fill",
-    "stroke",
-    "stroke-width",
-    "points",
-    "d",
-    "x",
-    "y",
-    "rx",
-    "ry",
     "data-code-block-index",
   ],
 };

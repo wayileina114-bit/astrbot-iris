@@ -265,6 +265,7 @@ async def test_dispatch_settles_only_current_expired_passive_rows(
     event.set_extra("_host_input_recovery", grant)
     identity = "entry"
     session = SimpleNamespace(
+        get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="sqlite")),
         execute=AsyncMock(
             return_value=SimpleNamespace(
                 all=lambda: [

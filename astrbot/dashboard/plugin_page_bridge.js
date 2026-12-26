@@ -1,6 +1,8 @@
 (function attachAstrBotPluginPageBridge() {
   const CHANNEL = "astrbot-plugin-page";
   const SELF_ORIGIN = new URL(window.location.href).origin;
+  const launcherOrigins = /*__LAUNCHER_ORIGINS__*/[];
+  const allowedOrigins = new Set([SELF_ORIGIN, ...launcherOrigins]);
   const pendingRequests = new Map();
   const sseHandlers = new Map();
   const contextHandlers = new Set();
@@ -37,6 +39,17 @@
   let subscriptionCounter = 0;
   let context = null;
   let parentOrigin = null;
+  // A browser-provided ancestor is a hint only. An untrusted referrer must
+  // never widen the server-provided origin policy.
+  if (window.parent !== window && SELF_ORIGIN !== "null") {
+    try {
+      const ancestor = window.location.ancestorOrigins?.[0];
+      const hint = ancestor || (document.referrer && new URL(document.referrer).origin);
+      if (hint && allowedOrigins.has(hint)) parentOrigin = hint;
+    } catch {
+      // The host can also establish the binding during the handshake.
+    }
+  }
   let resolveReady;
   const readyPromise = new Promise((resolve) => {
     resolveReady = resolve;
@@ -47,7 +60,8 @@
   }
 
   function isAllowedParentOrigin(origin) {
-    return SELF_ORIGIN !== "null" && origin === SELF_ORIGIN;
+    return SELF_ORIGIN !== "null" && origin !== "null"
+      && allowedOrigins.has(origin) && (!parentOrigin || origin === parentOrigin);
   }
 
   function send(kind, payload, transfer) {
@@ -207,19 +221,19 @@
   }
 
   window.addEventListener("message", (event) => {
-    if (event.source !== window.parent) {
+    if (window.parent === window || event.source !== window.parent) {
       return;
     }
     if (!isAllowedParentOrigin(event.origin)) {
       return;
     }
-    if (!parentOrigin) {
-      parentOrigin = event.origin;
-    }
-
     const message = event.data;
     if (!message || typeof message !== "object") {
       return;
+    }
+    if (!parentOrigin) {
+      if (message.channel !== CHANNEL && message.type !== "astrbot:plugin:hostCapabilities") return;
+      parentOrigin = event.origin;
     }
 
     if (message.type === "astrbot:plugin:hostCapabilities") {
@@ -246,7 +260,7 @@
       });
       hostCapabilitiesHandlers.forEach((handler) => {
         try {
-          handler({ ...hostCapabilities });
+          handler({ ...hostCapabilities, headerSlot: hostCapabilities.hostHeaderSlot });
         } catch (error) {
           console.error(
             "AstrBotPluginPage hostCapabilities handler failed:",
@@ -352,6 +366,9 @@
   window.AstrBotPluginView = {
     ready() {
       return readyPromise;
+    },
+    getHostOrigin() {
+      return getTargetOrigin();
     },
     getContext() {
       return context;

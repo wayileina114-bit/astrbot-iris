@@ -47,6 +47,9 @@ class _GenerationAttempts:
             field_name="request_max_retries", source="Gemini",
         )
         self.keys = list(dict.fromkeys(getattr(provider, "api_keys", ())))
+        selected = getattr(provider, "chosen_api_key", None)
+        if selected:
+            self.keys = [selected, *(key for key in self.keys if key != selected)]
         self.headers = build_conversation_headers(conversation_id)
 
     def options(self) -> types.HttpOptions:
@@ -56,7 +59,7 @@ class _GenerationAttempts:
         return types.HttpOptions(headers=headers)
 
     async def retry(self, error: Exception, attempt: int) -> None:
-        if attempt >= self.limit:
+        if attempt >= self.limit or getattr(getattr(error, "usage", None), "total", 0):
             raise error
         invalid_key = "API key not valid" in (getattr(error, "message", "") or "")
         if (is_rate_limit_error(error) or invalid_key) and len(self.keys) > 1:
@@ -375,11 +378,21 @@ class ProviderGoogleGenAI(Provider):
                 mime_type=image_data.mime_type,
             )
 
-        def process_audio_url(audio_url_dict: dict) -> types.Part:
-            url = audio_url_dict["url"]
-            mime_type = url.split(":")[1].split(";")[0]
-            audio_bytes = base64.b64decode(url.split(",", 1)[1])
-            return types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
+        def process_audio_url(ref: object) -> types.Part:
+            # Historical messages may hold expired URLs. Never fetch arbitrary
+            # links or local files while replaying a previously stored turn.
+            url = ref.get("url") if isinstance(ref, dict) else ref
+            if isinstance(url, str) and url.startswith("data:audio/"):
+                meta, sep, encoded = url.partition(",")
+                if sep and meta.endswith(";base64") and encoded:
+                    try:
+                        return types.Part.from_bytes(
+                            data=base64.b64decode(encoded, validate=True),
+                            mime_type=meta[5:].split(";", 1)[0],
+                        )
+                    except ValueError:
+                        pass
+            return types.Part.from_text(text="[Audio unavailable]")
 
         def append_or_extend(
             contents: list[types.Content],
@@ -394,20 +407,27 @@ class ProviderGoogleGenAI(Provider):
 
         gemini_contents: list[types.Content] = []
         for message in payloads["messages"]:
-            role, content = message["role"], message.get("content")
+            if not isinstance(message, dict):
+                continue
+            role, content = message.get("role"), message.get("content")
 
             if role == "user":
                 if isinstance(content, list):
                     parts = []
                     for item in content:
-                        if item["type"] == "text":
-                            parts.append(types.Part.from_text(text=item["text"] or " "))
-                        elif item["type"] == "image_url":
+                        if not isinstance(item, dict):
+                            continue
+                        kind = item.get("type")
+                        if kind == "text":
+                            parts.append(create_text_part(str(item.get("text") or " ")))
+                        elif kind == "image_url" and isinstance(item.get("image_url"), dict) and item["image_url"].get("url"):
                             parts.append(await process_image_url(item["image_url"]))
-                        else:
-                            parts.append(process_audio_url(item["audio_url"]))
+                        elif kind == "audio_url":
+                            parts.append(process_audio_url(item.get("audio_url")))
+                    if not parts:
+                        parts.append(create_text_part(" "))
                 else:
-                    parts = [create_text_part(content)]
+                    parts = [create_text_part(str(content or " "))]
                 append_or_extend(gemini_contents, parts, types.UserContent)
 
             elif role == "assistant":
@@ -419,10 +439,12 @@ class ProviderGoogleGenAI(Provider):
                     text = ""
                     for part in content:
                         # for most cases, assistant content only contains two parts: think and text
+                        if not isinstance(part, dict):
+                            continue
                         if part.get("type") == "think":
                             thinking_signature = part.get("encrypted") or None
                         else:
-                            text += str(part.get("text"))
+                            text += str(part.get("text") or "")
 
                     if thinking_signature and isinstance(thinking_signature, str):
                         try:
@@ -437,7 +459,7 @@ class ProviderGoogleGenAI(Provider):
                     if (
                         not text
                         and thinking_signature
-                        and "tool_calls" in message
+                        and isinstance(message.get("tool_calls"), list)
                         and any(
                             isinstance(tool, dict)
                             and isinstance(tool.get("extra_content"), dict)
@@ -457,23 +479,28 @@ class ProviderGoogleGenAI(Provider):
                             )
                         )
 
-                if "tool_calls" in message:
+                if isinstance(message.get("tool_calls"), list):
                     for tool in message["tool_calls"]:
-                        part = types.Part.from_function_call(
-                            name=tool["function"]["name"],
-                            args=json.loads(tool["function"]["arguments"]),
-                        )
-                        # we should set thought_signature back to part if exists
-                        # for more info about thought_signature, see:
-                        # https://ai.google.dev/gemini-api/docs/thought-signatures
-                        if "extra_content" in tool and tool["extra_content"]:
-                            ts_bs64 = (
-                                tool["extra_content"]
-                                .get("google", {})
-                                .get("thought_signature")
-                            )
-                            if ts_bs64:
-                                part.thought_signature = base64.b64decode(ts_bs64)
+                        fn = tool.get("function") if isinstance(tool, dict) else None
+                        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+                            continue
+                        arguments = fn.get("arguments", {})
+                        if isinstance(arguments, str):
+                            try:
+                                arguments = json.loads(arguments or "{}")
+                            except ValueError:
+                                continue
+                        if not isinstance(arguments, dict):
+                            continue
+                        part = types.Part.from_function_call(name=fn["name"], args=arguments)
+                        extra = tool.get("extra_content")
+                        google = extra.get("google") if isinstance(extra, dict) else None
+                        signature = google.get("thought_signature") if isinstance(google, dict) else None
+                        if isinstance(signature, str) and signature:
+                            try:
+                                part.thought_signature = base64.b64decode(signature, validate=True)
+                            except ValueError:
+                                logger.warning("Ignored malformed Gemini thought signature.")
                         parts.append(part)
 
                 if not parts:
@@ -482,12 +509,14 @@ class ProviderGoogleGenAI(Provider):
                 append_or_extend(gemini_contents, parts, types.ModelContent)
 
             elif role == "tool":
-                func_name = message.get("name", message["tool_call_id"])
+                func_name = message.get("name") or message.get("tool_call_id")
+                if not isinstance(func_name, str) or not func_name:
+                    continue
                 part = types.Part.from_function_response(
                     name=func_name,
                     response={
                         "name": func_name,
-                        "content": message["content"],
+                        "content": content,
                     },
                 )
 
@@ -680,7 +709,10 @@ class ProviderGoogleGenAI(Provider):
 
         result: types.GenerateContentResponse | None = None
         attempts = _GenerationAttempts(self, conversation_id, request_max_retries)
-        for attempt in range(1, attempts.limit + 1):
+        # A rejected capability can be removed once. This never resets the
+        # transient-error budget or repeats a successful generation.
+        attempt = 1
+        while True:
             try:
                 config = await self._prepare_query_config(
                     payloads,
@@ -726,6 +758,7 @@ class ProviderGoogleGenAI(Provider):
                     if recitation_retries >= 2 or attempt == attempts.limit:
                         raise ValueError("Gemini recitation retry budget exhausted")
                     recitation_retries += 1
+                    attempt += 1
                     logger.warning(
                         "Gemini recitation detected; retrying with unchanged generation parameters (%s/2).",
                         recitation_retries,
@@ -735,7 +768,7 @@ class ProviderGoogleGenAI(Provider):
                 break
 
             except Exception as e:
-                if attempt == attempts.limit:
+                if getattr(getattr(e, "usage", None), "total", 0):
                     raise
                 message = (e.message or "") if isinstance(e, APIError) else ""
                 if system_instruction and "Developer instruction is not enabled" in message:
@@ -760,6 +793,7 @@ class ProviderGoogleGenAI(Provider):
                     modalities = ["TEXT"]
                 else:
                     await attempts.retry(e, attempt)
+                    attempt += 1
 
         llm_response = LLMResponse("assistant")
         llm_response.raw_completion = result
@@ -824,7 +858,10 @@ class ProviderGoogleGenAI(Provider):
 
         result = None
         attempts = _GenerationAttempts(self, conversation_id, request_max_retries)
-        for attempt in range(1, attempts.limit + 1):
+        # A rejected capability can be removed once. This never resets the
+        # transient-error budget or repeats a successful generation.
+        attempt = 1
+        while True:
             try:
                 config = await self._prepare_query_config(
                     payloads,
@@ -871,7 +908,7 @@ class ProviderGoogleGenAI(Provider):
                     raise
                 break
             except Exception as e:
-                if attempt == attempts.limit:
+                if getattr(getattr(e, "usage", None), "total", 0):
                     raise
                 message = (e.message or "") if isinstance(e, APIError) else ""
                 if system_instruction and "Developer instruction is not enabled" in message:
@@ -886,6 +923,7 @@ class ProviderGoogleGenAI(Provider):
                     tools = None
                 else:
                     await attempts.retry(e, attempt)
+                    attempt += 1
 
         # Accumulate the complete response text for the final response
         accumulated_text = ""
@@ -1232,7 +1270,8 @@ class ProviderGoogleGenAI(Provider):
 
     def set_key(self, key) -> None:
         self.chosen_api_key = key
-        self.api_keys = [key]
+        if key not in self.api_keys:
+            self.api_keys = [*self.api_keys, key]
 
     async def assemble_context(
         self,

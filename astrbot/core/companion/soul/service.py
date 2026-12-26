@@ -1693,6 +1693,13 @@ class SoulService:
                 response = await provider.text_chat(
                     prompt=prompt, system_prompt=system_prompt
                 )
+                role = response.get("role") if isinstance(response, Mapping) else getattr(response, "role", None)
+                if role == "err":
+                    from astrbot.core.provider.sources.request_retry import (
+                        BackgroundProviderError,
+                    )
+
+                    raise BackgroundProviderError("Dream provider returned an error response")
         except BaseException as exc:
             if provider_id and is_rate_limit_error(exc):
                 mark_provider_rate_limited(provider_id, exc)

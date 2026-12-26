@@ -318,6 +318,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
         Raises:
             TypeError: If the SDK returns an unexpected response type.
         """
+        payloads = dict(payloads)
         if tools:
             response_tools = []
             for tool in tools.openai_schema():
@@ -391,6 +392,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
         Raises:
             EmptyModelOutputError: If the stream ends without a terminal event.
         """
+        payloads = dict(payloads)
         if tools:
             response_tools = []
             for tool in tools.openai_schema():

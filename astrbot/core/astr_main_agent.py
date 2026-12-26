@@ -1691,6 +1691,10 @@ async def _wire_nextgen_turn_seams(
             owner_private = verified_owner_turn_domain(
                 plugin_context, persona_id=persona_id, event=event,
             ) is not None
+        telemetry_realm = (
+            "private" if owner_private and private_window else
+            "other_private" if private_window else "group"
+        )
         domain = req.session_id or str(event.unified_msg_origin)
         soul = getattr(plugin_context, "companion_soul", None)
         mood: dict = {}
@@ -1875,7 +1879,7 @@ async def _wire_nextgen_turn_seams(
                 "mood_vector": mood,
                 "restraint_mode": restraint_mode,
                 "aesthetic_tags": aesthetic_tags,
-                "realm_kind": "private" if private_window else "group",
+                "realm_kind": telemetry_realm,
             }
             return
         frozen = _get_or_build_frozen_prefix(req)
@@ -1908,7 +1912,7 @@ async def _wire_nextgen_turn_seams(
                 "mood_vector": mood,
                 "restraint_mode": restraint_mode,
                 "aesthetic_tags": aesthetic_tags,
-                "realm_kind": "private" if private_window else "group",
+                "realm_kind": telemetry_realm,
             })
         except Exception:  # noqa: BLE001
             logger.debug("Companion turn telemetry unavailable", exc_info=True)
@@ -3995,6 +3999,12 @@ async def build_main_agent(
 
     req.func_tool = await SessionPluginManager.filter_tools_by_session(
         event, req.func_tool
+    )
+    # Runtime tools are added after persona selection. Handoffs can only use
+    # the builtins that were actually offered on the current main request.
+    event.set_extra(
+        "_handoff_main_tools",
+        frozenset(tool.name for tool in req.func_tool) if req.func_tool else frozenset(),
     )
     if req.func_tool and req.func_tool.tools:
         tool_prompt = (

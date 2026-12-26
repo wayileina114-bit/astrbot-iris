@@ -1,5 +1,6 @@
 import type { Component } from 'vue';
 import {
+  Cpu,
   LayoutGrid,
   LampDesk,
   Orbit,
@@ -13,9 +14,9 @@ import {
   Clapperboard,
   SlidersHorizontal,
 } from '@lucide/vue';
-import type { ScreenId } from '@shared/types';
+import type { NavTarget } from '@shared/nav';
 
-export const SCREEN_ICONS: Record<ScreenId, Component> = {
+export const SCREEN_ICONS: Record<NavTarget, Component> = {
   overview: LayoutGrid,
   'shared-desk': LampDesk,
   'subconscious-mri': Orbit,
@@ -28,4 +29,5 @@ export const SCREEN_ICONS: Record<ScreenId, Component> = {
   drawing: Palette,
   media: Clapperboard,
   groups: SlidersHorizontal,
+  routing: Cpu,
 };

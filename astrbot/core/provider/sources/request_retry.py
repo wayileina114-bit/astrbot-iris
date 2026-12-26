@@ -42,6 +42,10 @@ PROVIDER_RATE_LIMIT_UNTIL: dict[str, float] = get_rate_limit_registry()._until
 _BACKGROUND_FAILURES: dict[str, tuple[int, float]] = {}
 
 
+class BackgroundProviderError(RuntimeError):
+    """A scheduled provider returned an error envelope without an exception."""
+
+
 class BackgroundProviderCoolingDown(RuntimeError):
     """A scheduled request was deferred without contacting its provider."""
 
@@ -67,11 +71,11 @@ def background_provider_call(provider_id: str) -> Iterator[None]:
         yield
     except Exception as exc:
         status = _get_status_code(exc)
-        if status is not None and 500 <= status <= 599:
+        if isinstance(exc, BackgroundProviderError) or (status is not None and 500 <= status <= 599):
             now = time.monotonic()
             failures, until = _BACKGROUND_FAILURES.get(provider_id, (0, 0.0))
             failures = 1 if now - until > 3600 else min(4, failures + 1)
-            delay = (120, 900, 1800, 3600)[failures - 1]
+            delay = (15, 60, 300, 900)[failures - 1]
             _BACKGROUND_FAILURES[provider_id] = (failures, now + delay)
         raise
     else:
@@ -179,6 +183,7 @@ def provider_rate_limit_remaining(
 def order_provider_ids_for_rate_limit(
     provider_ids: list[str],
     *,
+    background: bool = False,
     table: dict[str, float] | None = None,
 ) -> list[str]:
     """Place non-cooled-down providers first while preserving relative order."""
@@ -188,11 +193,13 @@ def order_provider_ids_for_rate_limit(
     now = time.monotonic()
     for pid in [pid for pid, until in target.items() if until <= now]:
         target.pop(pid, None)
-    ready = [pid for pid in provider_ids if not pid or target.get(pid, 0.0) <= now]
-    cooled = [pid for pid in provider_ids if pid and target.get(pid, 0.0) > now]
-    if ready and cooled:
-        return [*ready, *cooled]
-    return list(provider_ids)
+    def cooling(pid: str) -> bool:
+        return bool(pid) and (
+            target.get(pid, 0.0) > now
+            or (background and _BACKGROUND_FAILURES.get(pid, (0, 0.0))[1] > now)
+        )
+
+    return sorted(provider_ids, key=cooling)
 
 
 def _retry_wait_seconds(retry_state: RetryCallState) -> float:
@@ -308,7 +315,7 @@ def _log_retry(
     logger.warning(
         f"[{provider_label}] Request failed with retryable error; "
         f"retrying ({retry_state.attempt_number + 1}/{max_attempts}): "
-        f"{type(error).__name__}: {error}"
+        f"{type(error).__name__}"
     )
 
 

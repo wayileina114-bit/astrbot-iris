@@ -109,7 +109,11 @@ class RecursiveCharacterChunker(BaseChunker):
                             ),
                         )
                     # 如果添加这部分会使当前块超过chunk_size
-                    elif current_chunk_length + split_length > chunk_size:
+                    elif (
+                        current_chunk_length + split_length
+                        if self.length_function is len
+                        else self.length_function("".join(current_chunk) + split)
+                    ) > chunk_size:
                         # 合并当前块并添加到结果中
                         combined_text = "".join(current_chunk)
                         final_chunks.append(combined_text)
@@ -117,7 +121,10 @@ class RecursiveCharacterChunker(BaseChunker):
                         # Never let overlap push the new chunk over its budget.
                         keep = min(overlap, len(combined_text), chunk_size - split_length)
                         prefix = combined_text[-keep:] if keep else ""
-                        while prefix and self.length_function(prefix + split) > chunk_size:
+                        while prefix and (
+                            self.length_function(prefix) > overlap
+                            or self.length_function(prefix + split) > chunk_size
+                        ):
                             prefix = prefix[1:]
                         current_chunk = [prefix, split]
                         current_chunk_length = self.length_function(prefix + split)
@@ -160,6 +167,26 @@ class RecursiveCharacterChunker(BaseChunker):
         if overlap >= chunk_size:
             raise ValueError("chunk_overlap must be less than chunk_size")
         result = []
+        if self.length_function is not len:
+            start = 0
+            while start < len(text):
+                end = start + 1
+                if self.length_function(text[start:end]) > chunk_size:
+                    raise ValueError("A single character exceeds the chunk budget")
+                while end < len(text) and self.length_function(text[start:end + 1]) <= chunk_size:
+                    end += 1
+                result.append(text[start:end])
+                if end == len(text):
+                    break
+                next_start = end
+                while (
+                    overlap and next_start > start + 1
+                    and self.length_function(text[next_start - 1:end]) <= overlap
+                ):
+                    next_start -= 1
+                start = next_start
+            return result
+
         for i in range(0, len(text), chunk_size - overlap):
             end = min(i + chunk_size, len(text))
             result.append(text[i:end])

@@ -145,7 +145,7 @@ async def run_drawing_command(drawing, event, command):
                     before, operation, command.get("payload", "")
                 )
             async with drawing.context.companion._feedback_transaction(
-                event, event.get_extra("_companion_prepared"), []
+                event, event.get_extra("_companion_prepared"), [], read_only=True
             ):
                 pass
             committed = await owner.compare_update_fields_async(

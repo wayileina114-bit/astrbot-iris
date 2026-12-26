@@ -1436,7 +1436,7 @@ class HostProactiveSchedule:
             )
 
             candidate_provider_ids = order_provider_ids_for_rate_limit(
-                original_provider_ids
+                original_provider_ids, background=True
             )
         model = self._llm_call or self._generate_background
         async def plan(prompt_data, *, private=False):
@@ -2237,8 +2237,8 @@ class HostProactiveSchedule:
         await self.database.insert_preference_or_update(*PROACTIVE_STATE_KEY, state)
         self._wakeup.set()
         if action == "stay_silent":
-            # This decision covers spontaneous outreach on this tick. Do not
-            # consume the queue or cancel separately scheduled commitments.
+            # Never send a message on a silent tick. Opted-in, owner-bound
+            # artwork can still be kept locally or put on the desk.
             if (
                 life
                 and isinstance(decision.get("life_state"), Mapping)
@@ -2251,6 +2251,12 @@ class HostProactiveSchedule:
                     now=now,
                     planned_state=planned_state,
                     private_plan=private_plan,
+                )
+            if life and not quiet_active and config.get("owner_share_enabled") is True:
+                await self._run_owner_share_if_ready(
+                    config, now, quiet_active=quiet_active, blocked_outcome="stay_silent",
+                    configured=configured, platform=platform, account=account,
+                    provider_ids=original_provider_ids, persona=persona,
                 )
             return "stay_silent"
         if action != "speak":
@@ -2427,13 +2433,15 @@ class HostProactiveSchedule:
                 provider_ids=provider_ids,
                 persona=persona,
                 configured=configured,
+                local_artwork_only=blocked_outcome == "stay_silent",
             )
         except Exception as exc:
             logger.warning("Owner share handoff failed (%s)", format_safe_exception(exc))
             return None
 
     async def _maybe_run_owner_share(
-        self, config, now, *, platform, account, provider_ids, persona="", configured=None
+        self, config, now, *, platform, account, provider_ids, persona="", configured=None,
+        local_artwork_only=False,
     ):
         """Execute opt-in receipt-verified owner impulse sharing with real LLM copy."""
         soul = getattr(self.context, "companion_soul", None)
@@ -2838,7 +2846,7 @@ class HostProactiveSchedule:
                     order_provider_ids_for_rate_limit,
                 )
 
-                active_providers = order_provider_ids_for_rate_limit(active_providers)
+                active_providers = order_provider_ids_for_rate_limit(active_providers, background=True)
             per_provider_timeout = min(30.0, 90.0 / max(1, len(active_providers)))
             loop = asyncio.get_running_loop()
 
@@ -2947,6 +2955,12 @@ class HostProactiveSchedule:
                         pid,
                         format_safe_exception(exc),
                     )
+                    from astrbot.core.provider.sources.request_retry import (
+                        BackgroundProviderCoolingDown,
+                    )
+
+                    if isinstance(exc, BackgroundProviderCoolingDown):
+                        continue
                     if is_non_retryable_provider_error(exc) or selected_art is not None:
                         return None
                     continue
@@ -3067,6 +3081,7 @@ class HostProactiveSchedule:
             now_ts=now.timestamp(),
             generate_fn=_generate_share,
             artwork_fn=_local_choice,
+            local_artwork_only=local_artwork_only,
             owner_domain_hash=scope_domain_hash(owner_domain),
             transport_fn=_send_share,
             recheck_gates=_live_gates,

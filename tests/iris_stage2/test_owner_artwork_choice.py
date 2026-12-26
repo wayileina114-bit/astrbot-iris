@@ -365,18 +365,18 @@ async def test_desk_artwork_opens_quotes_and_reaches_owner_qq(
         frame = await open_console(
             host, "shared-desk", {"page/desk/state": state, "page/desk/media": media}
         )
-        thumb = frame.locator("article[data-kind=artwork_card] .polaroid-photo img")
+        thumb = frame.locator("article.dk-card.mat-photo .dk-card-img")
         await thumb.wait_for(timeout=4000)
         assert await thumb.evaluate("img => img.src") == media["image"]
-        await frame.locator("article[data-kind=artwork_card] .polaroid-photo").click()
-        await frame.locator(".desk-reader-photo img").wait_for(timeout=4000)
-        assert _LINE in await frame.locator("dialog[open]").inner_text()
-        await frame.locator(".desk-reader-cite").click()
+        await frame.locator("article.dk-card.mat-photo .dk-card-img").click()
+        await frame.locator(".dk-modal-img").wait_for(timeout=4000)
+        assert _LINE in await frame.locator(".dk-modal[role=dialog]").inner_text()
+        await frame.locator(".dk-modal-actions .od-btn--primary").click()
         note = "书桌上这幅，右侧留白很妙"
-        await frame.get_by_role("textbox", name="桌上便签").fill(note)
-        await frame.get_by_role("button", name="留下便签", exact=True).click()
+        await frame.get_by_role("textbox", name="留给猫猫的话").fill(note)
+        await frame.get_by_role("button", name="放到书桌", exact=True).click()
         await frame.wait_for_function(
-            "!document.querySelector('.desk-note-input').value", timeout=5000
+            "!document.querySelector('.dk-stationery-input').value", timeout=5000
         )
         ((body, code, saved),) = observed
         assert code == 201

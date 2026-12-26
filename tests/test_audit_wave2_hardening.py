@@ -2,13 +2,12 @@
 
 import asyncio
 import hashlib
-import inspect
 import logging
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -175,6 +174,8 @@ async def test_group_signin_reads_action_failed_result_and_logs_warning(caplog):
 
 
 def test_listen_music_group_llm_search_respects_sender_ownership():
+    if not (Path(__file__).resolve().parents[1] / "data/plugins/astrbot_plugin_listen_music").is_dir():
+        pytest.skip("The optional music plugin is not bundled in the public distribution")
     from data.plugins.astrbot_plugin_listen_music.core.media import (
         FfmpegUnavailableError,
         MediaStore,
@@ -248,7 +249,7 @@ async def test_actions_recover_failure_keeps_recovered_false_and_cron_tracks_bg_
     actions = object.__new__(HostActions)
     actions._recovery_lock = asyncio.Lock()
     actions._recovered = False
-    actions.database = SimpleNamespace(get_db=failing_db)
+    actions.database = SimpleNamespace(AsyncSessionLocal=failing_db)
 
     with pytest.raises(RuntimeError):
         await actions.recover()
