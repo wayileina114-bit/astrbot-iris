@@ -691,7 +691,11 @@ class ProviderGoogleGenAI(Provider):
     ) -> LLMResponse:
         """非流式请求 Gemini API"""
         system_instruction = next(
-            (msg["content"] for msg in payloads["messages"] if msg["role"] == "system"),
+            (
+                msg.get("content")
+                for msg in payloads["messages"]
+                if isinstance(msg, dict) and msg.get("role") == "system"
+            ),
             None,
         )
 
@@ -842,7 +846,11 @@ class ProviderGoogleGenAI(Provider):
     ) -> AsyncGenerator[LLMResponse, None]:
         """流式请求 Gemini API"""
         system_instruction = next(
-            (msg["content"] for msg in payloads["messages"] if msg["role"] == "system"),
+            (
+                msg.get("content")
+                for msg in payloads["messages"]
+                if isinstance(msg, dict) and msg.get("role") == "system"
+            ),
             None,
         )
         model = payloads.get("model", self.get_model())

@@ -491,12 +491,15 @@ class AgyCliSessionManager:
         *,
         conversation_id: str | None,
         authoritative_epoch: str | None = None,
+        binding_payloads: dict[str, Any] | None = None,
     ) -> AgyPreparedPlan | None:
         model = str(payloads.get("model") or "")
         if not conversation_id or not is_agy_cli_model(model):
             return None
 
-        binding = self._payload_bindings.get(id(payloads))
+        binding = self._payload_bindings.get(
+            id(binding_payloads if binding_payloads is not None else payloads)
+        )
         if binding is None:
             return None
         if binding.sanitized_template is None:

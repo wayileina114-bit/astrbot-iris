@@ -24,19 +24,29 @@ def validate_archive(archive: zipfile.ZipFile) -> None:
     if not members or len(members) > MAX_MEMBERS:
         raise ValueError("Invalid archive member count")
     total = 0
+    total_compressed = 0
     # A directory can be implicit before its explicit manifest entry. Treat
     # differently cased paths as aliases even on case-sensitive filesystems.
     nodes: dict[str, tuple[str, bool]] = {}
     explicit: set[str] = set()
     for member in members:
         total += member.file_size
+        total_compressed += member.compress_size
         if total > MAX_EXPANDED_BYTES:
             raise ValueError("Archive exceeds expanded size limit")
         if (
-            member.file_size > 1024 * 1024
+            member.file_size >= 1024 * 1024
             and member.file_size > MAX_COMPRESSION_RATIO * max(member.compress_size, 1)
         ):
             raise ValueError("Excessive archive compression ratio")
+        if stat.S_IFMT(member.external_attr >> 16) not in (
+            0,
+            stat.S_IFREG,
+            stat.S_IFDIR,
+        ):
+            raise ValueError(
+                "Unsafe archive member: path escapes root directory or is invalid"
+            )
         name = member.orig_filename.replace("\\", "/")
         parts = PurePosixPath(name).parts
         if name == "./" and member.is_dir() and not member.file_size:
@@ -50,8 +60,6 @@ def validate_archive(archive: zipfile.ZipFile) -> None:
                 part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
                 for part in parts
             )
-            or stat.S_IFMT(member.external_attr >> 16)
-            not in (0, stat.S_IFREG, stat.S_IFDIR)
         ):
             raise ValueError("Unsafe archive member: path escapes root directory or is invalid")
         if len(parts) > 128:
@@ -66,6 +74,11 @@ def validate_archive(archive: zipfile.ZipFile) -> None:
         if key in explicit:
             raise ValueError("Duplicate archive path")
         explicit.add(key)
+    if (
+        total >= 1024 * 1024
+        and total > MAX_COMPRESSION_RATIO * max(total_compressed, 1)
+    ):
+        raise ValueError("Excessive archive compression ratio")
 
 
 def extract_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, root: Path, *, strip: int = 0) -> None:

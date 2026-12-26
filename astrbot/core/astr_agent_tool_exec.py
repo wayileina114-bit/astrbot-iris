@@ -289,7 +289,8 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
         if tools == []:
             return None
         # Resolve names against the guarded registry, including explicit
-        # agent tool lists. Never widen the persona's allowed set on handoff.
+        # agent tool lists. Never widen beyond the persona's allowed set
+        # and runtime builtins already offered on the main request.
         registry = tool_mgr.get_full_tool_set()
         handoffs = {tool.name for tool in tool_mgr.func_list if isinstance(tool, HandoffTool)}
         persona_tools = event.get_extra("_handoff_persona_tools")

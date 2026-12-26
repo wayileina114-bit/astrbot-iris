@@ -767,3 +767,493 @@ async def test_profile_permission_reads_without_writer_and_observes_recall(recal
     assert result is not recalled
     assert [str(call.args[0]) for call in session.execute.await_args_list] == ["BEGIN"]
     session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_openai_retries_preserve_extra_body_and_non_moderation_image_errors(
+    monkeypatch, stream
+):
+    from types import SimpleNamespace
+
+    from astrbot.core.exceptions import ProviderContentBlockedError
+    from astrbot.core.provider.sources import request_retry
+    from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
+
+    monkeypatch.setattr(request_retry, "REQUEST_RETRY_WAIT_MAX_S", 0)
+    provider = ProviderOpenAIOfficial(
+        provider_config={
+            "key": ["one", "two"],
+            "id": "offline",
+            "type": "openai_chat_completion",
+            "model": "test",
+        },
+        provider_settings={},
+    )
+    seen_extra_bodies = []
+
+    class RateLimitError(Exception):
+        status_code = 429
+
+    def client(_key):
+        async def create(**kwargs):
+            seen_extra_bodies.append(dict(kwargs.get("extra_body") or {}))
+            raise RateLimitError("rate limited")
+
+        api = SimpleNamespace(create=create)
+        return SimpleNamespace(chat=SimpleNamespace(completions=api))
+
+    try:
+        monkeypatch.setattr(provider, "_client_for_key", client)
+        with pytest.raises(RateLimitError):
+            if stream:
+                async for _ in provider.text_chat_stream(
+                    prompt="test",
+                    request_max_retries=2,
+                    extra_body={"thinking": {"type": "enabled"}},
+                ):
+                    pytest.fail("unexpected stream output")
+            else:
+                await provider.text_chat(
+                    prompt="test",
+                    request_max_retries=2,
+                    extra_body={"thinking": {"type": "enabled"}},
+                )
+        assert seen_extra_bodies == [
+            {"thinking": {"type": "enabled"}},
+            {"thinking": {"type": "enabled"}},
+        ]
+
+        image_payload = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    ],
+                }
+            ]
+        }
+        # Capability error ("not a vlm") raises original error (not terminal ProviderContentBlockedError)
+        # so multi-provider VLM fallback can run.
+        with pytest.raises(RuntimeError, match="not a vlm") as vlm_exc:
+            await provider._handle_api_error(
+                RuntimeError("model is not a vlm"),
+                payloads=image_payload,
+                context_query=image_payload["messages"],
+                func_tool=None,
+                chosen_key="one",
+                available_api_keys=["one"],
+                retry_cnt=0,
+                max_retries=2,
+            )
+        assert not isinstance(vlm_exc.value, ProviderContentBlockedError)
+
+        # Transient "download attachment" failure (e.g. 502) retries instead of terminal content block.
+        class TransientAttachErr(Exception):
+            status_code = 502
+
+        state = await provider._handle_api_error(
+            TransientAttachErr("download attachment: upstream 502"),
+            payloads=image_payload,
+            context_query=image_payload["messages"],
+            func_tool=None,
+            chosen_key="one",
+            available_api_keys=["one"],
+            retry_cnt=0,
+            max_retries=2,
+        )
+        assert state[0] is False
+        # Actual moderation / invalid attachment rejection remains terminal.
+        for msg in ("content_moderated", "invalid_attachment"):
+            with pytest.raises(ProviderContentBlockedError):
+                await provider._handle_api_error(
+                    RuntimeError(msg),
+                    payloads=image_payload,
+                    context_query=image_payload["messages"],
+                    func_tool=None,
+                    chosen_key="one",
+                    available_api_keys=["one"],
+                    retry_cnt=0,
+                    max_retries=2,
+                )
+    finally:
+        await provider.terminate()
+
+
+@pytest.mark.asyncio
+async def test_public_http_skips_socks_proxy_and_allows_proxy_only_dns(monkeypatch):
+    import asyncio
+    import socket
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from astrbot.core.utils import public_http
+
+    requests = []
+
+    class Transport:
+        def __init__(self, name):
+            self.name = name
+
+        @asynccontextmanager
+        async def get(self, url, **kwargs):
+            requests.append((self.name, str(url), kwargs.get("proxy")))
+            yield SimpleNamespace(status=200, headers={})
+
+    # 1) ALL_PROXY=socks5:// must be skipped cleanly instead of raising ValueError.
+    monkeypatch.setattr(
+        public_http,
+        "getproxies_environment",
+        lambda: {"all": "socks5://127.0.0.1:7890"},
+    )
+    async with public_http.public_http_session(use_env_proxy=True) as client:
+        client.direct = Transport("direct")
+        client.operator = Transport("operator")
+        async with client.get("https://registry.example/index"):
+            pass
+    assert requests[-1] == ("direct", "https://registry.example/index", None)
+
+    # 2) HTTP_PROXY/HTTPS_PROXY with unresolvable local DNS (proxy-only network) succeeds.
+    monkeypatch.setattr(
+        public_http,
+        "getproxies_environment",
+        lambda: {
+            "https": "socks5://127.0.0.1:7890",
+            "all": "http://127.0.0.1:7800",
+        },
+    )
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "getaddrinfo",
+        AsyncMock(side_effect=socket.gaierror("proxy-only network")),
+    )
+    async with public_http.public_http_session(use_env_proxy=True) as client:
+        client.direct = Transport("direct")
+        client.operator = Transport("operator")
+        async with client.get("https://registry.example/pkg"):
+            pass
+    assert requests[-1][0] == "operator" and requests[-1][2].host == "127.0.0.1"
+
+    # 3) Malformed or non-HTTP(S)/non-SOCKS proxies must fail closed instead of bypassing to direct.
+    for bad_proxy in ("not-a-proxy", "127.0.0.1:7890", "ftp://127.0.0.1:2121", "socks5://"):
+        monkeypatch.setattr(
+            public_http,
+            "getproxies_environment",
+            lambda bad=bad_proxy: {"https": bad},
+        )
+        async with public_http.public_http_session(use_env_proxy=True) as client:
+            client.direct = Transport("direct")
+            client.operator = Transport("operator")
+            with pytest.raises(ValueError, match="Invalid operator proxy"):
+                async with client.get("https://registry.example/pkg"):
+                    pytest.fail(f"malformed proxy {bad_proxy!r} must not connect directly")
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_stale_cookie_ignores_rotated_secret_and_malformed_jwt(monkeypatch):
+    import jwt
+    from starlette.requests import Request
+
+    from astrbot.dashboard.api import auth
+    from astrbot.dashboard.responses import ApiError
+
+    monkeypatch.setattr(auth, "current_jwt_secret", lambda _: "new-secret" * 4)
+    old_cookie = jwt.encode(
+        {"username": "user", "exp": 4102444800},
+        "old-secret" * 4,
+        algorithm="HS256",
+    )
+    for bad_cookie in (old_cookie, "not-a-valid-jwt"):
+        req = Request(
+            {
+                "type": "http",
+                "headers": [
+                    (b"cookie", f"{auth.DASHBOARD_JWT_COOKIE_NAME}={bad_cookie}".encode())
+                ],
+                "query_string": b"",
+            }
+        )
+        assert await auth.optional_system_auth(req) is None
+
+    # Explicit Authorization header with rotated secret must still be rejected.
+    req = Request(
+        {
+            "type": "http",
+            "headers": [
+                (b"cookie", f"{auth.DASHBOARD_JWT_COOKIE_NAME}={old_cookie}".encode()),
+                (b"authorization", f"Bearer {old_cookie}".encode()),
+            ],
+            "query_string": b"",
+        }
+    )
+    with pytest.raises(ApiError) as caught:
+        await auth.optional_system_auth(req)
+    assert caught.value.status_code in {401, 403}
+
+
+def test_zip_archive_wide_compression_ratio_and_dot_dir_mode(tmp_path):
+    import stat
+    from zipfile import ZipInfo
+
+    from astrbot.core.utils.archive import validate_archive
+
+    # Multiple sub-1MiB files whose archive-wide compression ratio exceeds MAX_COMPRESSION_RATIO,
+    # including an archive totaling exactly 1 MiB (2 x 512 KiB).
+    bomb = tmp_path / "multi_bomb.zip"
+    with ZipFile(bomb, "w", compression=ZIP_DEFLATED) as z:
+        for i in range(2):
+            z.writestr(f"part_{i}.bin", b"\x00" * (512 * 1024))
+    with ZipFile(bomb) as z, pytest.raises(ValueError, match="ratio"):
+        validate_archive(z)
+
+    # "./" entry carrying a symlink mode bit must be rejected before short-circuiting.
+    sym = tmp_path / "dot_symlink.zip"
+    with ZipFile(sym, "w") as z:
+        info = ZipInfo("./")
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        z.writestr(info, b"")
+    with ZipFile(sym) as z, pytest.raises(ValueError, match="Unsafe archive member"):
+        validate_archive(z)
+
+
+def test_artwork_tools_local_only_omits_private_choice():
+    from astrbot.core.companion.owner_share_choice import artwork_tools
+
+    full = artwork_tools().tools[0].parameters["properties"]["choice"]["enum"]
+    local = artwork_tools(local_only=True).tools[0].parameters["properties"]["choice"]["enum"]
+    assert "private" in full
+    assert local == ["keep", "desk", "defer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_gemini_query_handles_non_dict_messages(stream):
+    from types import SimpleNamespace
+
+    from google.genai.errors import APIError
+
+    from astrbot.core.provider.sources.gemini_source import ProviderGoogleGenAI
+
+    provider = ProviderGoogleGenAI.__new__(ProviderGoogleGenAI)
+    provider.provider_config = {}
+    provider.provider_settings = {}
+    provider.model_name = "test"
+    provider.safety_settings = []
+    seen_instructions = []
+
+    async def capture(config, **kwargs):
+        seen_instructions.append(config.system_instruction)
+        raise APIError(400, {"error": {"message": "stop"}})
+
+    provider.client = SimpleNamespace(
+        models=SimpleNamespace(generate_content=capture, generate_content_stream=capture)
+    )
+    payloads = {
+        "model": "test",
+        "messages": [
+            None,
+            {"content": "missing-role"},
+            {"role": "system", "content": "valid-sys"},
+            {"role": "user", "content": "hi"},
+        ],
+    }
+    with pytest.raises(APIError):
+        if stream:
+            async for _ in provider._query_stream(payloads, None, request_max_retries=1):
+                pytest.fail("unexpected output")
+        else:
+            await provider._query(payloads, None, request_max_retries=1)
+    assert seen_instructions == ["valid-sys"]
+
+
+@pytest.mark.asyncio
+async def test_speech_allowed_uses_read_only_feedback_transaction():
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from astrbot.core.companion.evidence import PreparedCompanionInput
+    from astrbot.core.companion.speech import HostSpeech
+
+    read_only_flags = []
+
+    @asynccontextmanager
+    async def fake_tx(event, prepared, proposals, *, read_only=False):
+        read_only_flags.append(read_only)
+        yield (None, None)
+
+    hook = SimpleNamespace(active=True, context=None)
+    actions = SimpleNamespace(_closed=False)
+    images = SimpleNamespace(_closed=False)
+
+    async def _get_pref(*_):
+        return None
+
+    database = SimpleNamespace(get_preference=_get_pref)
+    speech = HostSpeech.__new__(HostSpeech)
+    context = SimpleNamespace(
+        companion_hooks=hook,
+        companion_speech=speech,
+        companion_actions=actions,
+        companion_images=images,
+        companion=SimpleNamespace(
+            domain=lambda _: "dom",
+            database=database,
+            _feedback_transaction=fake_tx,
+        ),
+        platform_state=None,
+    )
+    hook.context = context
+    speech.context = context
+    speech._closed = False
+    speech.actions = actions
+    speech.images = images
+
+    async def fake_route(_event, _style):
+        return ("tts", {"provider": "p1"})
+
+    speech._route = fake_route
+    prepared = PreparedCompanionInput("dom", "m1", ())
+    event = SimpleNamespace(
+        get_extra=lambda k, d=None: {
+            "_companion_prepared": prepared,
+            "_companion_hook_owner": hook,
+        }.get(k, d)
+    )
+    allowed = await speech._allowed(
+        event, {"domain": "dom", "provider": "p1", "delivery_style": ""}, sending=False
+    )
+    assert allowed is True
+    assert read_only_flags == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_openai_agy_session_binding_and_extra_body_survive_retry(
+    monkeypatch, stream
+):
+    from types import SimpleNamespace
+
+    from openai.types.chat import (
+        ChatCompletion,
+        ChatCompletionChunk,
+        ChatCompletionMessage,
+    )
+    from openai.types.chat.chat_completion import Choice
+    from openai.types.chat.chat_completion_chunk import (
+        Choice as ChunkChoice,
+    )
+    from openai.types.chat.chat_completion_chunk import (
+        ChoiceDelta,
+    )
+
+    from astrbot.core.provider.sources import openai_source
+
+    class RateLimitError(Exception):
+        status_code = 429
+
+    provider = openai_source.ProviderOpenAIOfficial(
+        {
+            "id": "agy-retry-test",
+            "type": "openai_chat_completion",
+            "key": ["k1", "k2"],
+            "api_base": "https://example.com/v1",
+            "model": "agy-cli/claude-sonnet-4-5",
+            "model_config": {"model": "agy-cli/claude-sonnet-4-5"},
+        },
+        {},
+    )
+    mgr = provider._get_agy_session_manager()
+    seen_plans = []
+    orig_prepare = mgr.prepare_request
+
+    def spy_prepare(payloads, **kw):
+        plan = orig_prepare(payloads, **kw)
+        seen_plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(mgr, "prepare_request", spy_prepare)
+    seen_extra_bodies = []
+    attempts = 0
+
+    class _FakeStream:
+        def __aiter__(self):
+            self._done = False
+            return self
+
+        async def aclose(self):
+            pass
+
+        async def __anext__(self):
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return ChatCompletionChunk(
+                id="c-stream-1",
+                object="chat.completion.chunk",
+                created=1,
+                model="agy-cli/claude-sonnet-4-5",
+                choices=[
+                    ChunkChoice(
+                        index=0,
+                        delta=ChoiceDelta(role="assistant", content="ok"),
+                        finish_reason="stop",
+                    )
+                ],
+            )
+
+    def client(_key):
+        async def create(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            seen_extra_bodies.append(dict(kwargs.get("extra_body") or {}))
+            if attempts == 1:
+                raise RateLimitError("rate limited")
+            if stream:
+                return _FakeStream()
+            return ChatCompletion(
+                id="c1",
+                object="chat.completion",
+                created=1,
+                model="agy-cli/claude-sonnet-4-5",
+                choices=[
+                    Choice(
+                        index=0,
+                        message=ChatCompletionMessage(role="assistant", content="ok"),
+                        finish_reason="stop",
+                    )
+                ],
+            )
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    try:
+        monkeypatch.setattr(provider, "_client_for_key", client)
+        if stream:
+            chunks = [
+                c
+                async for c in provider.text_chat_stream(
+                    prompt="hello",
+                    conversation_id="conv-agy-1",
+                    request_max_retries=2,
+                    extra_body={"thinking": {"type": "enabled"}},
+                )
+            ]
+            assert chunks
+        else:
+            resp = await provider.text_chat(
+                prompt="hello",
+                conversation_id="conv-agy-1",
+                request_max_retries=2,
+                extra_body={"thinking": {"type": "enabled"}},
+            )
+            assert resp.completion_text == "ok"
+        assert len(seen_plans) == 2 and all(plan is not None for plan in seen_plans)
+        assert len(mgr._sessions) == 1
+        assert seen_extra_bodies == [
+            {"thinking": {"type": "enabled"}},
+            {"thinking": {"type": "enabled"}},
+        ]
+    finally:
+        await provider.terminate()

@@ -299,7 +299,7 @@ async def test_handle_api_error_model_not_vlm_preserves_input_and_raises():
         context_query = payloads["messages"]
 
         original = copy.deepcopy(payloads)
-        with pytest.raises(ProviderContentBlockedError) as rejected:
+        with pytest.raises(Exception, match="not a VLM") as rejected:
             await provider._handle_api_error(
                 Exception("The model is not a VLM and cannot process images"),
                 payloads=payloads,
@@ -311,7 +311,7 @@ async def test_handle_api_error_model_not_vlm_preserves_input_and_raises():
                 max_retries=10,
             )
 
-        assert rejected.value.__cause__ is not None
+        assert not isinstance(rejected.value, ProviderContentBlockedError)
         assert payloads == original
         assert context_query == original["messages"]
     finally:

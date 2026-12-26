@@ -1074,6 +1074,8 @@ class ProviderOpenAIOfficial(Provider):
         authoritative_epoch: str | None = None,
         authoritative_run_id: str | None = None,
     ) -> LLMResponse:
+        source_payloads = payloads
+        payloads = dict(payloads)
         if tools:
             model = payloads.get("model", "").lower()
             omit_empty_param_field = "gemini" in model
@@ -1122,6 +1124,7 @@ class ProviderOpenAIOfficial(Provider):
             payloads,
             conversation_id=conversation_id,
             authoritative_epoch=authoritative_epoch,
+            binding_payloads=source_payloads,
         )
 
         timing = chat_completion_timing.get()
@@ -1233,6 +1236,8 @@ class ProviderOpenAIOfficial(Provider):
         authoritative_run_id: str | None = None,
     ) -> AsyncGenerator[LLMResponse, None]:
         """流式查询API，逐步返回结果"""
+        source_payloads = payloads
+        payloads = dict(payloads)
         if tools:
             model = payloads.get("model", "").lower()
             omit_empty_param_field = "gemini" in model
@@ -1280,6 +1285,7 @@ class ProviderOpenAIOfficial(Provider):
             payloads,
             conversation_id=conversation_id,
             authoritative_epoch=authoritative_epoch,
+            binding_payloads=source_payloads,
         )
 
         timing = chat_completion_timing.get()
@@ -2175,8 +2181,10 @@ class ProviderOpenAIOfficial(Provider):
             if self._is_content_moderated_upload_error(e) or any(
                 marker in error_text
                 for marker in (
-                    "content_moderated", "content-moderated", "invalid_attachment",
-                    "invalid attachment", "download attachment", "not a vlm",
+                    "content_moderated",
+                    "content-moderated",
+                    "invalid_attachment",
+                    "invalid attachment",
                 )
             ):
                 raise ProviderContentBlockedError(

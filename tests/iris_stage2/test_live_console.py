@@ -1118,3 +1118,160 @@ async def test_overview_uses_last_observation_without_inventing_presence(host):
     await expect(hero).to_contain_text("CURRENT")
     await expect(hero).to_contain_text("80%")
     await expect(frame.locator(".ps-posture")).not_to_contain_text("书架边看画册")
+
+
+@pytest.mark.asyncio
+async def test_shared_desk_scope_switch_clears_media_and_refresh_preserves_lightbox(
+    host,
+):
+    """Switching draft_scope must clear mediaUrls, while same-scope refresh preserves lightbox."""
+    artifact = "page/life/artifact"
+    sha = "b" * 64
+    item = {
+        "kind": "artwork_card",
+        "id": "art-scope-1",
+        "version": "v1",
+        "payload": {
+            "title": "画作",
+            "media": f"/astrbot_plugin_cat_companion/{artifact}?entry_id=e1&index=0&sha256={sha}&format=original",
+        },
+    }
+    lightbox_pixel = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="
+    )
+    scope_b_pixel = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    frame = await open_console(
+        host,
+        "shared-desk",
+        {
+            DESK: {"ok": True, "draft_scope": "scope-a", "items": [item]},
+            artifact: {"image": PIXEL},
+        },
+    )
+    await expect(frame.locator(".dk-card-img")).to_have_attribute("src", PIXEL)
+
+    # Open modal and let lightbox load a distinct image.
+    await host.evaluate("px => { replies['page/life/artifact'] = { image: px }; }", lightbox_pixel)
+    await frame.locator(".dk-read-btn").click()
+    await expect(frame.locator(".dk-modal-img")).to_have_attribute("src", lightbox_pixel)
+
+    # Same-scope refresh must keep the loaded lightbox image without wiping it.
+    await host.evaluate("hold = ['page/life/artifact']")
+    await frame.locator(REFRESH).evaluate("el => el.click()")
+    await host.wait_for_function("calls.filter(q=>q.endpoint==='page/desk/state').length>=2")
+    await expect(frame.locator(".dk-modal-img")).to_have_attribute("src", lightbox_pixel)
+    await frame.locator(".dk-modal-head button").click()
+
+    # Switching draft_scope while modal is open and an old-scope lightbox fetch resolves late
+    # must discard the stale response and show only the new scope's lightbox & card media.
+    stale_scope_a_pixel = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    await host.evaluate("() => { hold = ['page/life/artifact']; pending.length = 0; }")
+    await frame.locator(".dk-read-btn").click()
+    await host.wait_for_function("pending.filter(p => p.endpoint === 'page/life/artifact').length >= 1")
+    await host.evaluate(
+        """() => {
+            replies['page/desk/state'] = { ...replies['page/desk/state'], draft_scope: 'scope-b' };
+        }"""
+    )
+    await frame.locator(REFRESH).evaluate("el => el.click()")
+    await host.wait_for_function("calls.filter(q=>q.endpoint==='page/desk/state').length>=3")
+    await host.wait_for_function(
+        "pending.filter(p => p.endpoint === 'page/life/artifact' && p.params?.format === 'lightbox').length >= 2"
+    )
+    # Resolve the stale scope-a lightbox request first, then scope-b requests.
+    await host.evaluate(
+        """([stalePx, nextPx]) => {
+            const stale = pending.find(p => p.endpoint === 'page/life/artifact' && p.params?.format === 'lightbox');
+            answer(stale.requestId, { image: stalePx });
+            for (const req of pending.filter(p => p.endpoint === 'page/life/artifact' && p.requestId !== stale.requestId)) {
+                answer(req.requestId, { image: nextPx });
+            }
+            hold = [];
+            replies['page/life/artifact'] = { image: nextPx };
+        }""",
+        [stale_scope_a_pixel, scope_b_pixel],
+    )
+    await expect(frame.locator(".dk-modal-img")).to_have_attribute("src", scope_b_pixel)
+    await frame.locator(".dk-modal-head button").click()
+    await expect(frame.locator(".dk-card-img")).to_have_attribute("src", scope_b_pixel)
+
+
+@pytest.mark.asyncio
+async def test_shared_desk_gallery_overflow_dedupes_pins_and_hides_in_list_mode(host):
+    """Explicit pinned items must not duplicate into galleryOverflow, and list mode hides overflow."""
+    items = [
+        {"kind": "note", "id": f"n{i}", "version": "v1", "payload": {"title": f"NOTE-{i}", "text": f"body-{i}"}}
+        for i in range(1, 5)
+    ]
+    items.append(
+        {"kind": "note", "id": "p-late", "version": "v1", "pinned": True, "payload": {"title": "PINNED-LATE", "text": "pinned"}}
+    )
+    frame = await open_console(
+        host,
+        "shared-desk",
+        {
+            DESK: {
+                "ok": True,
+                "draft_scope": "scope-overflow",
+                "limits": {"stage_limit": 3},
+                "items": items,
+            }
+        },
+    )
+    await expect(frame.locator(".dk-spotlight-zone")).to_contain_text("PINNED-LATE")
+    await expect(frame.locator(".dk-overflow")).to_have_count(1)
+    await expect(frame.locator(".dk-overflow summary")).to_contain_text("更多卡片（2）")
+    await frame.locator(".dk-overflow summary").click()
+    await expect(frame.locator(".dk-overflow")).to_contain_text("NOTE-3")
+    await expect(frame.locator(".dk-overflow")).to_contain_text("NOTE-4")
+    await expect(frame.locator(".dk-overflow")).not_to_contain_text("PINNED-LATE")
+
+    # Switching to list mode shows all 5 items inline with zero overflow section.
+    await frame.get_by_role("button", name="列表").click()
+    await expect(frame.locator(".dk-overflow")).to_have_count(0)
+    await expect(frame.locator(".dk-spotlight-zone")).to_have_count(0)
+    await expect(frame.locator("main article")).to_have_count(5)
+    for title in ("NOTE-1", "NOTE-2", "NOTE-3", "NOTE-4", "PINNED-LATE"):
+        await expect(frame.locator("main")).to_contain_text(title)
+
+
+@pytest.mark.asyncio
+async def test_routing_failed_bridge_stays_not_ready_on_scope_event(host):
+    """If connectBridge() fails, scope events must not force bridgeReady=true."""
+    await host.context.route(
+        "**/api/plugin/page/bridge-sdk.js",
+        lambda route: route.fulfill(
+            content_type="application/javascript",
+            body=(
+                "window.AstrBotPluginView = {"
+                "ready: () => Promise.reject(new Error('ready rejected')),"
+                "apiGet: () => Promise.reject(new Error('not ready')),"
+                "apiPost: () => Promise.reject(new Error('not ready')),"
+                "onContext: () => () => {},"
+                "onHostCapabilities: () => () => {},"
+                "onHeaderCommand: () => () => {},"
+                "};"
+            ),
+        ),
+    )
+    await host.evaluate("""() => {
+        const frame = document.createElement('iframe');
+        frame.src = '/模型分工/index.html';
+        document.body.append(frame);
+    }""")
+    await host.wait_for_function("document.querySelectorAll('iframe').length === 1")
+    frame = host.frames[1]
+    await expect(frame.locator(".rtp-error-banner")).to_contain_text("ready rejected")
+    await frame.evaluate("""() => {
+        document.dispatchEvent(new CustomEvent('iris:source-revoked'));
+        document.dispatchEvent(new CustomEvent('iris:auth-changed', { detail: { reason: 'context_identity_changed' } }));
+    }""")
+    await expect(frame.locator(".rtp-error-banner")).to_contain_text("ready rejected")
+    await expect(frame.locator(".pb-refresh")).to_have_count(0)
