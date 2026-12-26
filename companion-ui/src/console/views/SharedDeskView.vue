@@ -226,8 +226,10 @@ const stageLimit = computed(() => {
   const limit = desk.value?.limits?.stage_limit;
   return Number.isSafeInteger(limit) && limit > 0 ? limit : 9;
 });
-const galleryOverflow = computed(() =>
-  normalizedQuery.value ? [] : filteredItems.value.slice(Math.max(spotlightItems.value.length, stageLimit.value)),
+const galleryOverflow = computed<DeskItem[]>(() =>
+  viewMode.value !== 'gallery' || normalizedQuery.value
+    ? []
+    : filteredItems.value.slice(stageLimit.value).filter((i) => !spotlightIds.value.has(i.id)),
 );
 const galleryItems = computed<DeskItem[]>(() => {
   if (viewMode.value !== 'gallery' || normalizedQuery.value) return filteredItems.value;
@@ -552,7 +554,9 @@ async function load() {
     if (closed || version !== readVersion) return;
     if (res?.ok && Array.isArray(res.items)) {
       confirmRemove.value = null;
-      if (res.draft_scope && res.draft_scope !== desk.value?.draft_scope) {
+      const previousScope = desk.value?.draft_scope;
+      const scopeChanged = previousScope !== res.draft_scope;
+      if (res.draft_scope && res.draft_scope !== previousScope) {
         const previous: DeskDraft = desk.value ? { text: '', link: '' } : draft.value;
         const restored = props.drafts.get(res.draft_scope);
         desk.value = res;
@@ -568,7 +572,7 @@ async function load() {
       pending.clear();
       failedMedia.value.clear();
       const currentKeys = new Set((res.items || []).map(mediaCacheKey));
-      if (desk.value?.draft_scope !== res.draft_scope) mediaUrls.value = Object.create(null);
+      if (scopeChanged) mediaUrls.value = Object.create(null);
       for (const key of Object.keys(mediaUrls.value)) {
         if (!currentKeys.has(key)) delete mediaUrls.value[key];
       }
@@ -578,9 +582,15 @@ async function load() {
       hasLoaded.value = true;
       loadError.value = '';
       if (activeItem.value) {
+        const prevKey = mediaCacheKey(activeItem.value);
         const updated = (res.items || []).find(row => row.id === activeItem.value?.id);
         if (!updated) closeItemModal();
-        else setModalItem(updated);
+        else if (scopeChanged || mediaCacheKey(updated) !== prevKey) setModalItem(updated);
+        else {
+          activeItem.value = updated;
+          if (!mediaUrls.value[prevKey]) void loadMediaFor(updated);
+          if (!lightboxUrl.value) void loadMediaFor(updated, true);
+        }
       }
     } else {
       loadError.value = '书桌状态暂不可用';

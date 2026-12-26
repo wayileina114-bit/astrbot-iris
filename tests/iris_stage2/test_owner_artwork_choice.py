@@ -1182,3 +1182,71 @@ async def test_captionless_private_artwork_is_pickable_and_citable_on_desk(
             },
         )
         assert code == 201, saved
+
+
+@pytest.mark.asyncio
+async def test_local_artwork_only_uses_local_prompt_omits_private_and_skips_toolless_provider(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    async with _painting(tmp_path, monkeypatch, "keep") as (
+        planner,
+        model,
+        _page,
+        _store,
+        _posts,
+        now,
+    ):
+        # First create a finished painting via _painting's default plan, deferring choice so impulse stays pending.
+        orig_chat = model.text_chat
+        seen_share_calls = []
+
+        async def recording_chat(**options):
+            if options["prompt"].startswith("{"):
+                return await orig_chat(**options)
+            seen_share_calls.append(options)
+            return LLMResponse(
+                role="assistant",
+                completion_text="",
+                tools_call_name=["choose_artwork_destination"],
+                tools_call_ids=["local-only-id"],
+                tools_call_args=[{"choice": "defer"}],
+            )
+
+        monkeypatch.setattr(model, "text_chat", recording_chat)
+        assert await planner.run_once(force=True) == "create_art"
+        assert len(seen_share_calls) == 1
+        seen_share_calls.clear()
+
+        # 1) Toolless provider under local_artwork_only=True must be skipped with 0 LLM calls.
+        model.supports_tools = False
+        platform, account = await planner.context.companion_configured_actions.resolve_account()
+        cfg = planner._config()
+        res_toolless = await planner._maybe_run_owner_share(
+            cfg,
+            datetime.fromtimestamp(now[0] + 5, tz=timezone.utc),
+            platform=platform,
+            account=account,
+            provider_ids=["offline"],
+            local_artwork_only=True,
+        )
+        assert seen_share_calls == []
+        assert res_toolless == {"status": "skipped", "reason": "empty_generation"}
+
+        # 2) Tool-capable provider under local_artwork_only=True gets local prompt and no "private" choice.
+        model.supports_tools = True
+        res_local = await planner._maybe_run_owner_share(
+            cfg,
+            datetime.fromtimestamp(now[0] + 10, tz=timezone.utc),
+            platform=platform,
+            account=account,
+            provider_ids=["offline"],
+            local_artwork_only=True,
+        )
+        assert res_local == {"status": "skipped", "reason": "deferred"}
+        assert len(seen_share_calls) == 1
+        call = seen_share_calls[0]
+        assert "不要发私聊" in call["system_prompt"]
+        enum = call["func_tool"].tools[0].parameters["properties"]["choice"]["enum"]
+        assert enum == ["keep", "desk", "defer"]

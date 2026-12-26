@@ -33,6 +33,7 @@ let headerTimer: ReturnType<typeof setTimeout> | undefined;
 const refreshNonce = ref(0);
 const bridge = ref<PluginBridge | null>(getBridge());
 const bridgeReady = ref(false);
+let bridgeConnected = false;
 const identityVersion = ref(0);
 const scopeEvents = ['iris:auth-changed', 'iris:session-reset', 'iris:source-revoked'];
 function invalidateScope(event: Event) {
@@ -41,7 +42,7 @@ function invalidateScope(event: Event) {
   toast.value = null;
   const reason = (event as CustomEvent).detail?.reason;
   if (reason === 'context_identity_changed' || event.type === 'iris:source-revoked') {
-    if (bridge.value && !bridgeConnecting.value) {
+    if (bridgeConnected && bridge.value && !bridgeConnecting.value) {
       bridgeError.value = '';
       bridgeReady.value = true;
     }
@@ -120,6 +121,7 @@ async function connectBridge() {
   const initialVersion = identityVersion.value;
   bridgeError.value = '';
   bridgeReady.value = false;
+  bridgeConnected = false;
   cleanupBridgeListeners();
   headerPending.value = isHostEmbedded.value;
   if (headerPending.value) {
@@ -144,6 +146,7 @@ async function connectBridge() {
     }
     await activeBridge.ready();
     if (isDisposed || (identityVersion.value !== initialVersion && bridgeError.value)) return;
+    bridgeConnected = true;
     unsubContext = activeBridge.onContext?.((ctx: any) => {
       if (typeof ctx?.isDark === 'boolean') {
         theme.value = ctx.isDark ? 'dark' : 'light';
@@ -159,6 +162,7 @@ async function connectBridge() {
     bridgeReady.value = true;
   } catch (err) {
     if (isDisposed) return;
+    bridgeConnected = false;
     cleanupBridgeListeners();
     bridgeReady.value = false;
     bridgeError.value = err instanceof Error && err.message

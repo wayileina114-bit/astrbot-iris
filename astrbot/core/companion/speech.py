@@ -190,7 +190,7 @@ class HostSpeech:
             if not isinstance(disabled, list) or "send_voice_reply" in disabled:
                 return False
             async with self.context.companion._feedback_transaction(
-                event, prepared, []
+                event, prepared, [], read_only=True
             ):
                 pass
             if sending:

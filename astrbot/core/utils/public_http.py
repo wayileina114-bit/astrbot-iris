@@ -35,7 +35,10 @@ def _is_public_resolved_ip(
 
 
 async def _ensure_public_http_target(
-    url: str, active_client: httpx.AsyncClient | None = None
+    url: str,
+    active_client: httpx.AsyncClient | None = None,
+    *,
+    allow_unresolved: bool = False,
 ) -> None:
     """Validate that an HTTP target URL and its resolved IPs are public."""
     try:
@@ -65,8 +68,12 @@ async def _ensure_public_http_target(
             host, None, type=socket.SOCK_STREAM
         )
     except OSError as exc:
+        if allow_unresolved:
+            return
         raise ValueError("Original resource HTTP host could not be resolved") from exc
     if not infos:
+        if allow_unresolved:
+            return
         raise ValueError("Original resource HTTP host could not be resolved")
     for info in infos:
         sockaddr = info[4]
@@ -171,14 +178,36 @@ class _PublicDownloads:
                     mirror = None
                     if not _is_public_redirect_host(url.host):
                         raise ValueError("Non-public HTTP target")
-                    configured = self.proxies.get(url.scheme) or self.proxies.get("all")
-                    if configured and not proxy_bypass_environment(url.raw_authority, self.proxies):
-                        proxy = URL(configured)
-                        if proxy.scheme not in {"http", "https"} or not proxy.host:
+                    if not proxy_bypass_environment(url.raw_authority, self.proxies):
+                        for configured in (
+                            self.proxies.get(url.scheme),
+                            self.proxies.get("all"),
+                        ):
+                            if not configured:
+                                continue
+                            try:
+                                candidate = URL(configured)
+                            except ValueError as exc:
+                                raise ValueError("Invalid operator proxy") from exc
+                            if candidate.scheme in {"http", "https"}:
+                                if not candidate.host:
+                                    raise ValueError("Invalid operator proxy")
+                                proxy = candidate
+                                break
+                            if (
+                                candidate.scheme
+                                in {"socks", "socks4", "socks4a", "socks5", "socks5h"}
+                                and candidate.host
+                            ):
+                                continue
                             raise ValueError("Invalid operator proxy")
-                        # With a proxy, the connector resolves the proxy itself.
-                        # Validate destination DNS locally before handing it off.
-                        await _ensure_public_http_target(str(url))
+                        if proxy is not None:
+                            # With an HTTP(S) proxy, the proxy resolves the target host.
+                            # Check local DNS when available to block known private IPs,
+                            # while allowing proxy-only networks without local DNS.
+                            await _ensure_public_http_target(
+                                str(url), allow_unresolved=True
+                            )
                 session = self.operator if proxy or trusted else self.direct
                 async with session.get(
                     url, headers=agent, timeout=timeout, proxy=proxy, allow_redirects=False,

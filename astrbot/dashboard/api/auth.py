@@ -332,11 +332,11 @@ async def optional_system_auth(request: Request) -> AuthContext | None:
     try:
         return await require_system_scope(request)
     except ApiError as exc:
-        # A browser may keep a stale cookie across first-time setup.
+        # A browser may keep a stale cookie across first-time setup or secret rotation.
         # AuthService.setup still enforces the bootstrap-only password policy.
         if (
             exc.status_code == 401
-            and isinstance(exc.__cause__, jwt.ExpiredSignatureError)
+            and isinstance(exc.__cause__, jwt.InvalidTokenError)
             and request.cookies.get(DASHBOARD_JWT_COOKIE_NAME)
             and not request.headers.get("Authorization")
             and not _extract_raw_api_key(request)

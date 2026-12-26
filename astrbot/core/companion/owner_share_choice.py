@@ -344,25 +344,36 @@ class Artwork:
         return base
 
 
-def artwork_tools():
+def artwork_tools(*, local_only: bool = False):
     """This call-local schema has no registered execution handler or address fields."""
     from astrbot.core.agent.tool import FunctionTool, ToolSet
 
+    choices = ["keep", "desk", "defer"] if local_only else ["keep", "desk", "private", "defer"]
+    description = (
+        "Destination of this finished drawing. keep: personal collection, desk: shared desk, defer: undecided."
+        if local_only
+        else "Destination of this finished drawing. keep: personal collection, desk: shared desk, private: owner's QQ, defer: undecided."
+    )
+    text_description = (
+        "Optional caption for the shared desk."
+        if local_only
+        else "Optional caption for the shared desk or the private image."
+    )
     return ToolSet(
         tools=[
             FunctionTool(
                 name="choose_artwork_destination",
-                description="Destination of this finished drawing. keep: personal collection, desk: shared desk, private: owner's QQ, defer: undecided.",
+                description=description,
                 parameters={
                     "type": "object",
                     "properties": {
                         "choice": {
                             "type": "string",
-                            "enum": ["keep", "desk", "private", "defer"],
+                            "enum": choices,
                         },
                         "text": {
                             "type": "string",
-                            "description": "Optional caption for the shared desk or the private image.",
+                            "description": text_description,
                         },
                     },
                     "additionalProperties": False,
