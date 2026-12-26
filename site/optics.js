@@ -921,11 +921,13 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
   let cachedGradTheme = -1;
   let cachedGradH = -1;
 
-  // Smoothly damped pointer parallax (-1..1)
+  // Smoothly damped pointer parallax (-1..1) and scroll phase
   let pxTarget = 0;
   let pyTarget = 0;
   let px = 0;
   let py = 0;
+  let scrollPhaseTarget = 0;
+  let scrollPhase = 0;
 
   const ripples = [];
 
@@ -1194,7 +1196,7 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
 
       if (idx === 2) {
         const tickCount = 72;
-        const rot = t * 0.008;
+        const rot = t * 0.008 + scrollPhase;
         ctx.beginPath();
         for (let i = 0; i < tickCount; i += 1) {
           const a = rot + (i / tickCount) * Math.PI * 2;
@@ -1373,6 +1375,7 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
       ripples.length > 0 ||
       Math.abs(px - pxTarget) > 0.008 ||
       Math.abs(py - pyTarget) > 0.008 ||
+      Math.abs(scrollPhase - scrollPhaseTarget) > 0.003 ||
       Math.abs(themeBlend - themeTarget) > 0.002
     );
   }
@@ -1396,6 +1399,7 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
 
     px = damp(px, pxTarget, 4.5, dt);
     py = damp(py, pyTarget, 4.5, dt);
+    scrollPhase = damp(scrollPhase, scrollPhaseTarget, 6.5, dt);
     if (Math.abs(themeBlend - themeTarget) > 0.002) {
       themeBlend = damp(themeBlend, themeTarget, 6, dt);
     } else {
@@ -1440,6 +1444,10 @@ export function mountObservatory(canvasEl, initialTheme = 'dark') {
   function onScroll() {
     if (!visible) return;
     rectDirty = true;
+    if (!media.reduced()) {
+      const denom = Math.max(window.innerHeight || 600, 600);
+      scrollPhaseTarget = clamp(window.scrollY / denom, 0, 1) * 0.42;
+    }
   }
 
   function onVisibilityChange() {

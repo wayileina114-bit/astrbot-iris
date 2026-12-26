@@ -8,6 +8,7 @@ on:
       - "design/tokens.json"
       - "design/sync-tokens.mjs"
       - "design/check-site.mjs"
+      - "design/build-en-mirror.mjs"
       - ".github/workflows/pages.yml"
   pull_request:
     branches: ["main"]
@@ -16,6 +17,7 @@ on:
       - "design/tokens.json"
       - "design/sync-tokens.mjs"
       - "design/check-site.mjs"
+      - "design/build-en-mirror.mjs"
       - ".github/workflows/pages.yml"
   workflow_run:
     workflows: ["Build Iris Prebuilt Release"]
@@ -193,6 +195,12 @@ jobs:
           fs.writeFileSync(sitemapPath, xml, 'utf8');
           console.log(`Stamped ?v=${sha} (html=${htmlAssetsStamped}, 404=${nfStamped}, og=${ogStamped}, imports=${importsStamped}) and sitemap lastmod=${gitLastMod}`);
           JS
+
+      - name: Generate zero-FOUC /en/ static mirror & bilingual sitemap
+        run: |
+          set -euo pipefail
+          node design/build-en-mirror.mjs --site-dir site
+          python3 -c "import pathlib, xml.etree.ElementTree as ET; ET.parse(pathlib.Path('site/sitemap.xml'))"
 
       - name: Fetch latest prebuilt release metadata (non-fatal)
         env:

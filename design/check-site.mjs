@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -22,7 +23,7 @@ function check(label, fn) {
 }
 
 // 1. JS syntax validation
-const jsFiles = ['site/app.js', 'site/i18n.js', 'site/optics.js', 'site/boot.js'];
+const jsFiles = ['site/app.js', 'site/i18n.js', 'site/optics.js', 'site/boot.js', 'design/build-en-mirror.mjs'];
 for (const rel of jsFiles) {
   check(`syntax ${rel}`, () => {
     execFileSync(process.execPath, ['--check', path.join(rootDir, rel)], { stdio: 'pipe' });
@@ -42,8 +43,12 @@ check('CSP meta precedes boot.js', () => {
 check('static & dynamic local assets exist', () => {
   const required = [
     'boot.js',
+    'site.webmanifest',
     'assets/og-cover.jpg',
+    'assets/og-cover-en.jpg',
     'assets/favicon.svg',
+    'assets/favicon-32.png',
+    'assets/apple-touch-icon.png',
     'assets/architecture-dark.svg',
     'assets/architecture-light.svg',
     'assets/architecture-en-dark.svg',
@@ -136,8 +141,28 @@ check('pages.yml embedded Node scripts syntax', () => {
 // 3. SVG basic XML validity & deprecated light hex ban
 const BANNED_LIGHT_HEX = ['#0a8aa3', '#5a67e8', '#0f8241', '#9a5b14'];
 const svgFiles = fs.readdirSync(assetsDir).filter((f) => f.endsWith('.svg')).sort();
-check('SVG banned legacy color check', () => {
+check('hreflang & site.webmanifest valid', () => {
+  for (const lang of ['zh-CN', 'en', 'x-default']) {
+    if (!indexHtml.includes(`hreflang="${lang}"`)) {
+      throw new Error(`missing hreflang="${lang}" in site/index.html`);
+    }
+  }
+  const manifest = JSON.parse(fs.readFileSync(path.join(siteDir, 'site.webmanifest'), 'utf8'));
+  if (!manifest.name || !Array.isArray(manifest.icons) || manifest.icons.length < 2) {
+    throw new Error('site.webmanifest missing name or icons');
+  }
+  for (const icon of manifest.icons) {
+    const rel = String(icon.src || '').replace(/^\.\//, '');
+    if (!rel || !fs.existsSync(path.join(siteDir, rel))) {
+      throw new Error(`site.webmanifest icon missing: ${icon.src}`);
+    }
+  }
+  return `3 hreflang tags + ${manifest.icons.length} manifest icons valid`;
+});
+
+check('SVG banned legacy color, title & weight check', () => {
   const hits = [];
+  const badWeightRe = /font-weight="(?:550|650|680|750)"/;
   for (const name of svgFiles) {
     const txt = fs.readFileSync(path.join(assetsDir, name), 'utf8');
     if (name.includes('light')) {
@@ -149,10 +174,55 @@ check('SVG banned legacy color check', () => {
     if (!txt.includes('<svg') || !txt.includes('</svg>')) {
       hits.push(`${name} missing root <svg> tags`);
     }
+    if (!txt.includes('<title>')) {
+      hits.push(`${name} missing accessible <title>`);
+    }
+    if (badWeightRe.test(txt)) {
+      hits.push(`${name} contains non-standard font-weight`);
+    }
   }
   if (hits.length) throw new Error(hits.join('; '));
-  return `${svgFiles.length} SVGs clean`;
+  return `${svgFiles.length} SVGs clean (titles, weights & light palette)`;
 });
+
+// Dry-run build-en-mirror.mjs in a disposable temp dir
+const enMirrorMod = await import(pathToFileURL(path.join(__dirname, 'build-en-mirror.mjs')).href);
+try {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'iris-en-mirror-'));
+  try {
+    fs.copyFileSync(path.join(siteDir, 'index.html'), path.join(tmpRoot, 'index.html'));
+    fs.copyFileSync(path.join(siteDir, 'i18n.js'), path.join(tmpRoot, 'i18n.js'));
+    fs.copyFileSync(path.join(siteDir, 'sitemap.xml'), path.join(tmpRoot, 'sitemap.xml'));
+    const { enIndexPath, sitemapPath } = await enMirrorMod.buildEnMirror(tmpRoot);
+    const enHtml = fs.readFileSync(enIndexPath, 'utf8');
+    const smXml = fs.readFileSync(sitemapPath, 'utf8');
+    if (!enHtml.includes('<html lang="en"')) throw new Error('en/index.html missing lang="en"');
+    if (!enHtml.includes('og-cover-en.jpg')) throw new Error('en/index.html missing og-cover-en.jpg');
+    if (!enHtml.includes('href="../styles.css"') || !enHtml.includes('src="../boot.js"')) {
+      throw new Error('en/index.html did not rewrite relative ./ paths to ../');
+    }
+    // Ensure zero stray CJK in visible HTML outside comments/code/filenames
+    const visibleOnly = enHtml
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<code[\s\S]*?<\/code>/gi, '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/更新Iris\.bat/g, '')
+      .replace(/<[^>]+>/g, ' ');
+    const cjk = visibleOnly.match(/[\u4e00-\u9fff]+/g);
+    if (cjk) {
+      throw new Error(`en/index.html still has untranslated CJK text: ${cjk.slice(0, 8).join(', ')}`);
+    }
+    if (!smXml.includes('/astrbot-iris/en/') || !smXml.includes('hreflang="en"')) {
+      throw new Error('bilingual sitemap.xml missing /en/ or hreflang');
+    }
+    ok.push('build-en-mirror.mjs dry-run: zero-FOUC /en/index.html (0 stray CJK) + bilingual sitemap valid');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+} catch (err) {
+  errors.push(`build-en-mirror.mjs dry-run: ${err.message}`);
+}
 
 // 4. Asset byte budgets
 function walkSize(dir) {
@@ -297,7 +367,7 @@ check('WCAG contrast assertions (tokens.json)', () => {
 check('zero unsafe DOM sinks in site JS', () => {
   const sinkRe = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval)\b/;
   const hits = [];
-  for (const rel of jsFiles) {
+  for (const rel of jsFiles.filter((f) => f.startsWith('site/'))) {
     const txt = fs.readFileSync(path.join(rootDir, rel), 'utf8');
     const lines = txt.split(/\r?\n/);
     lines.forEach((line, idx) => {
