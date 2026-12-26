@@ -1,0 +1,29 @@
+{
+  "name": "AstrBot-Iris Companion Core",
+  "short_name": "AstrBot-Iris",
+  "description": "A local AI companion core customized from AstrBot (AGPL-3.0) with verifiable long-term memory, mood physics, Shared Desk, Subconscious MRI, and task-level model routing.",
+  "start_url": "./",
+  "display": "browser",
+  "background_color": "#0D0F16",
+  "theme_color": "#0D0F16",
+  "icons": [
+    {
+      "src": "./assets/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./assets/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./assets/favicon-32.png",
+      "sizes": "32x32",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

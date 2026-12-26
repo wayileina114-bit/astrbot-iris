@@ -17,6 +17,27 @@ const VALID_TABS = new Set(['memory', 'desk', 'mri', 'routing', 'life', 'studio'
 const VALID_LENSES = new Set(['resonance', 'associative', 'sleep']);
 const VALID_INSTALL_TABS = new Set(['release', 'update', 'source']);
 const VALID_OS = new Set(['win', 'unix']);
+const VALID_MEMORIES = new Set(['mem-1', 'mem-2', 'mem-3', 'mem-4']);
+const VALID_DESK_FILTERS = new Set(['all', 'note', 'capsule']);
+const VALID_DESKS = new Set(['desk-1', 'desk-2', 'desk-3', 'desk-4']);
+const VALID_NODES = new Set(['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
+const VALID_LIFE_SCENES = new Set(['morning', 'afternoon', 'night']);
+const VALID_STUDIO_MODES = new Set(['card', 'meme', 'social']);
+const VALID_CARD_VIEWS = new Set(['derivation', 'takeaway']);
+const VALID_MEME_SCENARIOS = new Set(['comfort', 'celebrate', 'tease']);
+const VALID_ATLAS_FILTERS = new Set(['all', 'soul', 'console', 'studio', 'ops']);
+
+function isEnMirrorPath() {
+  return /(?:^|\/)en(?:\/(?:index\.html)?)?$/i.test(window.location.pathname || '');
+}
+
+function resolveSiteAssetUrl(relPath) {
+  try {
+    return new URL(relPath, import.meta.url).href;
+  } catch {
+    return relPath;
+  }
+}
 
 function readStorage(key) {
   try {
@@ -82,15 +103,35 @@ function resolveInitialState() {
   const qLens = normalizeEnum(params.get('lens'), VALID_LENSES);
   const qInstall = normalizeEnum(params.get('install'), VALID_INSTALL_TABS);
   const qOs = normalizeEnum(params.get('os'), VALID_OS);
+  const qMem = normalizeEnum(params.get('mem'), VALID_MEMORIES);
+  const qDeskFilter = normalizeEnum(params.get('dfilter'), VALID_DESK_FILTERS);
+  const qDesk = normalizeEnum(params.get('desk'), VALID_DESKS);
+  const qNode = normalizeEnum(params.get('node'), VALID_NODES);
+  const qLife = normalizeEnum(params.get('life'), VALID_LIFE_SCENES);
+  const qStudio = normalizeEnum(params.get('studio'), VALID_STUDIO_MODES);
+  const qCard = normalizeEnum(params.get('card'), VALID_CARD_VIEWS);
+  const qMeme = normalizeEnum(params.get('meme'), VALID_MEME_SCENARIOS);
+  const qAtlas = normalizeEnum(params.get('atlas'), VALID_ATLAS_FILTERS);
+  const qOutage = params.get('outage') === '1';
 
   const storedLang = normalizeLang(readStorage(STORAGE_LANG_KEY));
   const storedTheme = normalizeTheme(readStorage(STORAGE_THEME_KEY));
 
   return {
-    lang: qLang || storedLang || sniffLang(),
+    lang: qLang || (isEnMirrorPath() ? 'en' : null) || storedLang || sniffLang(),
     theme: qTheme || storedTheme || sniffTheme(),
     consoleTab: qTab || 'memory',
+    selectedMemoryId: qMem || 'mem-1',
+    deskFilter: qDeskFilter || 'all',
+    selectedDeskId: qDesk || 'desk-3',
     mriLens: qLens || 'resonance',
+    selectedNodeId: qNode || 'n1',
+    simulateOutage: qOutage,
+    lifeSceneId: qLife || 'afternoon',
+    studioMode: qStudio || 'card',
+    cardView: qCard || 'derivation',
+    memeScenarioId: qMeme || 'comfort',
+    atlasFilter: qAtlas || 'all',
     installTab: qInstall || 'release',
     updateOs: qOs || sniffOs(),
   };
@@ -102,16 +143,16 @@ const state = {
   lang: initial.lang,
   theme: initial.theme,
   consoleTab: initial.consoleTab,
-  selectedMemoryId: 'mem-1',
+  selectedMemoryId: initial.selectedMemoryId,
   showVerify: true,
   highlightDelta: false,
-  deskFilter: 'all',
-  selectedDeskId: 'desk-3',
+  deskFilter: initial.deskFilter,
+  selectedDeskId: initial.selectedDeskId,
   openedCapsules: new Set(),
   mriLens: initial.mriLens,
-  selectedNodeId: 'n1',
-  simulateOutage: false,
-  cooldownSec: 0,
+  selectedNodeId: initial.selectedNodeId,
+  simulateOutage: initial.simulateOutage,
+  cooldownSec: initial.simulateOutage ? 18 : 0,
   cooldownTimer: null,
   activeRouteLane: null,
   routeTiers: {
@@ -120,12 +161,12 @@ const state = {
     diary: 'balanced',
     media: 'local',
   },
-  lifeSceneId: 'afternoon',
-  studioMode: 'card',
-  cardView: 'derivation',
-  memeScenarioId: 'comfort',
+  lifeSceneId: initial.lifeSceneId,
+  studioMode: initial.studioMode,
+  cardView: initial.cardView,
+  memeScenarioId: initial.memeScenarioId,
   qzoneDraftApproved: false,
-  atlasFilter: 'all',
+  atlasFilter: initial.atlasFilter,
   releaseStatus: null,
   selectedLayerId: 'layer-core',
   pluginFilter: 'all',
@@ -205,8 +246,30 @@ function buildViewUrl() {
   params.set('lang', state.lang);
   params.set('theme', state.theme);
   params.set('tab', state.consoleTab);
+  if (state.consoleTab === 'memory' && state.selectedMemoryId !== 'mem-1') {
+    params.set('mem', state.selectedMemoryId);
+  }
+  if (state.consoleTab === 'desk') {
+    if (state.deskFilter !== 'all') params.set('dfilter', state.deskFilter);
+    if (state.selectedDeskId !== 'desk-3') params.set('desk', state.selectedDeskId);
+  }
   if (state.consoleTab === 'mri' || state.mriLens !== 'resonance') {
     params.set('lens', state.mriLens);
+    if (state.selectedNodeId !== 'n1') params.set('node', state.selectedNodeId);
+  }
+  if (state.consoleTab === 'routing' && state.simulateOutage) {
+    params.set('outage', '1');
+  }
+  if (state.consoleTab === 'life' && state.lifeSceneId !== 'afternoon') {
+    params.set('life', state.lifeSceneId);
+  }
+  if (state.consoleTab === 'studio') {
+    if (state.studioMode !== 'card') params.set('studio', state.studioMode);
+    if (state.studioMode === 'card' && state.cardView !== 'derivation') params.set('card', state.cardView);
+    if (state.studioMode === 'meme' && state.memeScenarioId !== 'comfort') params.set('meme', state.memeScenarioId);
+  }
+  if (state.atlasFilter !== 'all') {
+    params.set('atlas', state.atlasFilter);
   }
   if (state.installTab !== 'release') {
     params.set('install', state.installTab);
@@ -217,18 +280,26 @@ function buildViewUrl() {
   return url;
 }
 
-function syncUrlState() {
+function syncUrlState({ push = false } = {}) {
   try {
-    const nextUrl = buildViewUrl();
-    window.history.replaceState(null, '', nextUrl.toString());
+    const nextUrl = buildViewUrl().toString();
+    if (push && nextUrl !== window.location.href) {
+      window.history.pushState(null, '', nextUrl);
+    } else {
+      window.history.replaceState(null, '', nextUrl);
+    }
   } catch {
     // Ignore history API restrictions in opaque file:// contexts.
   }
 }
 
-function getArchAssetPath() {
+function getArchAssetRelPath() {
   const langSuffix = state.lang === 'en' ? '-en' : '';
   return `./assets/architecture${langSuffix}-${state.theme}.svg`;
+}
+
+function getArchAssetPath() {
+  return resolveSiteAssetUrl(getArchAssetRelPath());
 }
 
 function syncThemeAndAssets({ immediate = false } = {}) {
@@ -271,6 +342,7 @@ function syncThemeAndAssets({ immediate = false } = {}) {
   }
 
   const archPath = getArchAssetPath();
+  const archRelLabel = getArchAssetRelPath();
   const archImg = document.getElementById('arch-img');
   const archLabel = document.getElementById('arch-asset-label');
   const lightbox = document.getElementById('arch-lightbox');
@@ -281,7 +353,7 @@ function syncThemeAndAssets({ immediate = false } = {}) {
     archImg.setAttribute('alt', t.arch.svgAlt);
   }
   if (archLabel) {
-    archLabel.textContent = archPath;
+    archLabel.textContent = archRelLabel;
   }
   if (lightboxImg && lightbox && (lightbox.open || lightbox.hasAttribute('open'))) {
     lightboxImg.setAttribute('src', archPath);
@@ -2390,7 +2462,7 @@ function patchReleaseStatus() {
 async function hydrateReleaseStatus() {
   if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
   try {
-    const res = await fetch('./release-status.json', { cache: 'no-store' });
+    const res = await fetch(resolveSiteAssetUrl('./release-status.json'), { cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json();
     if (!data || data.available !== true) return;
@@ -2745,6 +2817,9 @@ function renderAll() {
   resetAllCopyStates();
   selectTabGroup('console-tablist', 'console-tab-indicator', 'data-console-tab', state.consoleTab, 'panel-');
   selectTabGroup('install-tablist', 'install-tab-indicator', 'data-install-tab', state.installTab, 'ipanel-');
+  const toggleOutage = document.getElementById('toggle-outage');
+  if (toggleOutage) toggleOutage.checked = state.simulateOutage;
+  syncCooldownTimerState();
   refreshOptics();
 
   requestAnimationFrame(() => {
@@ -2761,24 +2836,38 @@ function initEvents() {
     observatory?.pulse(e.clientX, e.clientY);
   });
 
-  // Theme toggle with optical circular wave transition
+  // Theme toggle with optical circular wave transition + astrolabe resonance
   const themeBtn = document.getElementById('theme-toggle');
   themeBtn?.addEventListener('click', () => {
     const nextTheme = state.theme === 'dark' ? 'light' : 'dark';
+    const btnRect = themeBtn.getBoundingClientRect();
     animateThemeTransition(themeBtn, () => {
       state.theme = nextTheme;
       writeStorage(STORAGE_THEME_KEY, state.theme);
       syncThemeAndAssets({ immediate: true });
       patchRouting(false);
       syncUrlState();
+      if (btnRect.width > 0) {
+        observatory?.pulse(btnRect.left + btnRect.width * 0.5, btnRect.top + btnRect.height * 0.5);
+      }
     });
   });
 
-  // Language toggle
+  // Language toggle (cleanly returns from /en/ mirror to root when switching to ZH)
   const setLang = (nextLang) => {
     if (state.lang === nextLang) return;
     state.lang = nextLang;
     writeStorage(STORAGE_LANG_KEY, nextLang);
+    if (nextLang === 'zh' && isEnMirrorPath()) {
+      const target = new URL('../', window.location.href);
+      const nextParams = buildViewUrl().searchParams;
+      nextParams.delete('lang');
+      const qs = nextParams.toString();
+      target.search = qs;
+      target.hash = window.location.hash;
+      window.location.assign(target.toString());
+      return;
+    }
     syncUrlState();
     renderAll();
   };
@@ -2837,7 +2926,7 @@ function initEvents() {
     state.consoleTab = tabName;
     selectTabGroup('console-tablist', 'console-tab-indicator', 'data-console-tab', tabName, 'panel-');
     syncCooldownTimerState();
-    syncUrlState();
+    syncUrlState({ push: true });
   };
   document.querySelectorAll('[data-console-tab]').forEach((tab) => {
     tab.addEventListener('click', () => setConsoleTab(tab.getAttribute('data-console-tab')));
@@ -2923,7 +3012,51 @@ function initEvents() {
     btn.addEventListener('click', () => {
       state.atlasFilter = btn.getAttribute('data-atlas-filter');
       patchAtlas();
+      syncUrlState();
     });
+  });
+
+  // Browser Back/Forward synchronization for console & deep-state snapshots
+  window.addEventListener('popstate', () => {
+    const next = resolveInitialState();
+    const langChanged = next.lang !== state.lang;
+    state.lang = next.lang;
+    state.theme = next.theme;
+    state.consoleTab = next.consoleTab;
+    state.selectedMemoryId = next.selectedMemoryId;
+    state.deskFilter = next.deskFilter;
+    state.selectedDeskId = next.selectedDeskId;
+    state.mriLens = next.mriLens;
+    state.selectedNodeId = next.selectedNodeId;
+    state.lifeSceneId = next.lifeSceneId;
+    state.studioMode = next.studioMode;
+    state.cardView = next.cardView;
+    state.memeScenarioId = next.memeScenarioId;
+    state.atlasFilter = next.atlasFilter;
+    state.installTab = next.installTab;
+    state.updateOs = next.updateOs;
+    if (next.simulateOutage !== state.simulateOutage) {
+      state.simulateOutage = next.simulateOutage;
+      stopCooldownTimer();
+      state.cooldownSec = state.simulateOutage ? COOLDOWN_MAX : 0;
+    }
+    if (langChanged) {
+      renderAll();
+    } else {
+      syncThemeAndAssets({ immediate: true });
+      patchMemory(false);
+      patchDesk();
+      patchMri();
+      patchRouting(false);
+      patchLife(false);
+      patchStudio();
+      patchHeroDock();
+      patchAtlas();
+      renderInstall();
+      selectTabGroup('console-tablist', 'console-tab-indicator', 'data-console-tab', state.consoleTab, 'panel-');
+      selectTabGroup('install-tablist', 'install-tab-indicator', 'data-install-tab', state.installTab, 'ipanel-');
+      syncCooldownTimerState();
+    }
   });
 
   // Plugin filters

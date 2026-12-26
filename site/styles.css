@@ -63,7 +63,6 @@
   --bg-glass-dock: rgba(17, 21, 34, 0.72);
   --bg-inset: #0B0D14;
   --bg-tile: rgba(21, 24, 38, 0.86);
-  --img-outline: rgba(255, 255, 255, 0.10);
   --specular: inset 0 1px 0 rgba(255, 255, 255, 0.09);
   --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.075), 0 1px 2px rgba(0, 0, 0, 0.32), 0 16px 38px -20px rgba(0, 0, 0, 0.76);
   --shadow-tile: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.28), 0 10px 24px -16px rgba(0, 0, 0, 0.7);
@@ -126,7 +125,6 @@ html[data-theme="light"] {
   /* @tokens:light:end */
   --bg-inset: #F3F1EC;
   --bg-tile: #FFFFFF;
-  --img-outline: rgba(0, 0, 0, 0.10);
   --bg-glass: rgba(251, 250, 248, 0.94);
   --bg-glass-dock: rgba(252, 251, 249, 0.86);
   --specular: inset 0 1px 0 rgba(255, 255, 255, 0.96);
@@ -318,7 +316,7 @@ pre,
 
 .progressive-blur {
   position: absolute;
-  inset: 0;
+  inset: 0 0 -16px 0;
   pointer-events: none;
   z-index: -1;
   opacity: 0;
@@ -332,17 +330,19 @@ pre,
   background: linear-gradient(
     to bottom,
     var(--bg-canvas) 0%,
-    rgba(13, 15, 22, 0.88) 62%,
+    rgba(13, 15, 22, 0.97) 56%,
+    rgba(13, 15, 22, 0.78) 78%,
     transparent 100%
   );
-  opacity: 0.96;
+  opacity: 1;
 }
 
 html[data-theme="light"] .progressive-blur > div {
   background: linear-gradient(
     to bottom,
     var(--bg-canvas) 0%,
-    rgba(236, 234, 230, 0.92) 62%,
+    rgba(236, 234, 230, 0.98) 56%,
+    rgba(236, 234, 230, 0.80) 78%,
     transparent 100%
   );
 }
@@ -2926,15 +2926,16 @@ button.desk-card:not(:disabled):active {
 .atlas-modules {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
 }
 
 .atlas-mod-chip {
-  padding: 3px 7px;
+  padding: 2px 7px;
   border-radius: 5px;
   border: 1px solid var(--hairline);
   background: var(--bg-well);
-  font-size: 0.73rem;
+  font-size: 0.71rem;
+  line-height: 1.45;
   color: var(--text-secondary);
   word-break: break-all;
 }
@@ -4109,6 +4110,12 @@ html:not([lang="en"]) .i18n-en {
     align-items: flex-start;
     gap: 4px;
   }
+  .dock-tile .tone-pill,
+  .one-turn-card .tone-pill {
+    white-space: normal;
+    max-width: 100%;
+    line-height: 1.35;
+  }
   .dock-tile-title {
     font-size: 0.88rem;
   }
@@ -4219,6 +4226,15 @@ html:not([lang="en"]) .i18n-en {
   .dock-star,
   .mri-ring.is-selected-ring {
     animation: none;
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .site-header.is-scrolled .nav-shell,
+  .telemetry-dock,
+  .hero-signals,
+  .btn-secondary {
+    background: var(--bg-glass-solid);
   }
 }
 
