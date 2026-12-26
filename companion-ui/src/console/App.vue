@@ -117,6 +117,7 @@ const theme = ref<ThemePolarity>(detectInitialTheme());
 const instrument = ref<InstrumentId>('home');
 const codexTab = ref<'diaries' | 'thoughts' | 'life'>('diaries');
 const rackModule = ref<string>('memory');
+const rackSubtab = ref<string>();
 const focusMriNode = ref<string>('');
 const paletteOpen = ref(false);
 const bridgeReady = ref(false);
@@ -124,6 +125,7 @@ const initError = ref('');
 const initErrorKind = ref<'unauthorized' | 'error'>('error');
 let isDisposed = false;
 const statusData = ref<StatusPayload | null>(null);
+const deskPreviews = new Map<string, string>();
 const deskDrafts = new Map<string, { text: string; link: string; receipt?: string }>();
 const deskData = ref<DeskState | null>(null);
 const lifeSnippet = ref<LifeOverview | null>(null);
@@ -164,8 +166,9 @@ function go(target: InstrumentId, sub?: string) {
   if (target === 'codex' && sub && ['diaries', 'thoughts', 'life'].includes(sub)) {
     codexTab.value = sub as any;
   }
-  if (target === 'rack' && sub) {
-    rackModule.value = sub;
+  if (target === 'rack') {
+    rackSubtab.value = undefined;
+    if (sub) rackModule.value = sub;
   }
   const hashMap: Record<InstrumentId, string> = {
     home: '#overview',
@@ -250,6 +253,13 @@ function applyDeepLinkQuery(
     return true;
   }
   if (viewRaw === 'rack') { go('rack'); return true; }
+  if (Object.hasOwn(HASH_ALIASES, viewRaw)) {
+    const alias = HASH_ALIASES[viewRaw];
+    go('rack', alias.screen);
+    rackSubtab.value = alias.subtab;
+    try { window.history.replaceState(null, '', '#' + viewRaw); } catch { /* sandboxed frame */ }
+    return true;
+  }
   if (RACK_MODULE_IDS.has(viewRaw)) {
     go('rack', viewRaw);
     return true;
@@ -280,7 +290,8 @@ function parseInitialRoute() {
 function parseHash() {
   const raw = window.location.hash.replace(/^#/, '').trim();
   if (!raw || raw === 'overview') { instrument.value = 'home'; focusMriNode.value = ''; return; }
-  const aliased = Object.hasOwn(HASH_ALIASES, raw) ? HASH_ALIASES[raw].screen : raw;
+  const alias = Object.hasOwn(HASH_ALIASES, raw) ? HASH_ALIASES[raw] : undefined;
+  const aliased = alias?.screen ?? raw;
   if (aliased === 'shared-desk') { instrument.value = 'desk'; focusMriNode.value = ''; return; }
   if (aliased === 'subconscious-mri') { instrument.value = 'mri'; return; }
   if (aliased === 'diaries' || aliased === 'thoughts' || aliased === 'life') {
@@ -291,6 +302,7 @@ function parseHash() {
   }
   if (RACK_MODULE_IDS.has(aliased)) {
     rackModule.value = aliased;
+    rackSubtab.value = alias?.subtab;
     instrument.value = 'rack';
     focusMriNode.value = '';
   }
@@ -308,6 +320,7 @@ function invalidateScope(event: Event) {
   lastMood = -Infinity;
   scopeGeneration.value += 1;
   deskDrafts.clear();
+  deskPreviews.clear();
   snapshots.clear();
   entering.clear();
   refreshing.value = false;
@@ -317,7 +330,7 @@ function invalidateScope(event: Event) {
   toast.value = null;
   paletteOpen.value = false;
   const reason = (event as CustomEvent).detail?.reason;
-  if (reason === 'bridge_http_401' || reason === 'http_401') {
+  if (event.type === 'iris:session-reset' || reason === 'bridge_http_401' || reason === 'http_401') {
     bridgeReady.value = false;
     initError.value = '登录状态已失效';
     initErrorKind.value = 'unauthorized';
@@ -338,6 +351,13 @@ function invalidateScope(event: Event) {
 let disposeContext: (() => void) | undefined;
 let disposeHeaderCmd: (() => void) | undefined;
 let disposeHostCaps: (() => void) | undefined;
+
+function syncHeaderSlot(active: boolean) {
+  if (active === hostHeaderActive.value) return;
+  hostHeaderActive.value = active;
+  if (active) pushHeaderSlot();
+  else bridge.value?.setHeaderSlot?.({ active: false, tabs: [] });
+}
 
 function pushHeaderSlot() {
   if (!hostHeaderActive.value || !bridge.value?.setHeaderSlot) return;
@@ -473,7 +493,7 @@ async function updatePage(manual: boolean) {
     } else if (instrument.value === 'rack') {
       if (rackModule.value === 'routing') preload('page/model-routes');
       else if (rackModule.value === 'meme-library') preload('page/memes/libraries');
-      else preload('page/settings', { section: rackModule.value });
+      else if (!rackSubtab.value) preload('page/settings', { section: rackModule.value });
     }
   }
   refreshing.value = true;
@@ -682,10 +702,7 @@ onMounted(async () => {
         hostHeaderActive.value = true;
       }
       disposeHostCaps = bridge.value.onHostCapabilities?.((caps) => {
-        if (caps.headerSlot) {
-          hostHeaderActive.value = true;
-          pushHeaderSlot();
-        }
+        if (!isDisposed && typeof caps.headerSlot === 'boolean') syncHeaderSlot(caps.headerSlot);
       });
       disposeHeaderCmd = bridge.value.onHeaderCommand?.(({ kind, id }) => {
         if (kind === 'tab' && NAV_ITEMS.some((item) => item.id === id)) {
@@ -707,9 +724,8 @@ onMounted(async () => {
         theme.value = next;
         applyTheme(next, false);
       }
-      if (ctx?.hostHeaderSlot && isHostEmbedded.value) {
-        hostHeaderActive.value = true;
-        pushHeaderSlot();
+      if (typeof ctx?.hostHeaderSlot === 'boolean' && isHostEmbedded.value) {
+        syncHeaderSlot(ctx.hostHeaderSlot);
       }
       if (ctx?.routeQuery && typeof ctx.routeQuery === 'object') {
         applyDeepLinkQuery(
@@ -744,6 +760,7 @@ onBeforeUnmount(() => {
   if (typeof disposeContext === 'function') disposeContext();
   if (typeof disposeHeaderCmd === 'function') disposeHeaderCmd();
   if (typeof disposeHostCaps === 'function') disposeHostCaps();
+  syncHeaderSlot(false);
   window.removeEventListener('hashchange', parseHash);
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('resize', updateNavIndicator);
@@ -847,6 +864,7 @@ onBeforeUnmount(() => {
           v-else-if="instrument === 'desk'"
           key="desk"
           :drafts="deskDrafts"
+          :previews="deskPreviews"
         :bridge="bridge"
         :bridge-ready="bridgeReady"
         :theme="theme"
@@ -885,6 +903,7 @@ onBeforeUnmount(() => {
         :theme="theme"
         :refresh-nonce="refreshNonce"
         :initial-module="rackModule"
+        :initial-subtab="rackSubtab"
         @choose="go('rack', $event)"
         @saved="refreshGlobal"
         @toast="showToast"
@@ -920,7 +939,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .nso-root {
   position: relative;
-  height: 100vh;
+  height: 100%;
   width: 100%;
   overflow: hidden;
   display: flex;

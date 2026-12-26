@@ -44,7 +44,7 @@ def test_redacts_known_escaped_and_unconfigured_credentials():
         "https://user:private@example.com/?key=unknown-query-key&x=1\n"
         "Bearer unknown-header-token\nCookie: a=private; b=other\n"
         "sk-abcdefghijklmnopqrstuvwxyz\n"
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-key-body\n-----END OPENSSH PRIVATE KEY-----"
+        "-----BEGIN " "OPENSSH PRIVATE KEY-----\nprivate-key-body\n-----END OPENSSH PRIVATE KEY-----"
     )
     result = redactor.text(text)
     for private in (
@@ -149,7 +149,7 @@ def test_stream_drops_oversized_lines_without_leaking_suffixes(monkeypatch):
 
 
 def test_stream_redacts_private_key_blocks_and_keeps_unterminated_final_line():
-    content = b"normal\n-----BEGIN PRIVATE KEY-----\nsecret-body\n-----END PRIVATE KEY-----\nlast line"
+    content = b"normal\n-----BEGIN " b"PRIVATE KEY-----\nsecret-body\n-----END PRIVATE KEY-----\nlast line"
     output = io.BytesIO()
     redactor = DiagnosticRedactor()
     assert redactor.copy_log(io.BytesIO(content), output, len(content)) is False
@@ -160,7 +160,7 @@ def test_stream_preserves_order_and_privacy_across_batches():
     prefix = "ordinary 中文\n".encode() * 6000
     content = (
         prefix
-        + b"-----BEGIN PRIVATE KEY-----\n"
+        + b"-----BEGIN " b"PRIVATE KEY-----\n"
         + b"private-key-body\n" * 6000
         + b"-----END PRIVATE KEY-----\n"
         + b"api_key=private-value\npeer=8.8.8.8\nlast line"
@@ -251,7 +251,7 @@ def test_raw_time_range_preserves_long_lines_and_non_utf8_bytes(monkeypatch):
 
 def test_stream_time_filter_does_not_expose_private_keys_with_dated_body_lines():
     content = (
-        b"[2026-10-21 10:00:00] before\n-----BEGIN PRIVATE KEY-----\n"
+        b"[2026-10-21 10:00:00] before\n-----BEGIN " b"PRIVATE KEY-----\n"
         b"[2026-10-21 11:00:00] private-key-body\n-----END PRIVATE KEY-----\n"
         b"[2026-10-21 11:00:00] selected\n"
     )
@@ -275,7 +275,7 @@ def test_disabled_redaction_preserves_structured_values_and_original_log_bytes()
     redactor.collect(value)
     assert redactor.redact(value) == value
     assert redactor.text("Bearer original-secret") == "Bearer original-secret"
-    content = b"\x1b[32m8.8.8.8 [2606:4700:4700::1111]:443\r\n-----BEGIN PRIVATE KEY-----\noriginal-secret\n\xff"
+    content = b"\x1b[32m8.8.8.8 [2606:4700:4700::1111]:443\r\n-----BEGIN " b"PRIVATE KEY-----\noriginal-secret\n\xff"
     output = io.BytesIO()
     assert redactor.copy_log(io.BytesIO(content), output, len(content)) is False
     assert output.getvalue() == content

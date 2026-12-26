@@ -452,6 +452,7 @@ class VitalityEventStore:
         local_date: str | None = None,
         dream_prefix: str | None = None,
         owner_domain_hash: str | None = None,
+        local_artwork_only: bool = False,
     ) -> Impulse | None:
         """Lease the oldest candidate, with an optional atomic owner-share budget check."""
         if local_date is not None and date.fromisoformat(local_date).isoformat() != local_date:
@@ -460,12 +461,20 @@ class VitalityEventStore:
         with closing(self._connect(write=True)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             self._expire_unattempted(conn, persona_id, now)
-            if local_date is not None and self._attempt_used(conn, persona_id, local_date):
+            if local_artwork_only and not owner_domain_hash:
+                return None
+            if not local_artwork_only and local_date is not None and self._attempt_used(conn, persona_id, local_date):
                 return None
             row = conn.execute(
                 """UPDATE vitality_impulses SET state='leased', lease_token=?
                 WHERE persona_id=? AND impulse_id=(SELECT impulse_id FROM vitality_impulses
                     WHERE persona_id=? AND state='pending' AND created_at<=?
+                    AND (?=0 OR (kind='drawing_done' AND EXISTS (
+                        SELECT 1 FROM vitality_artwork_bindings AS b
+                        WHERE b.persona_id=vitality_impulses.persona_id
+                        AND b.impulse_id=vitality_impulses.impulse_id
+                        AND b.owner_domain_hash=? AND b.local_result IS NULL
+                    )))
                     AND (? IS NULL OR kind!='dream_saved' OR substr(impulse_id,1,?)=?)
                     AND (? IS NULL OR NOT EXISTS (
                         SELECT 1 FROM vitality_artwork_bindings AS a
@@ -481,6 +490,8 @@ class VitalityEventStore:
                     persona_id,
                     persona_id,
                     now,
+                    int(local_artwork_only),
+                    owner_domain_hash,
                     dream_prefix,
                     len(dream_prefix or ""),
                     dream_prefix,

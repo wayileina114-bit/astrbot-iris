@@ -34,6 +34,7 @@ from astrbot.core.star.star_manager import (
     PluginVersionUnsupportedError,
 )
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
+from astrbot.core.utils.public_http import public_http_session
 
 PLUGIN_UPDATE_CONCURRENCY = 3
 PLUGIN_OPERATION_FAILED_MESSAGE = "插件操作失败，请查看服务端日志。"
@@ -993,7 +994,7 @@ class PluginService:
 
         cached_data = None
         if not force_refresh and await self.is_cache_valid(source):
-            cached_data = self.load_plugin_cache(source.cache_file)
+            cached_data = await asyncio.to_thread(self.load_plugin_cache, source.cache_file)
             if cached_data:
                 logger.debug(
                     "The cached MD5 matches; using cached plugin marketplace data."
@@ -1002,15 +1003,11 @@ class PluginService:
 
         remote_data = None
         ssl_context = ssl.create_default_context(cafile=certifi.where())
-        connector = aiohttp.TCPConnector(ssl=ssl_context)
 
         for url in source.urls:
             try:
                 async with (
-                    aiohttp.ClientSession(
-                        trust_env=True,
-                        connector=connector,
-                    ) as session,
+                    public_http_session(ssl=ssl_context, use_env_proxy=True) as session,
                     session.get(url) as response,
                 ):
                     if response.status == 200:
@@ -1033,7 +1030,8 @@ class PluginService:
                             f"received {len(remote_data)} plugins."
                         )
                         current_md5 = await self.fetch_remote_md5(source.md5_url)
-                        self.save_plugin_cache(
+                        await asyncio.to_thread(
+                            self.save_plugin_cache,
                             source.cache_file,
                             remote_data,
                             current_md5,
@@ -1043,10 +1041,10 @@ class PluginService:
                         f"Request to {url} failed with status {response.status}."
                     )
             except Exception as exc:
-                logger.error(f"Request to {url} failed: {exc}")
+                logger.error("Plugin registry request failed (%s)", type(exc).__name__)
 
         if not cached_data:
-            cached_data = self.load_plugin_cache(source.cache_file)
+            cached_data = await asyncio.to_thread(self.load_plugin_cache, source.cache_file)
 
         if cached_data:
             logger.warning(
@@ -1108,25 +1106,20 @@ class PluginService:
 
         try:
             ssl_context = ssl.create_default_context(cafile=certifi.where())
-            connector = aiohttp.TCPConnector(ssl=ssl_context)
-
             async with (
-                aiohttp.ClientSession(
-                    trust_env=True,
-                    connector=connector,
-                ) as session,
+                public_http_session(ssl=ssl_context, use_env_proxy=True) as session,
                 session.get(md5_url) as response,
             ):
                 if response.status == 200:
                     data = await response.json()
                     return data.get("md5", "")
         except Exception as exc:
-            logger.debug(f"Failed to fetch remote MD5: {exc}")
+            logger.debug("Failed to fetch remote MD5 (%s)", type(exc).__name__)
         return None
 
     async def is_cache_valid(self, source: RegistrySource) -> bool:
         try:
-            cached_md5 = self.load_cached_md5(source.cache_file)
+            cached_md5 = await asyncio.to_thread(self.load_cached_md5, source.cache_file)
             if not cached_md5:
                 logger.debug("MD5 not found in cache, treating cache as invalid")
                 return False

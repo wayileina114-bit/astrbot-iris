@@ -7,7 +7,7 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -159,7 +159,7 @@ class OptimizationRoute:
     timeout: float
     provider: object = None
     endpoint: str = ""
-    headers: dict | None = None
+    headers: dict | None = field(default=None, repr=False)
 
 
 class OptimizationCountExceeded(ValueError):
@@ -397,7 +397,7 @@ class DrawingOptimizer:
             if current != request:
                 return False
             async with self.drawing.context.companion._feedback_transaction(
-                event, event.get_extra("_companion_prepared"), []
+                event, event.get_extra("_companion_prepared"), [], read_only=True
             ):
                 pass
         except (ValueError, TypeError, KeyError, RuntimeError, OSError):

@@ -62,7 +62,7 @@ _FIELDS = tuple(TurnTelemetryRecord.__dataclass_fields__)
 _COUNTERS = ("cached_tokens", "prompt_tokens", "prefix_chars", "dynamic_chars", "coalesced_count")
 _LATENCIES = ("assembly_ms", "history_ms", "memory_ms")
 _ENUMS = {
-    "realm_kind": {"private", "group", "system"},
+    "realm_kind": {"private", "other_private", "group", "system"},
     "restraint_mode": {"normal", "gentle_brief", "playful", "sleepy_cozy", "guarded", "silent"},
 }
 

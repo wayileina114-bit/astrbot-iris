@@ -48,6 +48,7 @@ class Main(star.Star):
         await self.conversation_c.reset(message)
 
     @filter.command("stop")
+    @filter.permission_type(filter.PermissionType.SHARED_GROUP_ADMIN)
     async def stop(self, message: AstrMessageEvent) -> None:
         """Stop agent execution"""
         await self.conversation_c.stop(message)
@@ -81,11 +82,13 @@ class Main(star.Star):
         await self.admin_c.update_dashboard(event)
 
     @filter.command("set")
+    @filter.permission_type(filter.PermissionType.ADMIN)
     async def set_variable(self, event: AstrMessageEvent, key: str, value: str) -> None:
         """Set session variable"""
         await self.setunset_c.set_variable(event, key, value)
 
     @filter.command("unset")
+    @filter.permission_type(filter.PermissionType.ADMIN)
     async def unset_variable(self, event: AstrMessageEvent, key: str) -> None:
         """Unset session variable"""
         await self.setunset_c.unset_variable(event, key)

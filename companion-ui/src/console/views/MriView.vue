@@ -1310,9 +1310,18 @@ async function load() {
     const data = await props.bridge.apiGet<MriSnapshot>('page/mri/snapshot');
     if (version !== readVersion) return;
     if (data?.ok) {
-      snapshot.value = data;
+      // Older snapshots may omit layout coordinates. A non-finite value
+      // would abort the entire canvas draw, including unrelated nodes.
+      const nodes = (Array.isArray(data.nodes) ? data.nodes : [])
+        .filter((node) => node && typeof node.id === 'string')
+        .map((node) => ({
+          ...node,
+          x: Number.isFinite(node.x) ? Math.min(1, Math.max(0, node.x)) : 0.5,
+          y: Number.isFinite(node.y) ? Math.min(1, Math.max(0, node.y)) : 0.5,
+          weight: Number.isFinite(node.weight) ? node.weight : undefined,
+        }));
+      snapshot.value = { ...data, nodes };
       ambientEnabled.value = Boolean(data.ambient?.enabled);
-      const nodes = data.nodes || [];
       const requestedFocusId = (props.focusNodeId || '').trim();
       const matchedFocusNode = requestedFocusId
         ? nodes.find((n) => n.id === requestedFocusId)
@@ -1641,8 +1650,10 @@ onBeforeUnmount(() => {
 
       <div class="mri-controls">
       <div class="mri-hud-bl">
-        <span v-if="snapshot" class="mri-stat-chip mono">
-          {{ visibleNodes.length }} NODES · {{ visibleEdges.length }} EDGES · {{ zoomPercent }}%
+        <span v-if="snapshot" class="mri-stat-chip mono" :data-live="!scanFailed && snapshot.source === 'live'">
+          <span class="mri-time">{{ scanFailed ? '未更新' : snapshotClockLabel || '未提供快照时间' }}</span>
+          <span class="mri-active" title="活跃节点">{{ snapshot.stats?.active_nodes ?? '—' }}</span>
+          · {{ visibleNodes.length }} NODES · {{ visibleEdges.length }} EDGES · {{ zoomPercent }}%
         </span>
         <button type="button" class="mri-stat-chip mri-stat-btn" @click="listOpen = !listOpen">
           {{ listOpen ? '隐藏节点索引' : '节点索引' }}

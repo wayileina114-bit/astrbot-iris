@@ -1,11 +1,9 @@
-import asyncio
 import base64
 import json
 import logging
-import random
 import time
 from collections.abc import AsyncGenerator
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing
 from typing import Literal, cast
 
 import httpx
@@ -21,17 +19,62 @@ from astrbot.core.exceptions import EmptyModelOutputError
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.provider.entities import LLMResponse, TokenUsage
 from astrbot.core.provider.func_tool_manager import ToolSet
+from astrbot.core.utils.config_number import coerce_int_config
 from astrbot.core.utils.media_utils import (
     describe_media_ref,
     resolve_media_ref_to_base64_data,
 )
-from astrbot.core.utils.network_utils import is_connection_error, log_connection_failure
 from astrbot.core.utils.turn_timing import get_turn_timing
 
 from ..headers import build_conversation_headers
 from ..register import register_provider_adapter
 from .openai_source import chat_completion_timing
-from .request_retry import retry_provider_request
+from .request_retry import (
+    REQUEST_RETRY_ATTEMPTS,
+    is_rate_limit_error,
+    retry_provider_request,
+    wait_for_provider_retry,
+)
+
+
+class _GenerationAttempts:
+    """Keep key selection, request headers and the attempt budget local to a turn."""
+
+    def __init__(self, provider, conversation_id: str | None, limit: int | None):
+        self.limit = coerce_int_config(
+            limit if limit is not None else REQUEST_RETRY_ATTEMPTS,
+            default=REQUEST_RETRY_ATTEMPTS, min_value=1,
+            field_name="request_max_retries", source="Gemini",
+        )
+        self.keys = list(dict.fromkeys(getattr(provider, "api_keys", ())))
+        selected = getattr(provider, "chosen_api_key", None)
+        if selected:
+            self.keys = [selected, *(key for key in self.keys if key != selected)]
+        self.headers = build_conversation_headers(conversation_id)
+
+    def options(self) -> types.HttpOptions:
+        headers = dict(self.headers)
+        if self.keys and self.keys[0]:
+            headers["x-goog-api-key"] = self.keys[0]
+        return types.HttpOptions(headers=headers)
+
+    async def retry(self, error: Exception, attempt: int) -> None:
+        if attempt >= self.limit or getattr(getattr(error, "usage", None), "total", 0):
+            raise error
+        invalid_key = "API key not valid" in (getattr(error, "message", "") or "")
+        if (is_rate_limit_error(error) or invalid_key) and len(self.keys) > 1:
+            self.keys.pop(0)
+            logger.warning("Gemini rejected the selected key; retrying with another configured key")
+            return
+        await wait_for_provider_retry(error, attempt=attempt, limit=self.limit)
+
+
+async def _prepend_chunk(first, stream):
+    """Return the prefetched first stream event followed by the remaining events."""
+    if first is not None:
+        yield first
+        async for event in stream:
+            yield event
 
 
 class SuppressNonTextPartsWarning(logging.Filter):
@@ -81,8 +124,6 @@ class ProviderGoogleGenAI(Provider):
             self.api_base = self.api_base[:-1]
 
         self._http_client: httpx.AsyncClient | None = None
-        self._stale_http_clients: list[httpx.AsyncClient] = []
-        self._request_lock = asyncio.Lock()
         self._init_client()
         self.set_model(provider_config.get("model", "unknown"))
         self._init_safety_settings()
@@ -99,21 +140,15 @@ class ProviderGoogleGenAI(Provider):
         # 强制使用 httpx 作为异步 HTTP 后端，避免 aiohttp 响应类型兼容问题 (#7564)
         # httpx.AsyncClient 的 timeout 单位为秒（与 HttpOptions 的毫秒不同）
         async_client_kwargs: dict = {
-            "base_url": self.api_base,
             "timeout": self.timeout,
         }
+        if self.api_base:
+            async_client_kwargs["base_url"] = self.api_base
         if proxy:
             async_client_kwargs["proxy"] = proxy
             async_client_kwargs["trust_env"] = False
         else:
             async_client_kwargs["trust_env"] = True
-
-        # Track previous clients so they can be closed in terminate() instead
-        # of leaking when _init_client is called again (e.g. via set_key).
-        if self._http_client is not None:
-            self._stale_http_clients.append(self._http_client)
-            if len(self._stale_http_clients) > 8:
-                self._stale_http_clients = self._stale_http_clients[-8:]
 
         self._http_client = httpx.AsyncClient(**async_client_kwargs)
         http_options.httpx_async_client = self._http_client
@@ -123,42 +158,9 @@ class ProviderGoogleGenAI(Provider):
             http_options=http_options,
         ).aio
         # The SDK adds its own lower-case UA alongside our explicit header.
-        self.client._api_client._http_options.headers.pop("user-agent", None)
-
-    @asynccontextmanager
-    async def _conversation_header(self, conversation_id: str | None):
-        """Temporarily attach a conversation ID to a Gemini HTTP request.
-
-        Args:
-            conversation_id: AstrBot conversation ID to associate with the request.
-
-        Yields:
-            Control while the request is using the temporary header.
-        """
-        http_options = getattr(getattr(self, "client", None), "_api_client", None)
-        http_options = getattr(http_options, "_http_options", None)
-        headers = getattr(http_options, "headers", None)
-        conversation_headers = build_conversation_headers(conversation_id)
-        if not isinstance(headers, dict) or not conversation_headers:
-            yield
-            return
-
-        request_lock = getattr(self, "_request_lock", None)
-        if request_lock is None:
-            request_lock = asyncio.Lock()
-            self._request_lock = request_lock
-        header_name, header_value = next(iter(conversation_headers.items()))
-        missing = object()
-        async with request_lock:
-            previous_value = headers.get(header_name, missing)
-            headers[header_name] = header_value
-            try:
-                yield
-            finally:
-                if previous_value is missing:
-                    headers.pop(header_name, None)
-                else:
-                    headers[header_name] = previous_value
+        headers = self.client._api_client._http_options.headers
+        headers.pop("user-agent", None)
+        headers["User-Agent"] = self.request_headers["User-Agent"]
 
     def _init_safety_settings(self) -> None:
         """初始化安全设置"""
@@ -172,36 +174,6 @@ class ProviderGoogleGenAI(Provider):
             if (threshold_str := user_safety_config.get(config_key))
             and threshold_str in self.THRESHOLD_MAPPING
         ]
-
-    async def _handle_api_error(self, e: APIError, keys: list[str]) -> bool:
-        """处理API错误，返回是否需要重试"""
-        if e.message is None:
-            e.message = ""
-
-        if e.code == 429 or "API key not valid" in e.message:
-            if self.chosen_api_key in keys:
-                keys.remove(self.chosen_api_key)
-            if len(keys) > 0:
-                self.set_key(random.choice(keys))
-                logger.warning(
-                    "Retrying with a different API key due to detected key issue: %s. Current key: %s...",
-                    e.message,
-                    self.chosen_api_key[:12],
-                )
-                await asyncio.sleep(1)
-                return True
-            logger.error(
-                "No valid API keys remaining. Current key: %s...",
-                self.chosen_api_key[:12],
-            )
-            raise Exception("Gemini API rate limit reached or API key issue detected.")
-
-        # 连接错误处理
-        if is_connection_error(e):
-            proxy = self.provider_config.get("proxy", "")
-            log_connection_failure("Gemini", e, proxy)
-
-        raise e
 
     async def _prepare_query_config(
         self,
@@ -406,11 +378,21 @@ class ProviderGoogleGenAI(Provider):
                 mime_type=image_data.mime_type,
             )
 
-        def process_audio_url(audio_url_dict: dict) -> types.Part:
-            url = audio_url_dict["url"]
-            mime_type = url.split(":")[1].split(";")[0]
-            audio_bytes = base64.b64decode(url.split(",", 1)[1])
-            return types.Part.from_bytes(data=audio_bytes, mime_type=mime_type)
+        def process_audio_url(ref: object) -> types.Part:
+            # Historical messages may hold expired URLs. Never fetch arbitrary
+            # links or local files while replaying a previously stored turn.
+            url = ref.get("url") if isinstance(ref, dict) else ref
+            if isinstance(url, str) and url.startswith("data:audio/"):
+                meta, sep, encoded = url.partition(",")
+                if sep and meta.endswith(";base64") and encoded:
+                    try:
+                        return types.Part.from_bytes(
+                            data=base64.b64decode(encoded, validate=True),
+                            mime_type=meta[5:].split(";", 1)[0],
+                        )
+                    except ValueError:
+                        pass
+            return types.Part.from_text(text="[Audio unavailable]")
 
         def append_or_extend(
             contents: list[types.Content],
@@ -425,20 +407,27 @@ class ProviderGoogleGenAI(Provider):
 
         gemini_contents: list[types.Content] = []
         for message in payloads["messages"]:
-            role, content = message["role"], message.get("content")
+            if not isinstance(message, dict):
+                continue
+            role, content = message.get("role"), message.get("content")
 
             if role == "user":
                 if isinstance(content, list):
                     parts = []
                     for item in content:
-                        if item["type"] == "text":
-                            parts.append(types.Part.from_text(text=item["text"] or " "))
-                        elif item["type"] == "image_url":
+                        if not isinstance(item, dict):
+                            continue
+                        kind = item.get("type")
+                        if kind == "text":
+                            parts.append(create_text_part(str(item.get("text") or " ")))
+                        elif kind == "image_url" and isinstance(item.get("image_url"), dict) and item["image_url"].get("url"):
                             parts.append(await process_image_url(item["image_url"]))
-                        else:
-                            parts.append(process_audio_url(item["audio_url"]))
+                        elif kind == "audio_url":
+                            parts.append(process_audio_url(item.get("audio_url")))
+                    if not parts:
+                        parts.append(create_text_part(" "))
                 else:
-                    parts = [create_text_part(content)]
+                    parts = [create_text_part(str(content or " "))]
                 append_or_extend(gemini_contents, parts, types.UserContent)
 
             elif role == "assistant":
@@ -450,10 +439,12 @@ class ProviderGoogleGenAI(Provider):
                     text = ""
                     for part in content:
                         # for most cases, assistant content only contains two parts: think and text
+                        if not isinstance(part, dict):
+                            continue
                         if part.get("type") == "think":
                             thinking_signature = part.get("encrypted") or None
                         else:
-                            text += str(part.get("text"))
+                            text += str(part.get("text") or "")
 
                     if thinking_signature and isinstance(thinking_signature, str):
                         try:
@@ -468,7 +459,7 @@ class ProviderGoogleGenAI(Provider):
                     if (
                         not text
                         and thinking_signature
-                        and "tool_calls" in message
+                        and isinstance(message.get("tool_calls"), list)
                         and any(
                             isinstance(tool, dict)
                             and isinstance(tool.get("extra_content"), dict)
@@ -488,23 +479,28 @@ class ProviderGoogleGenAI(Provider):
                             )
                         )
 
-                if "tool_calls" in message:
+                if isinstance(message.get("tool_calls"), list):
                     for tool in message["tool_calls"]:
-                        part = types.Part.from_function_call(
-                            name=tool["function"]["name"],
-                            args=json.loads(tool["function"]["arguments"]),
-                        )
-                        # we should set thought_signature back to part if exists
-                        # for more info about thought_signature, see:
-                        # https://ai.google.dev/gemini-api/docs/thought-signatures
-                        if "extra_content" in tool and tool["extra_content"]:
-                            ts_bs64 = (
-                                tool["extra_content"]
-                                .get("google", {})
-                                .get("thought_signature")
-                            )
-                            if ts_bs64:
-                                part.thought_signature = base64.b64decode(ts_bs64)
+                        fn = tool.get("function") if isinstance(tool, dict) else None
+                        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+                            continue
+                        arguments = fn.get("arguments", {})
+                        if isinstance(arguments, str):
+                            try:
+                                arguments = json.loads(arguments or "{}")
+                            except ValueError:
+                                continue
+                        if not isinstance(arguments, dict):
+                            continue
+                        part = types.Part.from_function_call(name=fn["name"], args=arguments)
+                        extra = tool.get("extra_content")
+                        google = extra.get("google") if isinstance(extra, dict) else None
+                        signature = google.get("thought_signature") if isinstance(google, dict) else None
+                        if isinstance(signature, str) and signature:
+                            try:
+                                part.thought_signature = base64.b64decode(signature, validate=True)
+                            except ValueError:
+                                logger.warning("Ignored malformed Gemini thought signature.")
                         parts.append(part)
 
                 if not parts:
@@ -513,12 +509,14 @@ class ProviderGoogleGenAI(Provider):
                 append_or_extend(gemini_contents, parts, types.ModelContent)
 
             elif role == "tool":
-                func_name = message.get("name", message["tool_call_id"])
+                func_name = message.get("name") or message.get("tool_call_id")
+                if not isinstance(func_name, str) or not func_name:
+                    continue
                 part = types.Part.from_function_response(
                     name=func_name,
                     response={
                         "name": func_name,
-                        "content": message["content"],
+                        "content": content,
                     },
                 )
 
@@ -710,6 +708,10 @@ class ProviderGoogleGenAI(Provider):
         wire_ns: int | None = None
 
         result: types.GenerateContentResponse | None = None
+        attempts = _GenerationAttempts(self, conversation_id, request_max_retries)
+        # A rejected capability can be removed once. This never resets the
+        # transient-error budget or repeats a successful generation.
+        attempt = 1
         while True:
             try:
                 config = await self._prepare_query_config(
@@ -719,6 +721,8 @@ class ProviderGoogleGenAI(Provider):
                     system_instruction,
                     modalities,
                 )
+
+                config.http_options = attempts.options()
 
                 def _create_completion():
                     nonlocal wire_ns
@@ -743,28 +747,18 @@ class ProviderGoogleGenAI(Provider):
                         config=config,
                     )
 
-                async with self._conversation_header(conversation_id):
-                    result = await retry_provider_request(
-                        "Gemini",
-                        _create_completion,
-                        max_attempts=request_max_retries,
-                    )
+                result = await retry_provider_request("Gemini", _create_completion, max_attempts=1)
                 if timing is not None:
                     timing["response_received"] = time.monotonic()
-                logger.debug(f"genai result: {result}")
 
                 if not result.candidates:
-                    logger.error(
-                        f"Gemini request failed: candidates is empty: {result}"
-                    )
                     raise Exception("Gemini request failed: candidates is empty.")
 
                 if result.candidates[0].finish_reason == types.FinishReason.RECITATION:
-                    if recitation_retries >= 2:
-                        raise Exception(
-                            "Gemini recitation still occurred after 2 retries."
-                        )
+                    if recitation_retries >= 2 or attempt == attempts.limit:
+                        raise ValueError("Gemini recitation retry budget exhausted")
                     recitation_retries += 1
+                    attempt += 1
                     logger.warning(
                         "Gemini recitation detected; retrying with unchanged generation parameters (%s/2).",
                         recitation_retries,
@@ -773,32 +767,33 @@ class ProviderGoogleGenAI(Provider):
 
                 break
 
-            except APIError as e:
-                if e.message is None:
-                    e.message = ""
-                if "Developer instruction is not enabled" in e.message:
+            except Exception as e:
+                if getattr(getattr(e, "usage", None), "total", 0):
+                    raise
+                message = (e.message or "") if isinstance(e, APIError) else ""
+                if system_instruction and "Developer instruction is not enabled" in message:
                     logger.warning(
                         f"{model} does not support system prompts; removing it automatically. This may affect persona settings.",
                     )
                     system_instruction = None
-                elif "Function calling is not enabled" in e.message:
+                elif tools is not None and "Function calling is not enabled" in message:
                     logger.warning(
                         f"{model} does not support function calling; removing tools automatically."
                     )
                     tools = None
-                elif (
-                    "Multi-modal output is not supported" in e.message
+                elif "IMAGE" in modalities and (
+                    "Multi-modal output is not supported" in message
                     or "Model does not support the requested response modalities"
-                    in e.message
-                    or "only supports text output" in e.message
+                    in message
+                    or "only supports text output" in message
                 ):
                     logger.warning(
                         f"{model} does not support multimodal output; falling back to TEXT modality.",
                     )
                     modalities = ["TEXT"]
                 else:
-                    raise
-                continue
+                    await attempts.retry(e, attempt)
+                    attempt += 1
 
         llm_response = LLMResponse("assistant")
         llm_response.raw_completion = result
@@ -862,6 +857,10 @@ class ProviderGoogleGenAI(Provider):
         first_text_recorded = False
 
         result = None
+        attempts = _GenerationAttempts(self, conversation_id, request_max_retries)
+        # A rejected capability can be removed once. This never resets the
+        # transient-error budget or repeats a successful generation.
+        attempt = 1
         while True:
             try:
                 config = await self._prepare_query_config(
@@ -870,6 +869,8 @@ class ProviderGoogleGenAI(Provider):
                     payloads.get("tool_choice", "auto"),
                     system_instruction,
                 )
+
+                config.http_options = attempts.options()
 
                 def _create_stream():
                     nonlocal wire_ns
@@ -895,29 +896,34 @@ class ProviderGoogleGenAI(Provider):
                         config=config,
                     )
 
-                async with self._conversation_header(conversation_id):
-                    result = await retry_provider_request(
-                        "Gemini",
-                        _create_stream,
-                        max_attempts=request_max_retries,
-                    )
+                result = await retry_provider_request("Gemini", _create_stream, max_attempts=1)
+                # The SDK can defer the HTTP request until iteration. Retry
+                # only before the first event, never after partial output.
+                try:
+                    first_chunk = await anext(result, None)
+                except BaseException:
+                    close = getattr(result, "aclose", None)
+                    if callable(close):
+                        await close()
+                    raise
                 break
-            except APIError as e:
-                if e.message is None:
-                    e.message = ""
-                if "Developer instruction is not enabled" in e.message:
+            except Exception as e:
+                if getattr(getattr(e, "usage", None), "total", 0):
+                    raise
+                message = (e.message or "") if isinstance(e, APIError) else ""
+                if system_instruction and "Developer instruction is not enabled" in message:
                     logger.warning(
                         f"{model} does not support system prompts; removing it automatically. This may affect persona settings.",
                     )
                     system_instruction = None
-                elif "Function calling is not enabled" in e.message:
+                elif tools is not None and "Function calling is not enabled" in message:
                     logger.warning(
                         f"{model} does not support function calling; removing tools automatically."
                     )
                     tools = None
                 else:
-                    raise
-                continue
+                    await attempts.retry(e, attempt)
+                    attempt += 1
 
         # Accumulate the complete response text for the final response
         accumulated_text = ""
@@ -927,9 +933,9 @@ class ProviderGoogleGenAI(Provider):
         last_response_id: str | None = None
         last_finish_reason = None
 
-        async with self._conversation_header(conversation_id):
+        async with aclosing(_prepend_chunk(first_chunk, result)) as chunks:
             try:
-                async for chunk in result:
+                async for chunk in chunks:
                     if (
                         not first_event_recorded
                         and obs_timing is not None
@@ -1167,26 +1173,11 @@ class ProviderGoogleGenAI(Provider):
         if func_tool and not func_tool.empty():
             payloads["tool_choice"] = tool_choice
 
-        retry = 10
-        keys = self.api_keys.copy()
-
-        for _ in range(retry):
-            try:
-                query_kwargs = {}
-                if conversation_id:
-                    query_kwargs["conversation_id"] = conversation_id
-                return await self._query(
-                    payloads,
-                    func_tool,
-                    request_max_retries=request_max_retries,
-                    **query_kwargs,
-                )
-            except APIError as e:
-                if await self._handle_api_error(e, keys):
-                    continue
-                break
-
-        raise Exception("Gemini request failed.")
+        return await self._query(
+            payloads, func_tool,
+            request_max_retries=request_max_retries,
+            conversation_id=conversation_id,
+        )
 
     async def text_chat_stream(
         self,
@@ -1239,54 +1230,26 @@ class ProviderGoogleGenAI(Provider):
         if func_tool and not func_tool.empty():
             payloads["tool_choice"] = tool_choice
 
-        retry = 10
-        keys = self.api_keys.copy()
-        has_yielded_chunk = False
-
-        last_api_error: APIError | None = None
-        for _ in range(retry):
-            try:
-                query_kwargs = {}
-                if conversation_id:
-                    query_kwargs["conversation_id"] = conversation_id
-                async with aclosing(
-                    self._query_stream(
-                        payloads,
-                        func_tool,
-                        request_max_retries=request_max_retries,
-                        **query_kwargs,
-                    )
-                ) as stream:
-                    async for response in stream:
-                        if (
-                            response.is_chunk
-                            or response.completion_text
-                            or response.reasoning_content
-                            or response.tools_call_name
-                            or (
-                                response.result_chain is not None
-                                and bool(response.result_chain.chain)
-                            )
-                        ):
-                            has_yielded_chunk = True
-                        yield response
-                last_api_error = None
-                break
-            except APIError as e:
-                last_api_error = e
-                if has_yielded_chunk:
-                    raise
-                if await self._handle_api_error(e, keys):
-                    continue
-                raise
-        if last_api_error is not None:
-            raise last_api_error
+        async with aclosing(
+            self._query_stream(
+                payloads, func_tool,
+                request_max_retries=request_max_retries,
+                conversation_id=conversation_id,
+            )
+        ) as stream:
+            async for response in stream:
+                yield response
 
     async def get_models(self):
         try:
+            options = {}
+            if getattr(self, "chosen_api_key", None):
+                options["config"] = types.ListModelsConfig(
+                    http_options=types.HttpOptions(headers={"x-goog-api-key": self.chosen_api_key})
+                )
             models = await retry_provider_request(
                 "Gemini",
-                lambda: self.client.models.list(),
+                lambda: self.client.models.list(**options),
             )
             return [
                 m.name.replace("models/", "")
@@ -1295,8 +1258,9 @@ class ProviderGoogleGenAI(Provider):
                 and "generateContent" in m.supported_actions
                 and m.name
             ]
-        except APIError as e:
-            raise Exception(f"Failed to fetch Gemini model list: {e.message}")
+        except APIError:
+            logger.warning("Failed to fetch Gemini model list")
+            raise
 
     def get_current_key(self) -> str:
         return self.chosen_api_key
@@ -1306,7 +1270,8 @@ class ProviderGoogleGenAI(Provider):
 
     def set_key(self, key) -> None:
         self.chosen_api_key = key
-        self._init_client()
+        if key not in self.api_keys:
+            self.api_keys = [*self.api_keys, key]
 
     async def assemble_context(
         self,
@@ -1445,9 +1410,5 @@ class ProviderGoogleGenAI(Provider):
                 pass
             self.client = None
 
-        # Close all tracked httpx clients (stale + current).
-        for client in self._stale_http_clients:
-            await self._close_httpx_client(client)
-        self._stale_http_clients.clear()
         await self._close_httpx_client(self._http_client)
         self._http_client = None

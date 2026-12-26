@@ -1,5 +1,6 @@
 import base64
 import builtins
+import copy
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from PIL import Image as PILImage
 
 import astrbot.core.provider.sources.openai_source as openai_source_module
 import astrbot.core.provider.sources.request_retry as request_retry
-from astrbot.core.exceptions import EmptyModelOutputError
+from astrbot.core.exceptions import EmptyModelOutputError, ProviderContentBlockedError
 from astrbot.core.provider.entities import LLMResponse
 from astrbot.core.provider.sources.groq_source import ProviderGroq
 from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
@@ -213,7 +214,7 @@ async def test_get_models_retries_transient_request_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_text_chat_passes_request_max_retries_to_query():
+async def test_text_chat_spends_one_transport_attempt_per_outer_attempt():
     captured: dict[str, object] = {}
 
     provider = ProviderOpenAIOfficial.__new__(ProviderOpenAIOfficial)
@@ -232,11 +233,11 @@ async def test_text_chat_passes_request_max_retries_to_query():
 
     await provider.text_chat(prompt="hello", request_max_retries=2)
 
-    assert captured["request_max_retries"] == 2
+    assert captured["request_max_retries"] == 1
 
 
 @pytest.mark.asyncio
-async def test_handle_api_error_content_moderated_removes_images():
+async def test_handle_api_error_content_moderated_preserves_images():
     provider = _make_provider(
         {"image_moderation_error_patterns": ["file:content-moderated"]}
     )
@@ -257,27 +258,28 @@ async def test_handle_api_error_content_moderated_removes_images():
         }
         context_query = payloads["messages"]
 
-        success, *_rest = await provider._handle_api_error(
-            Exception("Content is moderated [WKE=file:content-moderated]"),
-            payloads=payloads,
-            context_query=context_query,
-            func_tool=None,
-            chosen_key="test-key",
-            available_api_keys=["test-key"],
-            retry_cnt=0,
-            max_retries=10,
-        )
+        original = copy.deepcopy(payloads)
+        with pytest.raises(ProviderContentBlockedError) as rejected:
+            await provider._handle_api_error(
+                Exception("Content is moderated [WKE=file:content-moderated]"),
+                payloads=payloads,
+                context_query=context_query,
+                func_tool=None,
+                chosen_key="test-key",
+                available_api_keys=["test-key"],
+                retry_cnt=0,
+                max_retries=10,
+            )
 
-        assert success is False
-        updated_context = payloads["messages"]
-        assert isinstance(updated_context, list)
-        assert updated_context[0]["content"] == [{"type": "text", "text": "hello"}]
+        assert rejected.value.__cause__ is not None
+        assert payloads == original
+        assert context_query == original["messages"]
     finally:
         await provider.terminate()
 
 
 @pytest.mark.asyncio
-async def test_handle_api_error_model_not_vlm_removes_images_and_retries_text_only():
+async def test_handle_api_error_model_not_vlm_preserves_input_and_raises():
     provider = _make_provider()
     try:
         payloads = {
@@ -296,21 +298,22 @@ async def test_handle_api_error_model_not_vlm_removes_images_and_retries_text_on
         }
         context_query = payloads["messages"]
 
-        success, *_rest = await provider._handle_api_error(
-            Exception("The model is not a VLM and cannot process images"),
-            payloads=payloads,
-            context_query=context_query,
-            func_tool=None,
-            chosen_key="test-key",
-            available_api_keys=["test-key"],
-            retry_cnt=0,
-            max_retries=10,
-        )
+        original = copy.deepcopy(payloads)
+        with pytest.raises(ProviderContentBlockedError) as rejected:
+            await provider._handle_api_error(
+                Exception("The model is not a VLM and cannot process images"),
+                payloads=payloads,
+                context_query=context_query,
+                func_tool=None,
+                chosen_key="test-key",
+                available_api_keys=["test-key"],
+                retry_cnt=0,
+                max_retries=10,
+            )
 
-        assert success is False
-        updated_context = payloads["messages"]
-        assert isinstance(updated_context, list)
-        assert updated_context[0]["content"] == [{"type": "text", "text": "hello"}]
+        assert rejected.value.__cause__ is not None
+        assert payloads == original
+        assert context_query == original["messages"]
     finally:
         await provider.terminate()
 
@@ -375,18 +378,22 @@ async def test_handle_api_error_content_moderated_with_unserializable_body():
             {"error": {"message": "blocked"}, "raw": object()},
         )
 
-        success, *_rest = await provider._handle_api_error(
-            err,
-            payloads=payloads,
-            context_query=context_query,
-            func_tool=None,
-            chosen_key="test-key",
-            available_api_keys=["test-key"],
-            retry_cnt=0,
-            max_retries=10,
-        )
-        assert success is False
-        assert payloads["messages"][0]["content"] == [{"type": "text", "text": "hello"}]
+        original = copy.deepcopy(payloads)
+        with pytest.raises(ProviderContentBlockedError) as rejected:
+            await provider._handle_api_error(
+                err,
+                payloads=payloads,
+                context_query=context_query,
+                func_tool=None,
+                chosen_key="test-key",
+                available_api_keys=["test-key"],
+                retry_cnt=0,
+                max_retries=10,
+            )
+
+        assert rejected.value.__cause__ is not None
+        assert payloads == original
+        assert context_query == original["messages"]
     finally:
         await provider.terminate()
 
@@ -514,18 +521,22 @@ async def test_handle_api_error_content_moderated_detects_structured_body():
             {"error": {"code": "content_moderated", "message": "blocked"}},
         )
 
-        success, *_rest = await provider._handle_api_error(
-            err,
-            payloads=payloads,
-            context_query=context_query,
-            func_tool=None,
-            chosen_key="test-key",
-            available_api_keys=["test-key"],
-            retry_cnt=0,
-            max_retries=10,
-        )
-        assert success is False
-        assert payloads["messages"][0]["content"] == [{"type": "text", "text": "hello"}]
+        original = copy.deepcopy(payloads)
+        with pytest.raises(ProviderContentBlockedError) as rejected:
+            await provider._handle_api_error(
+                err,
+                payloads=payloads,
+                context_query=context_query,
+                func_tool=None,
+                chosen_key="test-key",
+                available_api_keys=["test-key"],
+                retry_cnt=0,
+                max_retries=10,
+            )
+
+        assert rejected.value.__cause__ is not None
+        assert payloads == original
+        assert context_query == original["messages"]
     finally:
         await provider.terminate()
 
@@ -553,18 +564,22 @@ async def test_handle_api_error_content_moderated_supports_custom_patterns():
         context_query = payloads["messages"]
         err = Exception("upstream: blocked_by_policy_code_123")
 
-        success, *_rest = await provider._handle_api_error(
-            err,
-            payloads=payloads,
-            context_query=context_query,
-            func_tool=None,
-            chosen_key="test-key",
-            available_api_keys=["test-key"],
-            retry_cnt=0,
-            max_retries=10,
-        )
-        assert success is False
-        assert payloads["messages"][0]["content"] == [{"type": "text", "text": "hello"}]
+        original = copy.deepcopy(payloads)
+        with pytest.raises(ProviderContentBlockedError) as rejected:
+            await provider._handle_api_error(
+                err,
+                payloads=payloads,
+                context_query=context_query,
+                func_tool=None,
+                chosen_key="test-key",
+                available_api_keys=["test-key"],
+                retry_cnt=0,
+                max_retries=10,
+            )
+
+        assert rejected.value.__cause__ is not None
+        assert payloads == original
+        assert context_query == original["messages"]
     finally:
         await provider.terminate()
 
@@ -590,7 +605,7 @@ async def test_handle_api_error_content_moderated_without_patterns_raises():
         context_query = payloads["messages"]
         err = Exception("Content is moderated [WKE=file:content-moderated]")
 
-        with pytest.raises(Exception, match="content-moderated"):
+        with pytest.raises(ProviderContentBlockedError):
             await provider._handle_api_error(
                 err,
                 payloads=payloads,
@@ -641,7 +656,7 @@ async def test_handle_api_error_unknown_image_error_raises():
 
 
 @pytest.mark.asyncio
-async def test_handle_api_error_invalid_attachment_removes_images_and_retries_text_only():
+async def test_handle_api_error_invalid_attachment_preserves_input_and_raises():
     provider = _make_provider()
     try:
         payloads = {
@@ -669,19 +684,22 @@ async def test_handle_api_error_invalid_attachment_removes_images_and_retries_te
             },
         )
 
-        success, *_rest = await provider._handle_api_error(
-            err,
-            payloads=payloads,
-            context_query=context_query,
-            func_tool=None,
-            chosen_key="test-key",
-            available_api_keys=["test-key"],
-            retry_cnt=0,
-            max_retries=10,
-        )
+        original = copy.deepcopy(payloads)
+        with pytest.raises(ProviderContentBlockedError) as rejected:
+            await provider._handle_api_error(
+                err,
+                payloads=payloads,
+                context_query=context_query,
+                func_tool=None,
+                chosen_key="test-key",
+                available_api_keys=["test-key"],
+                retry_cnt=0,
+                max_retries=10,
+            )
 
-        assert success is False
-        assert payloads["messages"][0]["content"] == [{"type": "text", "text": "hello"}]
+        assert rejected.value.__cause__ is not None
+        assert payloads == original
+        assert context_query == original["messages"]
     finally:
         await provider.terminate()
 

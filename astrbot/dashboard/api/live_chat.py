@@ -21,10 +21,17 @@ async def _run_live_chat_ws(
     *,
     force_ct: str | None,
 ) -> None:
-    await websocket.accept()
     service = get_service(websocket)
+    protocols = websocket.scope.get("subprotocols", ())
+    protocol = "astrbot" if "astrbot" in protocols else None
+    token = next(
+        (p.removeprefix("bearer.") for p in protocols if p.startswith("bearer.")),
+        None,
+    )
+    # Accept old clients during the dashboard upgrade, never echo credentials.
     await service.run_websocket_session(
-        token=websocket.query_params.get("token"),
+        token=token or websocket.query_params.get("token"),
+        accept=lambda: websocket.accept(subprotocol=protocol),
         force_ct=force_ct,
         receive_json=websocket.receive_json,
         send_json=websocket.send_json,

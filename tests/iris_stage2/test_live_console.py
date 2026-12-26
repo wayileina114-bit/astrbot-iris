@@ -61,6 +61,7 @@ PHOTO = "page/desk/media"
 MRI = "page/mri/snapshot"
 LIFE = "page/life/overview"
 SETTINGS = "page/settings"
+REFRESH = '.nso-tool-btn[aria-label="刷新"]'
 
 
 @pytest_asyncio.fixture
@@ -87,16 +88,14 @@ async def host():
                 if url.netloc == "companion.local" and url.scheme == "http":
                     if url.path == "/host":
                         return await route.fulfill(content_type="text/html", body=HOST)
-                    if url.path == "/bridge.js":
+                    if url.path == "/api/plugin/page/bridge-sdk.js":
                         return await route.fulfill(
                             path=CORE / "astrbot/dashboard/plugin_page_bridge.js"
                         )
                     path = (VIEWS / unquote(url.path.lstrip("/"))).resolve()
                     if path.is_relative_to(VIEWS) and path.is_file():
                         if path.name == "index.html":
-                            html = path.read_text(encoding="utf-8").replace(
-                                "</head>", '<script src="/bridge.js"></script></head>'
-                            )
+                            html = path.read_text(encoding="utf-8")
                             return await route.fulfill(
                                 content_type="text/html", body=html
                             )
@@ -129,15 +128,53 @@ async def open_console(host, screen="overview", replies=None, hold=(), routes=Fa
     await host.wait_for_function("calls.length>0")
     frame = host.frames[1]
     if not routes:
-        await frame.wait_for_function("document.documentElement.dataset.activeScreen")
+        await wait_for_instrument(frame, screen)
     return frame
 
 
 async def go(frame, screen):
     await frame.evaluate("name=>location.hash=name", screen)
-    await frame.wait_for_function(
-        "name=>document.documentElement.dataset.activeScreen===name", arg=screen
+    await wait_for_instrument(frame, screen)
+
+
+async def wait_for_instrument(frame, screen):
+    screen = {"record-management": "memory", "qzone-review": "qzone"}.get(
+        screen, screen
     )
+    instrument = {
+        "overview": "home",
+        "subconscious-mri": "mri",
+        "shared-desk": "desk",
+        "diaries": "codex",
+        "thoughts": "codex",
+        "life": "codex",
+    }.get(screen, "rack")
+    await frame.wait_for_function(
+        "name => document.body.dataset.instrument === name", arg=instrument
+    )
+    await frame.locator(
+        {
+            "home": ".ps-root",
+            "mri": ".mri-canvas",
+            "desk": ".dk-shell",
+            "rack": ".rk-shell",
+            "codex": ".nso-stage > *",
+        }[instrument]
+    ).first.wait_for()
+    await frame.evaluate(
+        "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    )
+    await frame.wait_for_function(
+        "!document.querySelector('.nso-view-enter-active, .nso-view-leave-active, .rk-swap-leave-active')"
+    )
+
+
+async def open_draft(frame):
+    draft = frame.locator(".dk-stationery-input")
+    if not await draft.count():
+        await frame.locator(".dk-compose-trigger").click()
+    await draft.wait_for()
+    return draft
 
 
 def photo(i):
@@ -158,13 +195,13 @@ async def test_active_service_and_local_settings_failure(host, width):
     """#59 The global connection cannot override a local failure, including mobile."""
     await host.set_viewport_size({"width": width, "height": 800})
     frame = await open_console(host, "memory")
-    connection = frame.locator("#connection")
-    status = frame.locator("#memory-settings-slot .settings-notice")
+    connection = frame.locator(".nso-led")
+    status = frame.locator(".st-status")
     await expect(status).to_contain_text("无法读取配置")
     await expect(status).to_be_visible()
-    await expect(connection).to_have_text("服务已连接")
+    await expect(connection).to_have_attribute("title", "系统在线")
     await expect(connection).to_be_visible()
-    assert "已同步最新" not in await frame.locator("#notice").inner_text()
+    assert "已同步最新" not in await frame.locator(".st-form").inner_text()
     await host.evaluate(
         """() => {
           replies['page/settings'] = {
@@ -175,17 +212,17 @@ async def test_active_service_and_local_settings_failure(host, width):
           };
         }"""
     )
-    await frame.locator("#memory-settings-slot .settings-reload").click()
-    await expect(status).to_contain_text("已读取当前配置")
+    await frame.locator(".st-toolbar-btns button:first-child").click()
+    await expect(status).to_contain_text("已同步当前生效配置")
     await expect(status).to_have_attribute("data-state", "ready")
-    await expect(connection).to_have_text("服务已连接")
-    # Success -> failure transition: failing reload must show local error while #connection stays active.
+    await expect(connection).to_have_attribute("title", "系统在线")
+    # Success -> failure transition: failing reload must show local error while .nso-led stays active.
     await host.evaluate("delete replies['page/settings']")
-    await frame.locator("#memory-settings-slot .settings-reload").click()
+    await frame.locator(".st-toolbar-btns button:first-child").click()
     await expect(status).to_contain_text("无法读取配置")
     await expect(status).to_have_attribute("data-state", "error")
     await expect(status).to_be_visible()
-    await expect(connection).to_have_text("服务已连接")
+    await expect(connection).to_have_attribute("title", "系统在线")
     await expect(connection).to_be_visible()
 
 
@@ -208,8 +245,10 @@ async def test_late_settings_response_from_non_current_route_does_not_overwrite(
           fields: [{path: 'capability_activation.drawing', label: 'DRAWING-CURRENT-FIELD', type: 'bool', value: true}]
         })"""
     )
-    drawing_slot = frame.locator("#drawing")
-    await expect(drawing_slot.locator(".settings-notice")).to_contain_text("已读取当前配置")
+    drawing_slot = frame.locator(".st-form")
+    await expect(drawing_slot.locator(".st-status")).to_contain_text(
+        "已同步当前生效配置"
+    )
     await expect(drawing_slot).to_contain_text("DRAWING-CURRENT-FIELD")
 
     # Now resolve the stale non-current (#memory) settings response with failure.
@@ -217,22 +256,20 @@ async def test_late_settings_response_from_non_current_route_does_not_overwrite(
     await frame.evaluate(
         "()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))"
     )
-    assert await frame.evaluate("document.documentElement.dataset.activeScreen") == "drawing"
-    await expect(drawing_slot.locator(".settings-notice")).to_contain_text("已读取当前配置")
+    assert await frame.evaluate("location.hash.slice(1)") == "drawing"
+    await expect(drawing_slot.locator(".st-status")).to_contain_text(
+        "已同步当前生效配置"
+    )
     await expect(drawing_slot).to_contain_text("DRAWING-CURRENT-FIELD")
-    await expect(frame.locator("#connection")).to_have_text("服务已连接")
+    await expect(frame.locator(".nso-led")).to_have_attribute("title", "系统在线")
 
     # Navigate back to #memory -> its own panel reflects the failure, then test late success from #qzone.
-    await go(frame, "memory")
-    await expect(frame.locator("#memory-settings-slot .settings-notice")).to_contain_text(
-        "无法读取配置"
-    )
+    await expect(frame.locator(".nso-toast")).to_have_count(0)
     await go(frame, "qzone")
     await host.wait_for_function("pending.length === 3")
     assert await host.evaluate("pending[2].params.section") == "qzone"
 
     await go(frame, "memory")
-    await frame.locator("#memory-settings-slot .settings-reload").click()
     await host.wait_for_function("pending.length === 4")
     assert await host.evaluate("pending[3].params.section") == "memory"
     await host.evaluate(
@@ -250,9 +287,11 @@ async def test_late_settings_response_from_non_current_route_does_not_overwrite(
     await frame.evaluate(
         "()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))"
     )
-    memory_slot = frame.locator("#memory-settings-slot")
-    assert await frame.evaluate("document.documentElement.dataset.activeScreen") == "memory"
-    await expect(memory_slot.locator(".settings-notice")).to_contain_text("已读取当前配置")
+    memory_slot = frame.locator(".st-form")
+    assert await frame.evaluate("location.hash.slice(1)") == "memory"
+    await expect(memory_slot.locator(".st-status")).to_contain_text(
+        "已同步当前生效配置"
+    )
     await expect(memory_slot).to_contain_text("MEMORY-CURRENT-FIELD")
     assert "LATE-QZONE-FIELD" not in await memory_slot.text_content()
 
@@ -261,31 +300,32 @@ async def test_late_settings_response_from_non_current_route_does_not_overwrite(
 async def test_missing_data_is_not_a_measurement(host):
     """#58, #75 A missing field and a zero are not the same value."""
     frame = await open_console(host)
-    await expect(frame.locator("#memory-count")).to_have_text("—")
-    await expect(frame.locator("#overview-stale-pill")).to_be_visible()
+    await expect(frame.locator(".ps-memory span")).to_have_text("—")
+    await expect(frame.locator(".ps-stale-dot")).to_be_visible()
     await host.evaluate(
         "replies['page/status'].records={entries:{memory:{available:0}}}"
     )
-    await frame.locator("#refresh").click()
-    await expect(frame.locator("#memory-count")).to_have_text("0")
+    await frame.locator(REFRESH).click()
+    await expect(frame.locator(".ps-memory span")).to_have_text("0")
     await go(frame, "life")
-    rhythm = frame.locator("#life-rhythm")
+    rhythm = frame.locator(".lf-side")
     await expect(rhythm).to_contain_text("待确认")
-    assert "已关闭" not in await rhythm.inner_text()
-    assert "0 条" not in await rhythm.inner_text()
+    await expect(rhythm).not_to_contain_text("已暂停")
+    await expect(rhythm).not_to_contain_text("今日 0 条")
     await host.evaluate("""() => Object.assign(replies["page/life/overview"],
           {schedule:{enabled:false},today_count:0})""")
-    await frame.locator("#life-refresh").click()
-    await expect(rhythm).to_contain_text("自主唤醒已关闭")
+    await frame.locator(REFRESH).click()
+    await expect(rhythm).to_contain_text("已暂停")
     await expect(rhythm).to_contain_text("今日 0 条")
     await go(frame, "subconscious-mri")
-    await expect(frame.locator(".mri-data-time")).to_contain_text("未提供")
-    await expect(frame.locator(".stat-stars strong")).to_have_text("—")
+    await expect(frame.locator(".mri-time")).to_contain_text("未提供")
+    await expect(frame.locator(".mri-active")).to_have_text("—")
     await go(frame, "shared-desk")
-    await expect(frame.locator(".desk-inbox-pill")).to_contain_text("待同步")
+    await expect(frame.locator(".dk-inbox")).to_contain_text("待同步")
     await host.evaluate("replies['page/mri/snapshot'].stats={active_nodes:0}")
     await go(frame, "subconscious-mri")
-    await expect(frame.locator(".stat-stars strong")).to_have_text("0")
+    await frame.locator(REFRESH).click()
+    await expect(frame.locator(".mri-active")).to_have_text("0")
 
 
 @pytest.mark.asyncio
@@ -293,9 +333,9 @@ async def test_account_switch_clears_private_draft_and_late_images(host):
     """#07, #97 The next account sees its own photo even with reused identifiers."""
     card = {"ok": True, "owner_scope": "reused", "items": [photo(1)]}
     frame = await open_console(host, "shared-desk", {DESK: card}, [PHOTO])
-    draft = frame.locator(".desk-note-input")
+    draft = await open_draft(frame)
     await draft.fill("OLD-SCOPE-DRAFT")
-    await frame.locator(".desk-polaroid").scroll_into_view_if_needed()
+    await frame.locator(".dk-card.mat-photo").scroll_into_view_if_needed()
     await host.wait_for_function("pending.length===1")
     await host.evaluate(
         """pixel=>{
@@ -306,9 +346,8 @@ async def test_account_switch_clears_private_draft_and_late_images(host):
     }""",
         PIXEL,
     )
-    await expect(frame.locator(".desk-polaroid")).to_have_count(0)
-    await frame.get_by_role("button", name="刷新书桌").click()
-    current = frame.locator('.desk-polaroid img[alt="NEW-ACCOUNT"]')
+    await expect(frame.locator(".dk-stationery-input")).to_have_count(0)
+    current = frame.locator('.dk-card-img[alt="NEW-ACCOUNT"]')
     await current.wait_for()
     await current.evaluate("img=>img.decode()")
     await host.evaluate(
@@ -317,12 +356,13 @@ async def test_account_switch_clears_private_draft_and_late_images(host):
     await frame.evaluate(
         "()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))"
     )
+    draft = await open_draft(frame)
     await expect(draft).to_have_value("")
     assert "OLD-SCOPE-DRAFT" not in await frame.evaluate(
         "JSON.stringify(sessionStorage)"
     )
     await expect(current).to_have_attribute("src", PIXEL)
-    assert "PHOTO-1" not in await frame.locator("#shared-desk").text_content()
+    assert "PHOTO-1" not in await frame.locator(".dk-shell").text_content()
 
 
 @pytest.mark.asyncio
@@ -332,31 +372,32 @@ async def test_reentry_never_commits_a_previous_read(host):
     await host.wait_for_function("pending.length===1")
     await go(frame, "memory")
     await go(frame, "shared-desk")
+    await frame.locator(".nso-tool-btn[aria-label=刷新]").click()
     await host.wait_for_function("pending.length===2")
     await host.evaluate("""()=>{
       const note=text=>({ok:true,items:[{id:"same",kind:"note",payload:{text}}]});
       answer(pending[1].requestId,note("NEW-READ"));
       answer(pending[0].requestId,note("STALE-READ"));
     }""")
-    await expect(frame.locator(".note-card-body")).to_have_text("NEW-READ")
+    await expect(frame.locator(".dk-card-body")).to_have_text("NEW-READ")
     await frame.evaluate(
         "()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))"
     )
-    assert "STALE-READ" not in await frame.locator("#shared-desk").text_content()
+    assert "STALE-READ" not in await frame.locator(".dk-shell").text_content()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "operation,button", [("drop", "留下便签"), ("cat-reply", "摇一摇叫猫猫来看")]
+    "operation,button", [("drop", "放到书桌"), ("cat-reply", "请猫猫回信")]
 )
 async def test_pinned_capacity_conflict_preserves_draft(host, operation, button):
     """#56 Observe the real bridge's structured 409 and count requests outside the iframe."""
     frame = await open_console(host, "shared-desk")
     await host.evaluate("path => {writeProbe=path}", "page/desk/" + operation)
-    draft = frame.locator(".desk-note-input")
+    draft = await open_draft(frame)
     await draft.fill("KEEP MY UNSENT TEXT")
     await frame.get_by_role("button", name=button, exact=True).click()
-    await expect(frame.locator(".drop-status")).to_contain_text(
+    await expect(frame.locator(".nso-toast")).to_contain_text(
         "书桌已满，取消一张卡片的置顶后再试"
     )
     await expect(draft).to_have_value("KEEP MY UNSENT TEXT")
@@ -369,56 +410,71 @@ async def test_keyboard_routes_and_legacy_hashes(host, width):
     """#58, #60 Actual hash navigation and keyboard activation of the last tab."""
     await host.set_viewport_size({"width": width, "height": 810})
     frame = await open_console(host)
-    nav = frame.locator(".workspace-nav a")
-    links = await nav.evaluate_all("list=>list.map(a=>a.hash.slice(1))")
-    assert len(links) == 12
-    aliases = {"record-management": "memory", "qzone-review": "qzone"}
-    for name in [*links[1:], *aliases, links[0]]:
-        active = aliases.get(name, name)
-        await frame.evaluate("value=>location.hash=value", name)
-        await frame.wait_for_function(
-            "id=>document.documentElement.dataset.activeScreen===id", arg=active
+    nav = frame.locator(".nso-nav-btn")
+    await expect(nav).to_have_count(5)
+    rack = {
+        "memory": "记忆与维护",
+        "meme-library": "表情图库",
+        "qzone": "QQ 空间",
+        "drawing": "绘图节点",
+        "media": "视频与语音",
+        "groups": "群聊与工具",
+        "routing": "模型分工",
+    }
+    tabs = {"life": "自主生活", "diaries": "日记", "thoughts": "独白"}
+    aliases = {
+        "record-management": ("memory", "记录修订与索引"),
+        "qzone-review": ("qzone", "草稿审校"),
+    }
+    for name in ["shared-desk", "subconscious-mri", *tabs, *rack, *aliases, "overview"]:
+        await go(frame, name)
+        await expect(frame.locator('.nso-nav-btn[aria-current="page"]')).to_have_count(
+            1
         )
-        await expect(
-            frame.locator('.workspace-nav a[aria-current="page"]')
-        ).to_have_attribute("href", "#" + active)
-        await frame.evaluate(
-            "()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))"
-        )
+        target = aliases[name][0] if name in aliases else name
+        if target in rack:
+            await expect(
+                frame.locator('.rk-item[aria-current="page"] .rk-item-label')
+            ).to_have_text(rack[target])
+        if name in tabs:
+            await expect(
+                frame.locator('.cdx-tabs [aria-selected="true"]')
+            ).to_have_text(tabs[name])
+        if name in aliases:
+            await expect(frame.locator('.st-tabs [aria-selected="true"]')).to_have_text(
+                aliases[name][1]
+            )
         check = await frame.evaluate("""()=>{
-          const h=document.querySelector('#page-heading').getBoundingClientRect();
-          const n=document.querySelector('.workspace-nav').getBoundingClientRect();
-          const focus=document.activeElement;
-          return [focus.id,h.top,h.bottom,innerHeight,
+          const h=document.querySelector('.nso-stage').getBoundingClientRect();
+          const n=document.querySelector('.nso-nav').getBoundingClientRect();
+          return [h.top,h.bottom,innerHeight,
             Math.min(h.right,n.right)>Math.max(h.left,n.left)+1 &&
               Math.min(h.bottom,n.bottom)>Math.max(h.top,n.top)+1,
             document.documentElement.scrollWidth-innerWidth]
         }""")
-        assert check[0] in {
-            "workspace-content",
-            "tab-memory-maintenance",
-            "tab-qzone-drafts",
-        }, (name, check)
         assert (
-            -0.5 <= check[1] < check[2] < check[3] and not check[4] and check[5] == 0
+            -0.5 <= check[0] < check[1] <= check[2] + 0.5
+            and not check[3]
+            and check[4] == 0
         ), (name, check)
-        if name in aliases:
-            await expect(frame.locator("#" + name)).to_be_visible()
     await nav.first.focus()
-    for _ in links[1:]:
+    for _ in range(4):
         await host.keyboard.press("Tab")
     await expect(nav.last).to_be_focused()
     await host.keyboard.press("Enter")
-    await expect(frame.locator("#groups .settings-notice")).to_contain_text(
-        "无法读取配置"
-    )
-    await expect(frame.locator("#workspace-content")).to_be_focused()
-    await host.keyboard.press("Shift+Tab")
-    await expect(nav.last).to_be_focused()
+    await wait_for_instrument(frame, "qzone")
+    await expect(nav.last).to_have_attribute("aria-current", "page")
+    group = frame.locator(".rk-item").filter(has_text="群聊与工具")
+    await group.focus()
+    await host.keyboard.press("Enter")
+    await expect(group).to_have_attribute("aria-current", "page")
+    await wait_for_instrument(frame, "groups")
+    await expect(frame.locator(".st-wrap")).to_contain_text("无法读取配置")
+    await expect(group).to_be_focused()
+    await go(frame, "overview")
     await frame.evaluate("history.back()")
-    await expect(frame.locator("html")).to_have_attribute(
-        "data-active-screen", "overview"
-    )
+    await wait_for_instrument(frame, "groups")
+    await expect(group).to_have_attribute("aria-current", "page")
 
 
 @pytest.mark.asyncio
@@ -443,9 +499,14 @@ async def test_hostile_text_long_reader_and_broken_image(host):
                 "payload": {"url": "javascript:alert(1)", "text": marker},
             },
             {
-                "id": "url",
+                "id": "overlong",
                 "kind": "link",
                 "payload": {"url": "https://invalid.test/" + "a" * 3000},
+            },
+            {
+                "id": "url",
+                "kind": "link",
+                "payload": {"url": "https://invalid.test/" + "a" * 1800},
             },
             photo(3),
         ],
@@ -458,14 +519,15 @@ async def test_hostile_text_long_reader_and_broken_image(host):
     await host.evaluate("send({kind:'context',context:{isDark:true}})")
     await expect(frame.locator("html")).to_have_attribute("data-theme", "dark")
     await frame.locator('[data-item-id="3"]').scroll_into_view_if_needed()
-    await expect(frame.locator('[data-item-id="3"] .polaroid-photo')).to_have_text(
+    await expect(frame.locator('[data-item-id="3"] .dk-img-skeleton')).to_have_text(
         "照片暂时无法显示"
     )
     assert not await frame.locator("#unsafe").count()
     assert not await frame.locator('[data-item-id="bad"] a').count()
+    assert not await frame.locator('[data-item-id="overlong"] a').count()
     link = frame.locator('[data-item-id="url"] a')
     assert "noopener" in await link.get_attribute("rel")
-    draft = frame.locator(".desk-note-input")
+    draft = await open_draft(frame)
     await draft.focus()
     await frame.evaluate(
         """text=>{
@@ -477,18 +539,21 @@ async def test_hostile_text_long_reader_and_broken_image(host):
         marker,
     )
     await expect(draft).to_have_value(marker)
-    button = frame.locator('[data-item-id="note"] .desk-reader-trigger')
+    await host.keyboard.press("Escape")
+    button = frame.locator('[data-item-id="note"] .dk-read-btn')
     await button.focus()
     await host.keyboard.press("Enter")
-    await expect(frame.locator(".desk-reader-copy")).to_have_text(body)
-    assert await frame.evaluate("document.documentElement.dataset.irisQuality") == "eco"
+    await expect(frame.locator(".dk-modal-text")).to_have_text(body)
+    assert await frame.evaluate(
+        "matchMedia('(prefers-reduced-motion: reduce)').matches"
+    )
     for dark in [False, True]:
         await host.evaluate("isDark=>send({kind:'context',context:{isDark}})", dark)
         await expect(frame.locator("html")).to_have_attribute(
             "data-theme", "dark" if dark else "light"
         )
         assert await frame.evaluate("document.documentElement.scrollWidth<=innerWidth")
-        assert await frame.locator(".desk-reader-body").evaluate("""node=>{
+        assert await frame.locator(".dk-modal-body").evaluate("""node=>{
           node.scrollTop=node.scrollHeight;
           return node.scrollHeight>node.clientHeight && node.scrollTop>0 &&
             node.scrollWidth<=node.clientWidth+1;
@@ -498,10 +563,10 @@ async def test_hostile_text_long_reader_and_broken_image(host):
             a=>a.playState==='running' && a.effect.getTiming().iterations===Infinity)""")
     await host.keyboard.press("Escape")
     await expect(button).to_be_focused()
-    await frame.locator('[data-item-id="3"] .desk-reader-trigger').press("Enter")
-    await expect(frame.locator(".desk-reader-photo")).to_contain_text("暂时无法显示")
+    await frame.locator('[data-item-id="3"] .dk-read-btn').press("Enter")
+    await expect(frame.locator(".dk-modal-body")).to_contain_text("暂时无法显示")
     await host.keyboard.press("Escape")
-    await expect(frame.locator(".desk-reader-body img")).to_have_count(0)
+    await expect(frame.locator(".dk-modal-body img")).to_have_count(0)
 
 
 @pytest.mark.asyncio
@@ -511,16 +576,16 @@ async def test_200_cards_30_returns_no_hidden_work(host):
       window.measured={frames:0,paints:0,loads:0};
       const request=window.requestAnimationFrame.bind(window);
       window.requestAnimationFrame=cb=>request(time=>{
-        if(cb.name==='draw') measured.frames++;
+        if (document.querySelector('.mri-canvas')) measured.frames++;
         return cb(time);
       });
-      const clear=CanvasRenderingContext2D.prototype.clearRect;
-      CanvasRenderingContext2D.prototype.clearRect=function(...args){
-        if(this.canvas.classList?.contains('constellation-canvas')) measured.paints++;
+      const clear=CanvasRenderingContext2D.prototype.fillRect;
+      CanvasRenderingContext2D.prototype.fillRect=function(...args){
+        if(this.canvas.classList?.contains('mri-canvas')) measured.paints++;
         return clear.apply(this,args);
       };
       document.addEventListener('load',ev=>{
-        if(ev.target instanceof HTMLImageElement && ev.target.closest('#shared-desk') &&
+        if(ev.target instanceof HTMLImageElement && ev.target.closest('.dk-shell') &&
            ev.target.src.startsWith('data:image/')) {
           ev.target.decode().then(()=>{ measured.loads++ });
         }
@@ -530,6 +595,7 @@ async def test_200_cards_30_returns_no_hidden_work(host):
         "ok": True,
         "items": [photo(i) for i in range(1, 201)],
         "limits": {"stage_limit": 4},
+        "draft_scope": "test-account",
         "unread_inbox": 9,
     }
     graph = {
@@ -542,25 +608,26 @@ async def test_200_cards_30_returns_no_hidden_work(host):
     frame = await open_console(
         host, "shared-desk", {DESK: cards, PHOTO: {"image": PIXEL}, MRI: graph}
     )
-    await frame.locator(".desk-stage").scroll_into_view_if_needed()
+    await frame.locator(".dk-stage-inner").scroll_into_view_if_needed()
     await frame.wait_for_function("measured.loads===4")
-    await expect(frame.locator(".desk-polaroid")).to_have_count(4)
-    await frame.locator(".desk-drawer-summary").click()
-    await expect(frame.locator(".desk-drawer-row")).to_have_count(196)
-    await expect(frame.locator(".desk-drawer img")).to_have_count(0)
-    await frame.locator(".desk-drawer-row").last.scroll_into_view_if_needed()
+    await expect(frame.locator(".dk-card")).to_have_count(4)
+    await frame.locator(".dk-overflow summary").click()
+    await expect(frame.locator(".dk-overflow button")).to_have_count(196)
+    await expect(frame.locator(".dk-overflow img")).to_have_count(0)
+    await frame.locator(".dk-overflow button").last.scroll_into_view_if_needed()
     media = await host.evaluate(
         "calls.filter(q=>q.endpoint==='page/desk/media').map(q=>q.params.sha256)"
     )
     assert sorted(media) == [f"{i:064x}" for i in range(197, 201)]
-    await frame.locator(".desk-drawer-summary").click()
+    await frame.locator(".dk-overflow summary").click()
     cdp = await host.context.new_cdp_session(host)
     await cdp.send("Performance.enable")
     counts = []
     for n in range(30):
         await go(frame, "subconscious-mri")
-        await frame.locator(".constellation-canvas").scroll_into_view_if_needed()
-        await expect(frame.locator(".mri-node-list-btn")).to_contain_text("REACHABLE")
+        await frame.locator(".mri-canvas").scroll_into_view_if_needed()
+        await frame.locator(".mri-stat-btn").click()
+        await expect(frame.locator(".mri-index-item")).to_contain_text("REACHABLE")
         await frame.wait_for_function("measured.paints>0")
         if n == 0:
             await host.wait_for_timeout(350)
@@ -569,7 +636,7 @@ async def test_200_cards_30_returns_no_hidden_work(host):
             assert await frame.evaluate("measured") == idle
         await go(frame, "shared-desk")
         await frame.wait_for_function(
-            "!document.querySelector('.desk-header button[aria-busy=true]')"
+            "count => measured.loads === count", arg=(n + 2) * 4
         )
         hidden = await frame.evaluate("measured")
         await frame.evaluate(
@@ -596,12 +663,12 @@ async def test_200_cards_30_returns_no_hidden_work(host):
         counts[0]["jsHeapUsedSize"] * 2.0,
         counts[0]["jsHeapUsedSize"] + 16 * 1024 * 1024,
     ), counts
-    assert await frame.evaluate("measured.loads") == 4
+    assert await frame.evaluate("measured.loads") == 4 * 31
     assert (
         await host.evaluate("calls.filter(q=>q.endpoint==='page/desk/media').length")
         == 4
     )
-    await expect(frame.locator(".desk-inbox-pill")).to_contain_text("9 条")
+    await expect(frame.locator(".dk-inbox")).to_contain_text("9 条")
     assert (
         await host.evaluate("calls.filter(q=>q.endpoint==='page/mri/snapshot').length")
         >= 30
@@ -625,27 +692,26 @@ async def test_service_cutoffs_after_valid_read(host):
             },
         },
     )
-    await expect(frame.locator("#overview-posture-title")).to_contain_text("画画")
+    await expect(frame.locator(".ps-posture")).to_contain_text("画画")
+    await host.evaluate("delete replies['page/desk/state']")
+    await frame.locator(REFRESH).click()
+    await expect(frame.locator(".ps-stale-dot")).to_contain_text("上次同步")
+    await expect(frame.locator(".ps-posture")).not_to_contain_text("画画")
+    await expect(frame.locator("body")).to_contain_text("书桌摘要读取失败")
     await go(frame, "life")
-    await expect(frame.locator("#life-activity")).to_contain_text("散步")
+    await expect(frame.locator(".lf-activity")).to_contain_text("散步")
+    await host.evaluate("delete replies['page/life/overview']")
+    await frame.locator(REFRESH).click()
+    await expect(frame.locator(".lf-stale")).to_contain_text("上次读取")
+    await expect(frame.locator(".lf-activity")).to_contain_text("散步")
     await go(frame, "subconscious-mri")
-    await expect(frame.locator(".mri-data-time")).to_contain_text("星图生成")
-    await expect(frame.locator(".mri-live-badge")).to_have_attribute(
-        "data-live", "true"
-    )
-    await host.evaluate(
-        """keys=>keys.forEach(k=>delete replies[k])""", [MRI, LIFE, DESK]
-    )
-    await go(frame, "life")
-    await expect(frame.locator("#life-notice")).to_contain_text("上次读取")
-    await go(frame, "subconscious-mri")
-    await expect(frame.locator(".mri-live-badge")).to_have_attribute(
-        "data-live", "false"
-    )
-    await expect(frame.locator(".mri-live-badge")).to_contain_text("未更新")
-    await go(frame, "overview")
-    await expect(frame.locator("#overview-stale-pill")).to_contain_text("上次同步")
-    await expect(frame.locator("#notice")).to_contain_text("部分状态同步失败")
+    badge = frame.locator(".mri-stat-chip[data-live]")
+    await expect(badge).to_have_attribute("data-live", "true")
+    await expect(badge).to_contain_text("快照")
+    await host.evaluate("delete replies['page/mri/snapshot']")
+    await frame.locator(REFRESH).click()
+    await expect(badge).to_have_attribute("data-live", "false")
+    await expect(badge).to_contain_text("未更新")
 
 
 @pytest.mark.asyncio
@@ -660,17 +726,37 @@ async def test_routing_snapshot_freshness_and_auth(host):
     frame = await open_console(
         host, replies={"page/model-routes": response}, routes=True
     )
-    status = frame.locator("#status")
-    await expect(status).to_have_attribute("data-state", "ready")
-    await expect(frame.locator("#defaults")).to_contain_text("FIRST-ACCOUNT")
+    body = frame.locator("body")
+    await expect(body).to_contain_text("FIRST-ACCOUNT")
     await host.evaluate("delete replies['page/model-routes']")
-    await frame.locator("#refresh").click()
-    await expect(status).to_have_attribute("data-state", "error")
+    await frame.locator(".pb-refresh").click()
+    status = frame.locator(".pb-err.is-stale")
     await expect(status).to_contain_text("上次读取")
     await expect(status).to_contain_text("模型配置")
+    await expect(body).to_contain_text("FIRST-ACCOUNT")
+    await host.evaluate("hold=['page/model-routes']")
+    await frame.locator(".pb-refresh").click()
+    await host.wait_for_function("pending.length===1")
     await host.evaluate("send({kind:'session_reset'})")
-    await expect(frame.locator("#defaults")).not_to_contain_text("FIRST-ACCOUNT")
-    await expect(status).to_contain_text("重新读取")
+    await expect(frame.locator(".rtp-error-banner[role=alert]")).to_contain_text(
+        "重新读取"
+    )
+    await expect(body).not_to_contain_text("FIRST-ACCOUNT")
+    await host.evaluate(
+        """old=>{
+        hold=[];
+        replies['page/model-routes']={...old,defaults:[{task:"摘要",model:"NEXT-ACCOUNT"}]};
+        send({kind:'context',context:{username:'b'}});
+    }""",
+        response,
+    )
+    await expect(body).to_contain_text("NEXT-ACCOUNT")
+    await host.evaluate("old=>answer(pending[0].requestId,old)", response)
+    await frame.evaluate(
+        "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    )
+    await expect(body).not_to_contain_text("FIRST-ACCOUNT")
+    await expect(body).to_contain_text("NEXT-ACCOUNT")
 
 
 @pytest.mark.asyncio
@@ -690,13 +776,14 @@ async def test_old_life_read_and_old_graph_cannot_return_on_new_identity(host):
             DESK: {"ok": True, "presence": {"status": "live", "activity_kind": secret}},
         },
     )
-    await expect(frame.locator("#overview-posture-title")).to_contain_text(secret)
+    await expect(frame.locator(".ps-posture")).to_contain_text(secret)
     await go(frame, "subconscious-mri")
-    await expect(frame.locator(".mri-node-list-btn")).to_contain_text(secret)
+    await frame.locator(".mri-stat-btn").click()
+    await expect(frame.locator(".mri-index-item")).to_contain_text(secret)
     await go(frame, "life")
-    await expect(frame.locator("#life-activity")).to_contain_text(secret)
+    await expect(frame.locator(".lf-activity")).to_contain_text(secret)
     await host.evaluate("hold=['page/life/overview']")
-    await frame.locator("#life-refresh").click()
+    await frame.locator(REFRESH).click()
     await host.wait_for_function("pending.length===1")
     await go(frame, "shared-desk")
     await host.evaluate("""()=>{
@@ -715,9 +802,10 @@ async def test_old_life_read_and_old_graph_cannot_return_on_new_identity(host):
       replies['page/mri/snapshot']={ok:true,nodes:[{id:'memory',label:'NEW-GRAPH',color:'#A69AF4'}],edges:[]};
     }""")
     await go(frame, "life")
-    await expect(frame.locator("#life-activity")).to_contain_text("NEW-LIFE")
+    await expect(frame.locator(".lf-activity")).to_contain_text("NEW-LIFE")
     await go(frame, "subconscious-mri")
-    await expect(frame.locator(".mri-node-list-btn")).to_contain_text("NEW-GRAPH")
+    await frame.locator(".mri-stat-btn").click()
+    await expect(frame.locator(".mri-index-item")).to_contain_text("NEW-GRAPH")
 
 
 @pytest.mark.asyncio
@@ -746,16 +834,14 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
                 if url.netloc == "companion.local" and url.scheme == "http":
                     if url.path == "/host":
                         return await route.fulfill(content_type="text/html", body=HOST)
-                    if url.path == "/bridge.js":
+                    if url.path == "/api/plugin/page/bridge-sdk.js":
                         return await route.fulfill(
                             path=CORE / "astrbot/dashboard/plugin_page_bridge.js"
                         )
                     path = (VIEWS / unquote(url.path.lstrip("/"))).resolve()
                     if path.is_relative_to(VIEWS) and path.is_file():
                         if path.name == "index.html":
-                            html = path.read_text(encoding="utf-8").replace(
-                                "</head>", '<script src="/bridge.js"></script></head>'
-                            )
+                            html = path.read_text(encoding="utf-8")
                             return await route.fulfill(
                                 content_type="text/html", body=html
                             )
@@ -768,12 +854,12 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
               window.measured={frames:0,paints:0};
               const request=window.requestAnimationFrame.bind(window);
               window.requestAnimationFrame=cb=>request(ts=>{
-                if(cb.name==='draw') measured.frames++;
+                if (document.querySelector('.mri-canvas')) measured.frames++;
                 return cb(ts);
               });
-              const clear=CanvasRenderingContext2D.prototype.clearRect;
-              CanvasRenderingContext2D.prototype.clearRect=function(...args){
-                if(this.canvas.classList?.contains('constellation-canvas')) measured.paints++;
+              const clear=CanvasRenderingContext2D.prototype.fillRect;
+              CanvasRenderingContext2D.prototype.fillRect=function(...args){
+                if(this.canvas.classList?.contains('mri-canvas')) measured.paints++;
                 return clear.apply(this,args);
               };
             }""")
@@ -781,8 +867,18 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
             graph = {
                 "ok": True,
                 "nodes": [
-                    {"id": "n1", "label": "STAR-A", "color": "#A69AF4", "kind": "memory"},
-                    {"id": "n2", "label": "STAR-B", "color": "#7AC7FF", "kind": "memory"},
+                    {
+                        "id": "n1",
+                        "label": "STAR-A",
+                        "color": "#A69AF4",
+                        "kind": "memory",
+                    },
+                    {
+                        "id": "n2",
+                        "label": "STAR-B",
+                        "color": "#7AC7FF",
+                        "kind": "memory",
+                    },
                 ],
                 "edges": [{"source": "n1", "target": "n2", "weight": 0.8}],
             }
@@ -790,15 +886,16 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
             assert not await frame.evaluate(
                 "matchMedia('(prefers-reduced-motion: reduce)').matches"
             )
-            await frame.locator(".constellation-canvas").scroll_into_view_if_needed()
-            await expect(frame.locator(".mri-node-list-btn").first).to_contain_text(
+            await frame.locator(".mri-canvas").scroll_into_view_if_needed()
+            await frame.locator(".mri-stat-btn").click()
+            await expect(frame.locator(".mri-index-item").first).to_contain_text(
                 "STAR-A"
             )
             await frame.wait_for_function("measured.paints > 0")
 
             # Trigger active camera animation under no-preference motion.
             before_anim = await frame.evaluate("measured")
-            await frame.locator('button[aria-label="放大星图"]').click()
+            await frame.locator('button[title="放大"]').click()
             await frame.wait_for_function(
                 "prev => measured.frames > prev.frames && measured.paints > prev.paints",
                 arg=before_anim,
@@ -816,7 +913,7 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
             # 2) Return to MRI, start another animation, verify it settles with zero idle RAF loop
             # under no-preference motion, and verify a backgrounded/scrolled-off canvas stops drawing.
             await go(frame, "subconscious-mri")
-            await frame.locator('button[aria-label="缩小星图"]').click()
+            await frame.locator('button[title="缩小"]').click()
             await frame.wait_for_function(
                 "prev => measured.frames > prev.frames", arg=hidden
             )
@@ -826,16 +923,20 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
             assert await frame.evaluate("measured") == settled
 
             # Start a fresh zoom animation and immediately hide the iframe host (backgrounded/hidden).
-            await frame.locator('button[aria-label="放大星图"]').click()
+            await frame.locator('button[title="放大"]').click()
             await frame.wait_for_function(
                 "prev => measured.frames > prev.frames", arg=settled
             )
-            await page.evaluate("document.querySelector('iframe').style.display = 'none'")
+            await page.evaluate(
+                "document.querySelector('iframe').style.display = 'none'"
+            )
             await page.wait_for_timeout(80)
             backgrounded = await frame.evaluate("measured")
             await page.wait_for_timeout(400)
             assert await frame.evaluate("measured") == backgrounded
-            await page.evaluate("document.querySelector('iframe').style.display = 'block'")
+            await page.evaluate(
+                "document.querySelector('iframe').style.display = 'block'"
+            )
             await context.close()
 
             assert not errors
@@ -873,10 +974,11 @@ async def test_reading_grid_reaches_every_card_without_saving_positions(host, wi
     frame = await open_console(
         host, "shared-desk", {DESK: {"ok": True, "items": cards}}
     )
-    await expect(frame.locator(".desk-polaroid")).to_have_count(9)
-    await expect(frame.locator(".desk-reading-btn")).to_have_attribute(
-        "aria-pressed", "true"
-    )
+    gallery = frame.locator(".dk-view-toggle button").first
+    await gallery.click()
+    await expect(gallery).to_have_attribute("aria-pressed", "true")
+    items = frame.locator(".dk-card[data-item-id]")
+    await expect(items).to_have_count(9)
     for dark in [False, True]:
         await host.evaluate(
             "isDark=>send({kind:'context',context:{username:'a',isDark}})", dark
@@ -885,33 +987,85 @@ async def test_reading_grid_reaches_every_card_without_saving_positions(host, wi
             "v=>document.documentElement.dataset.theme===v",
             arg="dark" if dark else "light",
         )
-        details = await frame.evaluate("""() => {
+        await frame.evaluate(
+            "() => Promise.all(document.getAnimations().filter(a=>a.effect.getTiming().iterations===1).map(a=>a.finished.catch(()=>{})))"
+        )
+        details = await frame.evaluate(r"""() => {
             const query = s=>document.querySelector(s);
             const rect = el=>el.getBoundingClientRect();
-            const footer = rect(query('.desk-stage-caption'));
-            const panel = rect(query('.desk-stage'));
-            const cards = [...document.querySelectorAll('.desk-polaroid')].map(rect);
-            const visible = cards.every(b=>b.left>=panel.left && b.right<=panel.right &&
-               b.top>=panel.top && b.bottom<=footer.top);
-            const filter = query('.desk-filter-pills');
+            const panel = rect(query('.dk-shell'));
+            const cards = [...document.querySelectorAll('.dk-card[data-item-id]')].map(rect);
+            const inside = cards.every(b=>b.left>=panel.left-.5 && b.right<=panel.right+.5);
+            const overlaps = cards.some((a,i)=>cards.slice(i+1).some(b=>
+                Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1 &&
+                Math.min(a.right,b.right)-Math.max(a.left,b.left)>1));
             const lum = rgb=>{
-                const v = rgb.match(/[\\d.]+/g).slice(0,3).map(Number).map(n=>n/255)
+                const v = rgb.match(/[\d.]+/g).slice(0,3).map(Number).map(n=>n/255)
                     .map(n=>n<=.04045?n/12.92:((n+.055)/1.055)**2.4);
                 return .2126*v[0]+.7152*v[1]+.0722*v[2];
             };
-            const paper = lum(getComputedStyle(query('.desk-kind-music_card')).backgroundColor);
-            const contrast = ['title', 'artist', 'eyebrow'].map(k=>{
-                const ink = lum(getComputedStyle(query('.music-card-'+k)).color);
+            const paper=lum(getComputedStyle(query('.dk-card.mat-music')).backgroundColor);
+            const contrast=['.dk-card-title','.dk-card-body','.dk-sub'].map(k=>{
+                const ink=lum(getComputedStyle(query('.dk-card.mat-music '+k)).color);
                 return (Math.max(ink,paper)+.05)/(Math.min(ink,paper)+.05);
             });
-            return [visible,filter.scrollWidth-filter.clientWidth,Math.min(...contrast)];
+            return [inside,overlaps,document.documentElement.scrollWidth-innerWidth,contrast];
         }""")
-        assert details[0] and details[1] == 0 and details[2] >= 4.5, details
-        last = frame.locator(".desk-polaroid[data-item-id='7'] .desk-reader-trigger")
+        assert (
+            details[0] and not details[1] and details[2] == 0 and min(details[3]) >= 4.5
+        ), details
+        for card in cards:
+            trigger = frame.locator(
+                ".dk-card[data-item-id='" + card["id"] + "'] .dk-read-btn"
+            )
+            await trigger.scroll_into_view_if_needed()
+            await expect(trigger).to_be_in_viewport()
+            await trigger.click(trial=True)
+        last = frame.locator(".dk-card[data-item-id='7'] .dk-read-btn")
         await last.click()
-        await expect(frame.locator(".desk-reader-body")).to_contain_text("NOTE-7")
-        await frame.locator(".desk-reader-header button").click()
+        await expect(frame.locator(".dk-modal-body")).to_contain_text("NOTE-7")
+        await frame.locator(".dk-modal-head button").click()
+        await expect(last).to_be_focused()
     assert not await host.evaluate("calls.filter(q=>q.action==='api:post')")
+
+
+@pytest.mark.asyncio
+async def test_artwork_only_loads_lightbox_on_read(host):
+    artifact = "page/life/artifact"
+    item = photo(2)
+    item["payload"]["media"] = (
+        "/astrbot_plugin_cat_companion/"
+        + artifact
+        + "?entry_id=example&sha256="
+        + "a" * 64
+        + "&format=original"
+    )
+    frame = await open_console(
+        host,
+        "shared-desk",
+        {DESK: {"ok": True, "items": [item]}, artifact: {"image": PIXEL}},
+    )
+    await frame.locator(".dk-card-img").wait_for()
+    formats = (
+        "calls.filter(q=>q.endpoint==='page/life/artifact').map(q=>q.params.format)"
+    )
+    assert await host.evaluate(formats) == ["thumbnail"]
+    await host.evaluate("hold=['page/life/artifact']")
+    await frame.locator(".dk-read-btn").click()
+    await host.wait_for_function("pending.length===1")
+    assert await host.evaluate(formats) == ["thumbnail", "lightbox"]
+    await expect(frame.locator(".dk-modal-img")).to_have_attribute("src", PIXEL)
+    # The decoding error can arrive during the closing transition.
+    await frame.evaluate("""() => {
+        const old = document.querySelector('.dk-modal-img');
+        document.querySelector('.dk-modal-head button').click();
+        old.dispatchEvent(new Event('error'));
+    }""")
+    await host.evaluate(
+        "answer(pending[0].requestId,{image:'data:image/png;base64,AAAA'})"
+    )
+    await expect(frame.locator(".dk-card-img")).to_have_attribute("src", PIXEL)
+    await expect(frame.locator(".dk-modal-img")).to_have_count(0)
 
 
 @pytest.mark.asyncio
@@ -925,13 +1079,13 @@ async def test_rejected_desk_batch_is_not_retried_as_individual_writes(host):
     frame = await open_console(
         host, "shared-desk", {DESK: {"ok": True, "items": items}}
     )
-    await frame.locator(".desk-tidy-btn").click()
-    await host.wait_for_function(
-        "calls.filter(q=>q.endpoint==='page/desk/state').length>=2"
-    )
+    # The current gallery auto-arranges cards locally. A rejected pin, like
+    # a rejected legacy batch, must never be replayed as other writes.
+    await frame.locator('button[title="置顶"]').first.click()
+    await expect(frame.locator(".nso-toast")).to_contain_text("操作未能完成")
     assert await host.evaluate(
         "calls.filter(q=>q.action==='api:post').map(q=>q.body.action)"
-    ) == ["batch_move"]
+    ) == ["pin"]
 
 
 @pytest.mark.asyncio
@@ -950,8 +1104,8 @@ async def test_overview_uses_last_observation_without_inventing_presence(host):
         "entries": [],
     }
     frame = await open_console(host, "overview", {DESK: desk, LIFE: life})
-    await expect(frame.locator("#overview-stale-pill")).to_be_visible()
-    hero = frame.locator("#overview-heartbeat")
+    await expect(frame.locator(".ps-stale-dot")).to_be_visible()
+    hero = frame.locator(".ps-root")
     await expect(hero).not_to_contain_text("SUPERSEDED")
     await expect(hero).to_contain_text("上次记录")
     await expect(hero).to_contain_text("书架边看画册")
@@ -960,7 +1114,7 @@ async def test_overview_uses_last_observation_without_inventing_presence(host):
         replies['page/desk/state'].state_meta.status='live';
         replies['page/desk/state'].cat_posture={label:'CURRENT'};
     }""")
-    await frame.locator("#refresh").click()
+    await frame.locator(REFRESH).click()
     await expect(hero).to_contain_text("CURRENT")
     await expect(hero).to_contain_text("80%")
-    await expect(hero).not_to_contain_text("书架边看画册")
+    await expect(frame.locator(".ps-posture")).not_to_contain_text("书架边看画册")

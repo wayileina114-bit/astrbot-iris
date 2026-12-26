@@ -812,8 +812,27 @@ export const backupApi = {
       openApiV1.renameBackup({ path: { filename }, body: payload }),
     );
   },
-  downloadUrl(filename: string, token: string) {
-    return `/api/v1/backups/${encodeURIComponent(filename)}?token=${encodeURIComponent(token)}`;
+  download(filename: string, token: string) {
+    // A form keeps multi-GB responses out of the JS heap and tokens out of URLs.
+    const form = document.createElement('form');
+    form.action = new URL('/api/backup/download', window.location.origin).href;
+    form.method = 'post';
+    form.target = '_blank';
+    form.rel = 'noopener noreferrer';
+    form.hidden = true;
+    for (const [name, value] of Object.entries({ filename, token })) {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = name;
+      input.value = value;
+      form.appendChild(input);
+    }
+    document.body.appendChild(form);
+    try {
+      form.submit();
+    } finally {
+      form.remove();
+    }
   },
 };
 
@@ -827,13 +846,13 @@ export const chatApi = {
   resumeRunStreamUrl(runId: string) {
     return `/api/v1/chat/runs/${encodeURIComponent(runId)}/stream`;
   },
-  liveWebSocketUrl(token: string, host = window.location.host) {
+  liveWebSocketUrl(host = window.location.host) {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${protocol}//${host}/api/v1/live-chat/ws?token=${encodeURIComponent(token)}`;
+    return `${protocol}//${host}/api/v1/live-chat/ws`;
   },
-  unifiedWebSocketUrl(token: string, host = window.location.host) {
+  unifiedWebSocketUrl(host = window.location.host) {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${protocol}//${host}/api/v1/unified-chat/ws?token=${encodeURIComponent(token)}`;
+    return `${protocol}//${host}/api/v1/unified-chat/ws`;
   },
   listSessions(params?: ChatSessionListParams) {
     return typed<any>(

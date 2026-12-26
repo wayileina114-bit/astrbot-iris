@@ -25,6 +25,10 @@ from astrbot.core.config.default import VERSION
 from astrbot.core.conversation_mgr import ConversationManager
 from astrbot.core.cron import CronJobManager
 from astrbot.core.db import BaseDatabase
+from astrbot.core.desktop_runtime import (
+    DESKTOP_MANAGED_RESTART_MESSAGE,
+    is_desktop_managed_backend,
+)
 from astrbot.core.knowledge_base.kb_mgr import KnowledgeBaseManager
 from astrbot.core.persona_mgr import PersonaManager
 from astrbot.core.pipeline.scheduler import PipelineContext, PipelineScheduler
@@ -75,7 +79,7 @@ class AstrBotCoreLifecycle:
         if proxy_config != "":
             os.environ["https_proxy"] = proxy_config
             os.environ["http_proxy"] = proxy_config
-            logger.debug(f"Using proxy: {proxy_config}")
+            logger.debug("Using the configured HTTP proxy.")
             # 设置 no_proxy
             no_proxy_list = self.astrbot_config.get("no_proxy", [])
             os.environ["no_proxy"] = ",".join(no_proxy_list)
@@ -299,7 +303,7 @@ class AstrBotCoreLifecycle:
         # 初始化关闭控制面板的事件
         self.dashboard_shutdown_event = asyncio.Event()
 
-        asyncio.create_task(update_llm_metadata())
+        self.curr_tasks.append(asyncio.create_task(update_llm_metadata(), name="llm_metadata"))
 
     def _load(self) -> None:
         """加载事件总线和任务并初始化."""
@@ -367,6 +371,8 @@ class AstrBotCoreLifecycle:
 
         用load加载事件总线和任务并初始化, 执行启动完成事件钩子
         """
+        if getattr(self, "_shutdown_task", None) is not None:
+            return
         self._load()
         logger.info("AstrBot started.")
 
@@ -375,31 +381,47 @@ class AstrBotCoreLifecycle:
             EventType.OnAstrBotLoadedEvent,
         )
         for handler in handlers:
+            if getattr(self, "_shutdown_task", None) is not None:
+                return
             try:
                 logger.info(
                     f"hook(on_astrbot_loaded) -> {star_map[handler.handler_module_path].name} - {handler.handler_name}",
                 )
                 await handler.handler()
-            except BaseException:
+            except Exception:
                 logger.error(traceback.format_exc())
 
         # 同时运行curr_tasks中的所有任务
         await asyncio.gather(*self.curr_tasks, return_exceptions=True)
 
-    async def _drain_event_bus(self, *, timeout: float = 10.0) -> None:
+    async def _drain_event_bus(
+        self,
+        *,
+        timeout: float = 10.0,
+        exclude_tasks: set[asyncio.Task] | None = None,
+    ) -> None:
         """Drain or cancel pending pipeline tasks before tearing down shared state."""
         event_bus = getattr(self, "event_bus", None)
         if event_bus is None:
             return
         current_task = asyncio.current_task()
-        pending = [
+        excluded = set(exclude_tasks or ())
+        if current_task is not None:
+            excluded.add(current_task)
+        still_running = {
             t
             for t in list(event_bus._pending_tasks)
-            if not t.done() and t is not current_task
-        ]
-        if not pending:
-            return
-        _, still_running = await asyncio.wait(pending, timeout=timeout)
+            if not t.done() and t not in excluded
+        }
+        deadline = asyncio.get_running_loop().time() + timeout
+        while still_running:
+            # A pipeline task may itself request shutdown, including while
+            # another request is already draining this bus. Never join a waiter.
+            still_running.difference_update(getattr(self, "_shutdown_waiters", ()))
+            remaining = deadline - asyncio.get_running_loop().time()
+            if not still_running or remaining <= 0:
+                break
+            _, still_running = await asyncio.wait(still_running, timeout=min(remaining, 0.1))
         if still_running:
             for task in still_running:
                 task.cancel()
@@ -419,142 +441,90 @@ class AstrBotCoreLifecycle:
                 )
 
     async def stop(self) -> None:
-        """停止 AstrBot 核心生命周期管理类, 取消所有当前任务并终止各个管理器."""
-        if self.temp_dir_cleaner:
-            await self.temp_dir_cleaner.stop()
+        """Join a single shutdown even when restart and the loader finish together."""
+        caller = asyncio.current_task()
+        task = getattr(self, "_shutdown_task", None)
+        if task is None:
+            self._shutdown_waiters = set()
+            task = self._shutdown_task = asyncio.create_task(
+                self._shutdown(caller), name="core_shutdown"
+            )
+        if task is caller:
+            return
+        self._shutdown_waiters.add(caller)
+        try:
+            await asyncio.shield(task)
+        finally:
+            self._shutdown_waiters.discard(caller)
 
-        # 请求停止所有正在运行的异步任务
-        current_task = asyncio.current_task()
-        for task in self.curr_tasks:
-            if task is not current_task:
-                task.cancel()
+    async def _shutdown(self, caller: asyncio.Task | None) -> None:
+        """Drain workers before closing shared resources, including on partial startup.
 
-        await self._drain_event_bus()
-
-        if self.cron_manager:
-            await self.cron_manager.shutdown()
-
-        await shutdown_local_booter()
-
-        platform_state = getattr(
-            getattr(self, "star_context", None), "platform_state", None
-        )
-        if platform_state is not None:
-            await platform_state.close()
-
-        for plugin in self.plugin_manager.context.get_all_stars():
-            try:
-                await self.plugin_manager._terminate_plugin(plugin)
-            except Exception as e:
-                logger.warning(traceback.format_exc())
-                logger.warning(
-                    f"插件 {plugin.name} 未被正常终止 {e!s}, 可能会导致资源泄露等问题。",
-                )
-
-        await self.provider_manager.terminate()
-        await self.platform_manager.terminate()
-        await self.kb_manager.terminate()
-        if sp.db_helper is self.db:
-            await sp.close()
-        self.dashboard_shutdown_event.set()
-
-        # 再次遍历curr_tasks等待每个任务真正结束
-        for task in self.curr_tasks:
-            if task is current_task:
-                continue
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                logger.error(f"任务 {task.get_name()} 发生错误: {e}")
-
-        # 释放数据库引擎连接池
+        Args:
+            caller: Initiating task, which must not be cancelled or joined here.
+        """
         from astrbot.core.utils.trace_store import close_trace_store
 
-        await asyncio.to_thread(close_trace_store)
-        try:
-            db_close = getattr(self.db, "close", None)
-            if callable(db_close):
-                await db_close()
-            else:
-                await self.db.engine.dispose()
-        except Exception as e:
-            logger.warning(f"释放数据库引擎失败: {e}")
+        async def close(label, callback, *args, **kwargs):
+            if callback is None:
+                return
+            try:
+                await callback(*args, **kwargs)
+            except Exception as exc:
+                logger.warning("Shutdown of %s failed (%s)", label, type(exc).__name__)
+
+        shutdown = getattr(self, "dashboard_shutdown_event", None)
+        if shutdown is not None:
+            shutdown.set()
+        await close("temp cleaner", getattr(getattr(self, "temp_dir_cleaner", None), "stop", None))
+        workers = [
+            t for t in getattr(self, "curr_tasks", ())
+            if t is not caller and t not in self._shutdown_waiters
+        ]
+        for task in workers:
+            task.cancel()
+        await close(
+            "event bus",
+            self._drain_event_bus,
+            exclude_tasks={caller} if caller is not None else None,
+        )
+        await close("cron", getattr(getattr(self, "cron_manager", None), "shutdown", None))
+        pending = [task for task in workers if not task.done()]
+        if pending:
+            _, lingering = await asyncio.wait(pending, timeout=5.0)
+            for task in lingering:
+                logger.warning("Task %s did not finish before shutdown", task.get_name())
+        for task in workers:
+            if task.done() and not task.cancelled() and (error := task.exception()):
+                logger.warning("Task %s failed (%s)", task.get_name(), type(error).__name__)
+
+        await close("local booter", shutdown_local_booter)
+        platform_state = getattr(getattr(self, "star_context", None), "platform_state", None)
+        await close("platform state", getattr(platform_state, "close", None))
+        plugins = getattr(self, "plugin_manager", None)
+        if plugins is not None:
+            for plugin in list(plugins.context.get_all_stars()):
+                await close("plugin", plugins._terminate_plugin, plugin)
+        for attr in ("provider_manager", "platform_manager", "kb_manager"):
+            await close(attr, getattr(getattr(self, attr, None), "terminate", None))
+        if sp.db_helper is self.db:
+            await close("preferences", sp.close)
+        await close("trace store", asyncio.to_thread, close_trace_store)
+        db_close = getattr(self.db, "close", None)
+        if not callable(db_close):
+            db_close = getattr(getattr(self.db, "engine", None), "dispose", None)
+        await close("database", db_close)
 
     async def restart(self) -> None:
-        """重启 AstrBot 核心生命周期管理类, 终止各个管理器并重新加载平台实例"""
-        if self.temp_dir_cleaner:
-            await self.temp_dir_cleaner.stop()
-        current_task = asyncio.current_task()
-        for task in getattr(self, "curr_tasks", ()):
-            if task is not current_task:
-                task.cancel()
-        await self._drain_event_bus()
-        if self.cron_manager:
-            await self.cron_manager.shutdown()
-        await shutdown_local_booter()
-        platform_state = getattr(
-            getattr(self, "star_context", None), "platform_state", None
-        )
-        if platform_state is not None:
-            await platform_state.close()
-        for plugin in self.plugin_manager.context.get_all_stars():
-            try:
-                await self.plugin_manager._terminate_plugin(plugin)
-            except Exception as e:
-                logger.warning(
-                    "Plugin %s failed to terminate during restart (%s)",
-                    plugin.name,
-                    type(e).__name__,
-                )
-        await self.provider_manager.terminate()
-        await self.platform_manager.terminate()
-        await self.kb_manager.terminate()
-        self.dashboard_shutdown_event.set()
-        pending_curr_tasks = [
-            task
-            for task in getattr(self, "curr_tasks", ())
-            if task is not current_task and not task.done()
-        ]
-        if pending_curr_tasks:
-            done, lingering = await asyncio.wait(pending_curr_tasks, timeout=5.0)
-            for task in done:
-                try:
-                    task.result()
-                except asyncio.CancelledError:
-                    pass
-                except Exception as e:
-                    logger.warning(
-                        "Task %s failed during restart (%s)",
-                        task.get_name(),
-                        type(e).__name__,
-                    )
-            for task in lingering:
-                logger.warning(
-                    "Task %s did not finish before restart timeout",
-                    task.get_name(),
-                )
-        from astrbot.core.utils.trace_store import close_trace_store
-
-        await asyncio.to_thread(close_trace_store)
-        if sp.db_helper is self.db:
-            await sp.close()
-        try:
-            db_close = getattr(self.db, "close", None)
-            if callable(db_close):
-                await db_close()
-            else:
-                await self.db.engine.dispose()
-        except Exception as e:
-            logger.warning(
-                "Database close failed during restart (%s)", type(e).__name__
-            )
-        threading.Thread(
-            target=restart_process,
-            name="restart",
-            daemon=True,
-        ).start()
+        """Shut down once and keep the restart handoff alive until process replacement."""
+        if is_desktop_managed_backend():
+            raise RuntimeError(DESKTOP_MANAGED_RESTART_MESSAGE)
+        await self.stop()
+        if not getattr(self, "_restart_started", False):
+            threading.Thread(
+                target=restart_process, name="restart", daemon=False
+            ).start()
+            self._restart_started = True
 
     def load_platform(self) -> list[asyncio.Task]:
         """加载平台实例并返回所有平台实例的异步任务列表"""

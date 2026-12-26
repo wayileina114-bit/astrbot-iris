@@ -817,3 +817,55 @@ async def test_external_runner_cancel_closes_pending_tool_executor():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await results.aclose()
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_handoff_intersects_persona_and_session_permissions(monkeypatch, explicit):
+    from astrbot.core.star.star import star_map
+
+    mgr = FunctionToolManager()
+    mgr.func_list = [
+        FunctionTool(name=name, description=name, parameters={"type": "object"})
+        for name in ("allowed", "other_persona", "other_plugin")
+    ]
+    mgr.func_list[2].handler_module_path = "data.plugins.example.tools"
+    monkeypatch.setitem(star_map, "data.plugins.example.main", SimpleNamespace(name="example", reserved=False))
+    event = _DummyEvent()
+    event.plugins_name = []
+    event.set_extra("_handoff_persona_tools", frozenset({"allowed", "other_plugin"}))
+    ctx = SimpleNamespace(get_config=lambda **_kw: {}, get_llm_tool_manager=lambda: mgr)
+    run = ContextWrapper(context=SimpleNamespace(event=event, context=ctx))
+    tools = [tool.name for tool in mgr.func_list] if explicit else None
+    result = FunctionToolExecutor._build_handoff_toolset(run, tools)
+    assert [tool.name for tool in result] == ["allowed"]
+    assert isinstance(result.get_tool("allowed"), _PermissionGuardedTool)
+    event.set_extra("_handoff_persona_tools", frozenset())
+    assert FunctionToolExecutor._build_handoff_toolset(run, tools) is None
+
+
+def test_handoff_resolves_inline_references_and_runtime_from_main_request():
+    mgr = FunctionToolManager()
+    event = _DummyEvent()
+    event.plugins_name = []
+    ctx = SimpleNamespace(
+        get_config=lambda **_kw: {"provider_settings": {"computer_use_runtime": "local"}},
+        get_llm_tool_manager=lambda: mgr,
+    )
+    run = ContextWrapper(context=SimpleNamespace(event=event, context=ctx))
+    inline = FunctionTool(name="plugin_inline", description="inline", parameters={})
+    resolve = FunctionToolExecutor._build_handoff_toolset
+    assert resolve(run, [inline]) is None
+    mgr.func_list = [FunctionTool(name="plugin_inline", description="registered", parameters={})]
+    registered = resolve(run, [inline])
+    assert isinstance(registered.get_tool("plugin_inline"), _PermissionGuardedTool)
+    event.set_extra("_handoff_persona_tools", frozenset({"other"}))
+    event.set_extra("_handoff_main_tools", frozenset({"astrbot_execute_python"}))
+    allowed = resolve(run, [inline, "astrbot_execute_python", "astrbot_execute_shell"])
+    assert [tool.name for tool in allowed] == ["astrbot_execute_python"]
+    assert resolve(run, [inline]) is None
+    assert resolve(run, []) is None
+    event.set_extra("_handoff_main_tools", frozenset())
+    assert resolve(run, None) is None
+    event.set_extra("_handoff_persona_tools", frozenset())
+    event.set_extra("_handoff_main_tools", frozenset({"astrbot_execute_python"}))
+    assert resolve(run, None) is None

@@ -78,7 +78,7 @@ _AUTH_ERROR_CODES = frozenset(
 _READ_RESPONSE_FIELDS = {"data", "feedpage", "vFeeds", "msglist", "tid", "fid"}
 _HTML_CALLBACK = re.compile(
     r"(?:(?:<!doctype\s+html[^>]*>|<html\b[^>]*>)\s*)*"
-    r"(?:<head\s*>\s*(?:(?:<meta\b[^>]*>|<title\b[^>]*>.*?</title\s*>)\s*)*</head\s*>\s*)?"
+    r"(?:<head\s*>\s*(?:(?:<meta\b[^>]*>|<title\b[^>]*>[^<]*</title\s*>)\s*)*</head\s*>\s*)?"
     r"(?:<body\b[^>]*>\s*)?"
     r"<script(?:\s+(?:type|charset|language)\s*=\s*(?:'[^']*'|\"[^\"]*\"))*\s*>"
     r"(?P<script>.*?)</script\s*>\s*(?:</body\s*>\s*)?(?:</html\s*>)?",

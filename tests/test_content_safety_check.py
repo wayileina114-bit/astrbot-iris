@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -92,3 +92,35 @@ async def test_content_safety_checks_quoted_text_only_for_inbound_messages(
         pass
 
     assert stopped is expected_stopped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", [True, False])
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_pipeline_never_processes_or_echoes_blocked_input(wake, allowed):
+    from astrbot.core.pipeline.scheduler import PipelineScheduler
+
+    stop = Mock()
+    event = SimpleNamespace(
+        is_at_or_wake_command=wake,
+        get_message_str=lambda: "input text",
+        get_messages=lambda: [],
+        is_stopped=lambda: stop.called,
+        stop_event=stop,
+        set_result=Mock(),
+        send=AsyncMock(),
+    )
+    stage = ContentSafetyCheckStage()
+    stage.strategy_selector = SimpleNamespace(check=lambda _: (allowed, ""))
+    downstream = AsyncMock()
+    scheduler = PipelineScheduler.__new__(PipelineScheduler)
+    scheduler.stages = [stage, SimpleNamespace(process=downstream)]
+    await scheduler._process_stages(event)
+    assert downstream.await_count == int(allowed)
+    assert stop.called is not allowed
+    assert event.send.await_count == int(wake and not allowed)
+    if event.send.await_count:
+        notice = event.send.await_args.args[0]
+        assert notice.is_stopped()
+        assert "blocked" in notice.chain[0].text
+        assert "input text" not in notice.chain[0].text

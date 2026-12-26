@@ -10,6 +10,7 @@ from contextlib import closing, contextmanager
 from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -115,6 +116,34 @@ def _seal_outcome(row: sqlite3.Row) -> dict:
     return payload
 
 
+_schema_lock = Lock()
+_ready_databases: dict[Path, tuple[int, int, int]] = {}
+
+
+def _prepare_capsule_store(conn: sqlite3.Connection, path: Path) -> None:
+    """Initialize a new or replaced capsule store once, outside business writes.
+
+    Args:
+        conn: Writable connection to the capsule database.
+        path: File whose identity and schema version guard the initialization cache.
+    """
+    with _schema_lock:
+        path = path.resolve()
+        stat = path.stat()
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        if _ready_databases.get(path) == (stat.st_dev, stat.st_ino, version):
+            return
+        conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for statement in _SCHEMA:
+                conn.execute(statement)
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        _ready_databases[path] = (stat.st_dev, stat.st_ino, version)
+        if len(_ready_databases) > 64:
+            _ready_databases.pop(next(iter(_ready_databases)))
+
+
 class DeskCapsuleService:
     """Reserve and finalize each seal in separate, short SQLite transactions."""
 
@@ -134,10 +163,9 @@ class DeskCapsuleService:
         with closing(connection) as conn, conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             if write:
-                for statement in _SCHEMA:
-                    conn.execute(statement)
+                _prepare_capsule_store(conn, self.db_path)
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
 
     @classmethod

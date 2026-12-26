@@ -145,7 +145,7 @@ async def run_drawing_command(drawing, event, command):
                     before, operation, command.get("payload", "")
                 )
             async with drawing.context.companion._feedback_transaction(
-                event, event.get_extra("_companion_prepared"), []
+                event, event.get_extra("_companion_prepared"), [], read_only=True
             ):
                 pass
             committed = await owner.compare_update_fields_async(
@@ -187,6 +187,8 @@ async def run_drawing_command(drawing, event, command):
             await event.send(MessageChain([Plain(text)], type="drawing_status"))
             return {"state": "committed" if committed else "conflict", **description}
         if command.get("operation") == "presets":
+            if drawing.usage.policy(event, event.get_extra("_companion_prepared")) is None:
+                return {"state": "permission_denied"}
             result = preset_view(configuration, command.get("payload", ""))
             if result["state"] != "available":
                 text = "找不到这个预设，可发送 /查看预设 查看已配置名称。"

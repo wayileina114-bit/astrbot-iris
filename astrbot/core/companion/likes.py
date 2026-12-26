@@ -96,7 +96,7 @@ class HostLikes:
             return False
         try:
             async with self.context.companion._feedback_transaction(
-                event, prepared, []
+                event, prepared, [], read_only=True
             ):
                 pass
         except ValueError:
@@ -320,7 +320,7 @@ class HostLikes:
             return {"state": "permission_denied"}
         try:
             async with self.context.companion._feedback_transaction(
-                event, prepared, []
+                event, prepared, [], read_only=True
             ):
                 pass
         except ValueError:

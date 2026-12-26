@@ -24,14 +24,16 @@ class ProviderMiniMaxTokenPlan(ProviderAnthropic):
         provider_settings,
     ) -> None:
         # Keep api_base fixed; Token Plan users do not need to configure it.
-        provider_config["api_base"] = "https://api.minimaxi.com/anthropic"
-        # MiniMax Token Plan requires the Authorization: Bearer <token> header.
-        key = provider_config.get("key", "")
-        actual_key = key[0] if isinstance(key, list) else key
-        provider_config.setdefault("custom_headers", {})["Authorization"] = (
-            f"Bearer {actual_key}"
-        )
-
+        provider_config = {
+            **provider_config,
+            "api_base": "https://api.minimaxi.com/anthropic",
+            "custom_headers": {
+                name: value
+                for name, value in (provider_config.get("custom_headers") or {}).items()
+                if name.lower() not in {"authorization", "x-api-key"}
+            },
+        }
+        # The Anthropic SDK generates Bearer auth from its current API key.
         super().__init__(
             provider_config,
             provider_settings,

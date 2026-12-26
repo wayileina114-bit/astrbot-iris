@@ -342,7 +342,7 @@ function clampUnit(v: unknown): number | null {
 const warmthVal = computed(() => clampUnit(props.desk?.mood?.warmth ?? props.desk?.mood?.valence));
 const curiosityVal = computed(() => clampUnit(props.desk?.mood?.curiosity));
 const energyVal = computed(() => {
-  const raw = overview.value?.state?.energy;
+  const raw: unknown = overview.value?.state?.energy;
   if (raw === null || raw === undefined || raw === '') return null;
   const n = Number(raw);
   return Number.isFinite(n) ? n : null;
@@ -530,7 +530,7 @@ async function load(manual = false, more = false) {
     if (manual) refreshed.confirm();
   } catch {
     if (version === readVersion) {
-      if (!overview.value) loadError.value = true;
+      loadError.value = true;
       emit('toast', 'warn', '自主生活状态读取失败');
     }
   } finally {
@@ -655,7 +655,7 @@ onMounted(() => {
     <!-- Left Summary Column -->
     <div class="lf-side">
       <!-- Consolidated Profile Card -->
-      <PanelCard title="猫猫此刻名片" :subtitle="overview?.today_count ? `今日 ${overview.today_count} 条足迹` : circadianPhase">
+      <PanelCard title="猫猫此刻名片" :subtitle="typeof overview?.today_count === 'number' ? `今日 ${overview.today_count} 条足迹` : circadianPhase">
         <template #icon><SquircleIcon tone="emerald" size="xs"><Activity /></SquircleIcon></template>
         <template #actions>
           <span v-if="quietHours" class="lf-quiet-dot" title="免打扰时段，生活更新静默记录" aria-label="免打扰">
@@ -668,6 +668,7 @@ onMounted(() => {
         </template>
 
         <div class="lf-now-block">
+          <span v-if="loadError" class="lf-stale" role="status">{{ overview ? '未更新，显示上次读取的记录' : '生活状态未同步' }}</span>
           <div class="lf-now-line">
             <span v-if="hasLoaded || overview" class="lf-loc-chip">
               <MapPin :size="12" />
@@ -677,7 +678,7 @@ onMounted(() => {
               {{ timingInfo.uncertain ? '已过预计 · ' : '进行 ' }}{{ timingInfo.elapsed }}
             </span>
           </div>
-          <strong class="lf-activity">{{ (hasLoaded || overview) ? (overview?.state?.current_activity || overview?.state?.mood || '安静待机中') : '\u00A0' }}</strong>
+          <strong class="lf-activity">{{ (hasLoaded || overview) ? (overview?.state?.current_activity || overview?.state?.mood || '暂无活动记录') : '\u00A0' }}</strong>
 
           <div class="lf-meta-strip">
             <div class="lf-meta-line">

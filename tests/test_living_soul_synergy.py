@@ -46,6 +46,8 @@ from data.plugins.astrbot_plugin_cat_companion.desk_mri_api import (
 
 CORE_ROOT = Path(__file__).resolve().parents[1]
 VIEWS_DIR = CORE_ROOT / "data/plugins/astrbot_plugin_cat_companion/views/companion"
+UI_SRC = CORE_ROOT / "companion-ui/src"
+VUE_VIEWS = UI_SRC / "console/views"
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc).timestamp()
 PERSONA = "Gemini"
 
@@ -619,58 +621,58 @@ async def test_proactive_owner_share_executes_when_opted_in(
 
 
 def test_all_companion_views_js_pass_node_check_and_zero_html_sinks():
-    js_files = sorted(VIEWS_DIR.glob("*.js"))
-    assert len(js_files) >= 10
-    sink_re = re.compile(
-        r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|setHTMLUnsafe|parseHTMLUnsafe)\b|document\.write(?:ln)?\s*\("
-    )
+    js_files = sorted(VIEWS_DIR.rglob("*.js"))
+    # Production bundles use different chunking on the public and private branches.
+    # Verify all lazy screens and every local import instead of a bundler-specific count.
+    for screen in ("index", "SharedDeskView", "MriView", "CodexView", "RackHubView"):
+        assert any(p.name.startswith(screen + "-") for p in js_files), screen
+    for file in [VIEWS_DIR / "index.html", *js_files]:
+        for ref in re.findall(r"""["'](\./[A-Za-z0-9_./-]+\.js)["']""", file.read_text(encoding="utf-8")):
+            assert (file.parent / ref).resolve() in js_files, ref
     for js_file in js_files:
         completed = subprocess.run(
-            ["node", "--check", str(js_file)],
+            ["node", "--check", "--input-type=module"],
+            input=js_file.read_bytes(),
             capture_output=True,
-            text=True,
             check=False,
         )
-        assert (
-            completed.returncode == 0
-        ), f"node --check failed for {js_file.name}: {completed.stderr}"
-        text = js_file.read_text(encoding="utf-8")
-        assert sink_re.findall(text) == [], f"HTML sink found in {js_file.name}"
+        assert completed.returncode == 0, f"{js_file.name}: {completed.stderr[:500]}"
+
+    # Vue's renderer handles raw HTML internally. Check all authored call sites.
+    sink_re = re.compile(
+        r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|setHTMLUnsafe|parseHTMLUnsafe|v-html)\b|document\.write(?:ln)?\s*\("
+    )
+    sources = [p for p in UI_SRC.rglob("*") if p.suffix in {".ts", ".vue", ".js"}]
+    assert len(sources) > 10
+    for source in sources:
+        assert not sink_re.search(source.read_text(encoding="utf-8")), source.name
 
 
 def test_living_ui_wiring_dark_mode_and_diary_title():
-    css = (VIEWS_DIR / "nextgen.css").read_text(encoding="utf-8")
-    assert ':root[data-theme="dark"] .nextgen-desk' in css
-    assert ':root[data-theme="dark"] .nextgen-mri' in css
+    tokens = (UI_SRC / "shared/tokens.css").read_text(encoding="utf-8")
+    for theme in ("dark", "light"):
+        assert f'[data-theme="{theme}"]' in tokens
+        assert f"color-scheme: {theme}" in tokens
+    diaries = (VUE_VIEWS / "DiariesView.vue").read_text(encoding="utf-8")
+    assert "page/memory/diaries/title" in diaries
+    assert "page/memory/diaries/detail" in diaries
+    assert 'v-model="query"' in diaries
+    assert 'v-model="query"' in (VUE_VIEWS / "ThoughtsView.vue").read_text(encoding="utf-8")
 
-    diaries_js = (VIEWS_DIR / "retained-diaries.js").read_text(encoding="utf-8")
-    assert "page/memory/diaries/title" in diaries_js
-    assert "diary-name-btn" in diaries_js
-    assert "diary-search" in diaries_js
-
-    desk_js = (VIEWS_DIR / "shared-desk.js").read_text(encoding="utf-8")
-    assert "page/live-revision" in desk_js
-    assert "page/desk/capsule/${action}" in desk_js
-    assert 'changeCapsule("archive"' in desk_js
-    assert "tidyDesk" in desk_js
-
-    mri_js = (VIEWS_DIR / "subconscious-mri.js").read_text(encoding="utf-8")
-    assert "page/live-revision" in mri_js
-    assert "page/vitality/share-preview" in mri_js
-    assert "whatifScope" in mri_js
-
-    html = (VIEWS_DIR / "index.html").read_text(encoding="utf-8")
-    app_js = (VIEWS_DIR / "app.js").read_text(encoding="utf-8")
-    life_js = (VIEWS_DIR / "life.js").read_text(encoding="utf-8")
-    assert (
-        'id="qzone-review"' in html
-        and 'id="diary-search"' in html
-        and 'id="thought-search"' in html
-        and 'id="overview-heartbeat"' in html
-        and 'id="life-soul-obsessions"' in html
-    )
-    assert "initQzoneDrafts" in app_js and "fetchOverviewHeartbeat" in app_js
-    assert "syncSoulObsessions" in life_js
+    desk = (VUE_VIEWS / "SharedDeskView.vue").read_text(encoding="utf-8")
+    assert "page/desk/state" in desk
+    assert "page/desk/capsule/${action}" in desk
+    assert "capsuleOp(cap.capsule_id, 'archive')" in desk
+    assert "capsuleOp(cap.capsule_id, 'open')" in desk
+    mri = (VUE_VIEWS / "MriView.vue").read_text(encoding="utf-8")
+    assert "page/mri/snapshot" in mri
+    assert "page/mri/whatif" in mri and "nodes: ids" in mri
+    assert "selectedId.value" in mri and "whatifStrength.value" in mri
+    app = (UI_SRC / "console/App.vue").read_text(encoding="utf-8")
+    assert "page/status" in app and "page/life/overview" in app
+    assert "page/qzone/drafts" in (VUE_VIEWS / "panels/QzoneDraftsPanel.vue").read_text(encoding="utf-8")
+    life = (VUE_VIEWS / "LifeView.vue").read_text(encoding="utf-8")
+    assert "life.active_obsessions" in life and "arc in obsessions" in life
 
 
 @pytest.mark.asyncio
@@ -1111,32 +1113,18 @@ async def test_qq_profile_fetcher_commands_stop_event():
 
 
 def test_shared_desk_polaroid_format_and_dark_mode_css_contracts():
-    root = Path(__file__).resolve().parents[1] / "data" / "plugins" / "astrbot_plugin_cat_companion" / "views" / "companion"
-    desk_js = (root / "shared-desk.js").read_text(encoding="utf-8")
-    mri_js = (root / "subconscious-mri.js").read_text(encoding="utf-8")
-    css = (root / "nextgen.css").read_text(encoding="utf-8")
-
-    # Polaroid create_art format negotiation (thumbnail + lightbox)
-    assert "if (format) params.format = format;" in desk_js
-    assert 'getCachedMedia(media, "thumbnail")' in desk_js
-    assert 'getCachedMedia(media, "lightbox")' in desk_js
-    # Incremental card payload refresh & ritual reader reaction
-    assert '"data-payload-hash": JSON.stringify(payload)' in desk_js
-    assert "existing.dataset.payloadHash === nextPayloadHash" in desk_js
-    assert 'kind === "ritual_card"' in desk_js
-    # Obsession notes array handling (no trailing empty list coercion)
-    assert "Array.isArray(arc?.notes)" in desk_js
-    assert 'result?.error === "weekly_cap_reached"' in desk_js
-    assert "mri-arc-note" in mri_js
-    # Dark-mode contrast parity rules
-    for selector in (
-        ':root[data-theme="dark"] .btn-dream-pin:hover:not(:disabled)',
-        ':root[data-theme="dark"] .btn-cat-call:hover:not(:disabled)',
-        ':root[data-theme="dark"] .mri-firewall-badge[data-verdict="allow"]',
-        ':root[data-theme="dark"] .mri-firewall-badge[data-verdict="deny"]',
-        ':root[data-theme="dark"] .nextgen-desk .desk-artifact-back',
-    ):
-        assert selector in css
+    desk = (VUE_VIEWS / "SharedDeskView.vue").read_text(encoding="utf-8")
+    mri = (VUE_VIEWS / "MriView.vue").read_text(encoding="utf-8")
+    assert "page/life/artifact" in desk
+    assert "'thumbnail'" in desk and "'lightbox'" in desk
+    assert "mediaCacheKey(activeItem)" in desk
+    assert "item.version" in desk and "currentKeys.has(key)" in desk
+    assert "rawKind === 'ritual_card'" in desk
+    assert "code === 'weekly_cap_reached'" in desk
+    assert '[data-theme="dark"]) .dk-reply-btn:hover:not(:disabled)' in desk
+    assert '[data-theme="light"]) .dk-card.mat-photo' in desk
+    assert '[data-theme="light"]) .mri-stage' in mri
+    assert '[data-theme="light"]) .mri-drawer' in mri
 
 
 @pytest.mark.asyncio
@@ -1478,12 +1466,12 @@ async def test_desk_trim_protects_pinned_rotates_ephemeral_and_batch_move(
     assert (saved[c1["id"]]["x"], saved[c1["id"]]["y"]) == (0.25, 0.35)
     assert (saved[c2["id"]]["x"], saved[c2["id"]]["y"]) == (0.75, 0.65)
 
-    # 3) Frontend stage limit + drawer + batch_move contract.
-    desk_js = (VIEWS_DIR / "shared-desk.js").read_text(encoding="utf-8")
-    assert "DEFAULT_STAGE_LIMIT = 9" in desk_js
-    assert "partitionDeskItems" in desk_js
-    assert "desk-drawer" in desk_js
-    assert '"batch_move"' in desk_js
+    # The Vue client lays out the first page without writing positions.
+    desk = (VUE_VIEWS / "SharedDeskView.vue").read_text(encoding="utf-8")
+    assert "limits?.stage_limit" in desk and "? limit : 9" in desk
+    assert "galleryOverflow" in desk and 'v-for="item in galleryOverflow"' in desk
+    assert "itemAction(item," in desk
+    assert "batch_move" not in desk
     store.close()
 
 
@@ -2398,7 +2386,8 @@ async def test_stale_injected_dossier_refresh_and_consolidation_active_domain_de
         def set_extra(self, key, value):
             self._extras[key] = value
 
-    scope = '["aiocqhttp","default","bot","Gemini","FriendMessage","100000001"]'
+    domain = '["aiocqhttp","default","bot","Gemini","FriendMessage","100000001"]'
+    scope = '["aiocqhttp","default","bot","FriendMessage","100000001"]'
     dossier_ref_v1 = SourceReference(
         scope=scope,
         persona_id=PERSONA,
@@ -2449,6 +2438,7 @@ async def test_stale_injected_dossier_refresh_and_consolidation_active_domain_de
         sources=_FakeSources(),
         get_config=lambda umo=None: {},
         companion=SimpleNamespace(
+            domain=lambda event: domain,
             dossier=SimpleNamespace(injected_view=_fake_injected_view)
         ),
         companion_memory_references=SimpleNamespace(issue=_fake_issue),
@@ -2494,10 +2484,10 @@ async def test_stale_injected_dossier_refresh_and_consolidation_active_domain_de
         run_context=SimpleNamespace(context=SimpleNamespace(event=ev))
     )
     monkeypatch.setattr(follow_up, "_ACTIVE_AGENT_RUNNERS", {"u1": active_runner})
-    assert sched._domain_has_active_runner(scope) is True
+    assert sched._domain_has_active_runner(domain) is True
     assert sched._domain_has_active_runner("other-domain") is False
     monkeypatch.setattr(follow_up, "_ACTIVE_AGENT_RUNNERS", {})
-    assert sched._domain_has_active_runner(scope) is False
+    assert sched._domain_has_active_runner(domain) is False
 
 
 @pytest.mark.asyncio

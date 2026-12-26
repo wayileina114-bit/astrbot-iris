@@ -32,6 +32,7 @@ from astrbot.core.platform.message_type import MessageType
 from .attribution import actor, participants, projected
 from .evidence import PreparedCompanionInput, PreparedSource
 from .life import (
+    _owner_private_event,
     life_settings,
     load_qzone_social_interactions,
     read_day_life_for_diary,
@@ -40,6 +41,7 @@ from .settings import capability_enabled, memory_scope_enabled
 from .soul.store import SoulStateStore
 from .soul.vitality_events import VitalityEventStore, sanitize_label
 
+_BOUND_DIARY_EVENT = object()
 _DREAM_LABEL = "梦境片段（非现实发生）"
 _DESK_REF_NAMESPACES = frozenset(
     {"", "desk", "desk_note", "desk_context", "companion_desk_note"}
@@ -1230,13 +1232,17 @@ class DiaryService:
         ):
             return False
         config = getattr(self.authority.context, "companion_configuration", {})
-        identity = config.get("identity", {})
-        owners = identity.get("owner_ids", []) if isinstance(identity, Mapping) else []
+        if _owner_private_event(config, event):
+            return True
+        # Offline diary and desk readers have no native message. Only the
+        # host's round-tripped, domain-bound event can take this path.
+        message = getattr(event, "message_obj", None)
         return (
-            isinstance(owners, list)
-            and capability_enabled(config, "identity")
-            and sender
-            in {str(owner).strip() for owner in owners if type(owner) in (str, int)}
+            getattr(event, "_diary_binding", None) is _BOUND_DIARY_EVENT
+            and getattr(message, "raw_message", None) is None
+            and not getattr(message, "message_id", None)
+            and not event.get_group_id()
+            and sender in _owner_ids_from_config(config)
         )
 
     async def find_owner_diary_domains(self) -> list[str]:

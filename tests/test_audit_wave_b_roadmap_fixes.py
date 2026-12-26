@@ -1614,6 +1614,7 @@ async def test_soul_generate_dream_does_not_clear_cooldown_on_err_response():
             patch(
                 "astrbot.core.provider.sources.request_retry.clear_provider_rate_limit"
             ) as mock_clear,
+            pytest.raises(request_retry.BackgroundProviderError),
         ):
             await soul._generate_dream(
                 {

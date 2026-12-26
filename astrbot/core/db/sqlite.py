@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time
 import typing as T
+import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -145,11 +146,12 @@ def _webchat_session_title_match(keyword: str):
     """
     return (
         select(1)
-        .where(col(PlatformSession.display_name).ilike(f"%{keyword}%"))
+        .where(col(PlatformSession.display_name).icontains(keyword, autoescape=True))
         .where(
-            col(ConversationV2.user_id).like(
-                literal("%!").concat(col(PlatformSession.session_id)),
-            )
+            func.substr(
+                col(ConversationV2.user_id),
+                -(func.length(col(PlatformSession.session_id)) + 1),
+            ) == literal("!").concat(col(PlatformSession.session_id))
         )
         .exists()
     )
@@ -160,7 +162,9 @@ class SQLiteDatabase(BaseDatabase):
         self.db_path = db_path
         self.DATABASE_URL = f"sqlite+aiosqlite:///{db_path}"
         self.inited = False
-        self._bg_coordinators: dict[int, FairWriteCoordinator] = {}
+        self._bg_coordinators: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, FairWriteCoordinator
+        ] = weakref.WeakKeyDictionary()
         self._close_task: asyncio.Task[None] | None = None
         super().__init__()
 
@@ -169,14 +173,13 @@ class SQLiteDatabase(BaseDatabase):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
-        return self._bg_coordinators.get(id(loop))
+        return self._bg_coordinators.get(loop)
 
     def _get_bg_coordinator(self) -> FairWriteCoordinator:
         if self._close_task is not None:
             raise RuntimeError("Background writes are closed")
         loop = asyncio.get_running_loop()
-        key = id(loop)
-        coord = self._bg_coordinators.get(key)
+        coord = self._bg_coordinators.get(loop)
         if coord is None:
             coord = FairWriteCoordinator(
                 self._flush_bg_stat_batch,
@@ -185,7 +188,7 @@ class SQLiteDatabase(BaseDatabase):
                 max_bg_age_ms=250.0,
                 max_consecutive_interactive=4,
             )
-            self._bg_coordinators[key] = coord
+            self._bg_coordinators[loop] = coord
         return coord
 
     async def _flush_bg_stat_batch(self, items: list[tuple[str, dict]]) -> None:
@@ -838,14 +841,22 @@ class SQLiteDatabase(BaseDatabase):
             session: AsyncSession
             now = datetime.now()
             start_time = now - timedelta(seconds=offset_sec)
+            ranked = (
+                select(
+                    col(PlatformStat.id),
+                    func.row_number().over(
+                        partition_by=col(PlatformStat.platform_id),
+                        order_by=(col(PlatformStat.timestamp).desc(), col(PlatformStat.id).desc()),
+                    ).label("position"),
+                )
+                .where(col(PlatformStat.timestamp) >= start_time)
+                .subquery()
+            )
             result = await session.execute(
-                text("""
-                SELECT * FROM platform_stats
-                WHERE timestamp >= :start_time
-                GROUP BY platform_id
-                ORDER BY timestamp DESC
-                """),
-                {"start_time": start_time},
+                select(PlatformStat)
+                .join(ranked, ranked.c.id == PlatformStat.id)
+                .where(ranked.c.position == 1)
+                .order_by(col(PlatformStat.timestamp).desc(), col(PlatformStat.id).desc())
             )
             return list(result.scalars().all())
 
@@ -999,11 +1010,11 @@ class SQLiteDatabase(BaseDatabase):
                 )[1:-1]
                 conditions.append(
                     or_(
-                        col(ConversationV2.title).ilike(f"%{search_query}%"),
-                        col(ConversationV2.user_id).ilike(f"%{search_query}%"),
-                        col(ConversationV2.conversation_id).ilike(f"%{search_query}%"),
-                        content_text.ilike(f"%{search_query}%"),
-                        content_text.ilike(f"%{escaped_search_query}%"),
+                        col(ConversationV2.title).icontains(search_query, autoescape=True),
+                        col(ConversationV2.user_id).icontains(search_query, autoescape=True),
+                        col(ConversationV2.conversation_id).icontains(search_query, autoescape=True),
+                        content_text.icontains(search_query, autoescape=True),
+                        content_text.icontains(escaped_search_query, autoescape=True),
                         _webchat_session_title_match(search_query),
                     )
                 )
@@ -1015,9 +1026,9 @@ class SQLiteDatabase(BaseDatabase):
                 )[1:-1]
                 conditions.append(
                     or_(
-                        col(ConversationV2.title).ilike(f"%{keyword_query}%"),
-                        content_text.ilike(f"%{keyword_query}%"),
-                        content_text.ilike(f"%{escaped_keyword_query}%"),
+                        col(ConversationV2.title).icontains(keyword_query, autoescape=True),
+                        content_text.icontains(keyword_query, autoescape=True),
+                        content_text.icontains(escaped_keyword_query, autoescape=True),
                         _webchat_session_title_match(keyword_query),
                     )
                 )
@@ -1026,7 +1037,7 @@ class SQLiteDatabase(BaseDatabase):
                 conditions.append(
                     or_(
                         *(
-                            col(ConversationV2.user_id).like(f"%:{msg_type}:%")
+                            col(ConversationV2.user_id).contains(f":{msg_type}:", autoescape=True)
                             for msg_type in message_types
                         )
                     )
@@ -1061,7 +1072,7 @@ class SQLiteDatabase(BaseDatabase):
                 )
             umo_query = str(kwargs.get("umo_query") or "").strip()
             if umo_query:
-                conditions.append(col(ConversationV2.user_id).ilike(f"%{umo_query}%"))
+                conditions.append(col(ConversationV2.user_id).icontains(umo_query, autoescape=True))
 
             if conditions:
                 base_query = base_query.where(*conditions)
@@ -2364,20 +2375,18 @@ class SQLiteDatabase(BaseDatabase):
 
             # 搜索筛选
             if search_query:
-                search_pattern = f"%{search_query}%"
                 base_query = base_query.where(
                     or_(
-                        col(Preference.scope_id).ilike(search_pattern),
-                        col(ConversationV2.title).ilike(search_pattern),
-                        col(Persona.persona_id).ilike(search_pattern),
+                        col(Preference.scope_id).icontains(search_query, autoescape=True),
+                        col(ConversationV2.title).icontains(search_query, autoescape=True),
+                        col(Persona.persona_id).icontains(search_query, autoescape=True),
                     ),
                 )
 
             # 平台筛选
             if platform:
-                platform_pattern = f"{platform}:%"
                 base_query = base_query.where(
-                    col(Preference.scope_id).like(platform_pattern),
+                    col(Preference.scope_id).startswith(f"{platform}:", autoescape=True),
                 )
 
             # 排序
@@ -2405,19 +2414,17 @@ class SQLiteDatabase(BaseDatabase):
 
             # 应用相同的搜索和平台筛选条件到计数查询
             if search_query:
-                search_pattern = f"%{search_query}%"
                 count_base_query = count_base_query.where(
                     or_(
-                        col(Preference.scope_id).ilike(search_pattern),
-                        col(ConversationV2.title).ilike(search_pattern),
-                        col(Persona.persona_id).ilike(search_pattern),
+                        col(Preference.scope_id).icontains(search_query, autoescape=True),
+                        col(ConversationV2.title).icontains(search_query, autoescape=True),
+                        col(Persona.persona_id).icontains(search_query, autoescape=True),
                     ),
                 )
 
             if platform:
-                platform_pattern = f"{platform}:%"
                 count_base_query = count_base_query.where(
-                    col(Preference.scope_id).like(platform_pattern),
+                    col(Preference.scope_id).startswith(f"{platform}:", autoescape=True),
                 )
 
             total_result = await session.execute(count_base_query)
@@ -3074,6 +3081,19 @@ class SQLiteDatabase(BaseDatabase):
                 if name is not None:
                     values["name"] = name
                 if parent_id is not NOT_GIVEN:
+                    if parent_id is not None:
+                        parents = dict((await session.execute(
+                            select(col(PersonaFolder.folder_id), col(PersonaFolder.parent_id))
+                        )).all())
+                        ancestor = parent_id
+                        visited = {folder_id}
+                        while ancestor is not None:
+                            if ancestor in visited:
+                                raise ValueError("Persona folder cycle")
+                            if ancestor not in parents:
+                                raise ValueError("Parent folder does not exist")
+                            visited.add(ancestor)
+                            ancestor = parents[ancestor]
                     values["parent_id"] = parent_id
                 if description is not NOT_GIVEN:
                     values["description"] = description

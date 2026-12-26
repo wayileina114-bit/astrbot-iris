@@ -90,7 +90,9 @@ class Provider(AbstractProvider):
     def get_keys(self) -> list[str]:
         """获得提供商 Key"""
         keys = self.provider_config.get("key", [""])
-        return keys or [""]
+        if isinstance(keys, str):
+            return [keys]
+        return list(keys) if keys else [""]
 
     @abc.abstractmethod
     def set_key(self, key: str) -> None:

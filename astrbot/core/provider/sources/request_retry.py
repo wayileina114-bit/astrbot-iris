@@ -1,8 +1,9 @@
+import asyncio
 import math
 import random
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import TypeVar
@@ -35,6 +36,50 @@ RATE_LIMIT_COOLDOWN_MAX_S = 600.0
 # ToolLoopAgentRunner, Context.llm_generate, proactive_schedule, and SoulService
 # observe one unified 429 cooldown state.
 PROVIDER_RATE_LIMIT_UNTIL: dict[str, float] = get_rate_limit_registry()._until
+
+
+# Keep background outage backoff separate from interactive 429 routing.
+_BACKGROUND_FAILURES: dict[str, tuple[int, float]] = {}
+
+
+class BackgroundProviderError(RuntimeError):
+    """A scheduled provider returned an error envelope without an exception."""
+
+
+class BackgroundProviderCoolingDown(RuntimeError):
+    """A scheduled request was deferred without contacting its provider."""
+
+
+@contextmanager
+def background_provider_call(provider_id: str) -> Iterator[None]:
+    """Back off repeated server errors without delaying interactive replies.
+
+    Args:
+        provider_id: Stable provider identifier shared by background jobs.
+
+    Raises:
+        BackgroundProviderCoolingDown: If the most recent failure is still cooling down.
+    """
+    if not provider_id:
+        yield
+        return
+    now = time.monotonic()
+    failures, until = _BACKGROUND_FAILURES.get(provider_id, (0, 0.0))
+    if now < until:
+        raise BackgroundProviderCoolingDown("Background provider cooldown")
+    try:
+        yield
+    except Exception as exc:
+        status = _get_status_code(exc)
+        if isinstance(exc, BackgroundProviderError) or (status is not None and 500 <= status <= 599):
+            now = time.monotonic()
+            failures, until = _BACKGROUND_FAILURES.get(provider_id, (0, 0.0))
+            failures = 1 if now - until > 3600 else min(4, failures + 1)
+            delay = (15, 60, 300, 900)[failures - 1]
+            _BACKGROUND_FAILURES[provider_id] = (failures, now + delay)
+        raise
+    else:
+        _BACKGROUND_FAILURES.pop(provider_id, None)
 
 
 def is_rate_limit_error(error: BaseException) -> bool:
@@ -138,6 +183,7 @@ def provider_rate_limit_remaining(
 def order_provider_ids_for_rate_limit(
     provider_ids: list[str],
     *,
+    background: bool = False,
     table: dict[str, float] | None = None,
 ) -> list[str]:
     """Place non-cooled-down providers first while preserving relative order."""
@@ -147,25 +193,31 @@ def order_provider_ids_for_rate_limit(
     now = time.monotonic()
     for pid in [pid for pid, until in target.items() if until <= now]:
         target.pop(pid, None)
-    ready = [pid for pid in provider_ids if not pid or target.get(pid, 0.0) <= now]
-    cooled = [pid for pid in provider_ids if pid and target.get(pid, 0.0) > now]
-    if ready and cooled:
-        return [*ready, *cooled]
-    return list(provider_ids)
+    def cooling(pid: str) -> bool:
+        return bool(pid) and (
+            target.get(pid, 0.0) > now
+            or (background and _BACKGROUND_FAILURES.get(pid, (0, 0.0))[1] > now)
+        )
+
+    return sorted(provider_ids, key=cooling)
 
 
 def _retry_wait_seconds(retry_state: RetryCallState) -> float:
     """Honor ``Retry-After`` when present; otherwise apply AWS Full Jitter backoff."""
+    error = retry_state.outcome.exception() if retry_state.outcome else None
+    return _retry_delay(error, retry_state.attempt_number)
+
+
+def _retry_delay(error: BaseException | None, attempt_number: int) -> float:
     min_s = float(REQUEST_RETRY_WAIT_MIN_S)
     max_s = float(REQUEST_RETRY_WAIT_MAX_S)
     if max_s <= 0:
         return 0.0
-    error = retry_state.outcome.exception() if retry_state.outcome else None
     if error is not None:
         retry_after = parse_retry_after_seconds(error, min_s=min_s, max_s=max_s)
         if retry_after is not None:
             return retry_after
-    attempt = max(1, int(retry_state.attempt_number or 1))
+    attempt = max(1, min(16, int(attempt_number or 1)))
     cap = min(max_s, max(min_s, float(2 ** (attempt - 1))))
     return random.uniform(0.0, cap)
 
@@ -229,6 +281,31 @@ def _is_retryable_provider_request_error(
     return status_code in REQUEST_RETRY_STATUS_CODES or 500 <= status_code <= 599
 
 
+async def wait_for_provider_retry(
+    error: Exception, *, attempt: int, limit: int
+) -> None:
+    """Delay a retry within the adapter's single pre-output attempt budget.
+
+    Args:
+        error: Provider exception before any response was emitted.
+        attempt: One-based count of attempts already made.
+        limit: Maximum number of submissions, including the first.
+
+    Raises:
+        Exception: The original error for permanent failures or exhausted limits.
+    """
+    if (
+        attempt >= limit
+        or getattr(getattr(error, "usage", None), "total", 0)
+        or not _is_retryable_provider_request_error(error, retry_rate_limits=True)
+    ):
+        raise error
+    delay = _retry_delay(error, attempt)
+    logger.warning("Transient provider error (%s), retrying %d/%d in %.2fs",
+                   type(error).__name__, attempt + 1, limit, delay)
+    await asyncio.sleep(delay)
+
+
 def _log_retry(
     provider_label: str,
     retry_state: RetryCallState,
@@ -238,7 +315,7 @@ def _log_retry(
     logger.warning(
         f"[{provider_label}] Request failed with retryable error; "
         f"retrying ({retry_state.attempt_number + 1}/{max_attempts}): "
-        f"{type(error).__name__}: {error}"
+        f"{type(error).__name__}"
     )
 
 

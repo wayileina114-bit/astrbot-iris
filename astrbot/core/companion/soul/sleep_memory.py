@@ -130,13 +130,40 @@ class SleepMemoryEngine:
         *,
         validate_dreams=None,
         desk_authority=None,
+        get_zone=None,
         tz: tzinfo | str | None = None,
     ):
         self.store = store
         self._validate_dreams = validate_dreams
+        self._get_zone = get_zone
         self._desk_authority = desk_authority
         self._tz = tz
         self._dream_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+
+    def _effective_tz(self, tz: tzinfo | str | None) -> tzinfo | str | None:
+        """Prefer the explicit caller or engine zone, then the current service zone."""
+        if tz is not None:
+            return tz
+        if self._tz is not None or self._get_zone is None:
+            return self._tz
+        return self._get_zone()
+
+    def cycle_cached(self, digest: Mapping, now: float, *, tz: tzinfo | str | None = None) -> bool:
+        """Check the daily cycle independently of digest availability.
+
+        Args:
+            digest: Previously authorized sleep digest with optional retry metadata.
+            now: Current Unix time.
+            tz: Optional local time zone override.
+
+        Returns:
+            Whether generation is settled or still backing off for this local day.
+        """
+        tz = self._effective_tz(tz)
+        if day_key(digest["built_at"], tz=tz) != day_key(now, tz=tz):
+            return False
+        retry_at = digest.get("dream_retry_at")
+        return retry_at is None or now < retry_at
 
     def _dream_lock(self, persona_id: str, domain_hash: str, today: str) -> asyncio.Lock:
         key = (persona_id, domain_hash, today)
@@ -231,7 +258,7 @@ class SleepMemoryEngine:
         tz: tzinfo | str | None = None,
     ) -> dict | None:
         now = time.time() if now_ts is None else now_ts
-        effective_tz = self._tz if tz is None else tz
+        effective_tz = self._effective_tz(tz)
         today = day_key(now, tz=effective_tz)
         scope = scope_tag or ("owner_private" if not domain or domain == "life" else "public_group")
         if scope not in {"owner_private", "public_life", "public_group"}:
@@ -366,13 +393,13 @@ class SleepMemoryEngine:
         tz: tzinfo | str | None = None, **_,
     ) -> dict:
         now = time.time() if now_ts is None else now_ts
-        effective_tz = self._tz if tz is None else tz
+        effective_tz = self._effective_tz(tz)
         scope = scope_tag or ("owner_private" if not domain or domain == "life" else "public_group")
         domain_hash = scope_domain_hash(domain)
         today = day_key(now, tz=effective_tz)
         async with self._dream_lock(persona_id, domain_hash, today):
             valid = await self.get_frozen_digest(persona_id=persona_id, domain=domain, viewer_scope=scope, now_ts=now)
-            if valid and day_key(valid["built_at"], tz=effective_tz) == today:
+            if valid and self.cycle_cached(valid, now, tz=effective_tz):
                 return {"state": "cached", **valid}
             compiled = await self.compile_memory_digest(persona_id=persona_id, domain=domain, records=records or [], scope_tag=scope, now_ts=now, tz=effective_tz)
             if compiled is None:
@@ -400,8 +427,10 @@ class SleepMemoryEngine:
                 ):
                     dream = existing
                     reused_existing = True
+            retry = {}
             if dream is None:
                 dream = await self.rem_dream_alchemy(
+                    retry=retry,
                     persona_id=persona_id, records=records or [], digest=compiled,
                     domain=domain, dream_generator=dream_generator or synthesizer, now_ts=now,
                     strict=dream_generator is not None, tz=effective_tz,
@@ -416,6 +445,15 @@ class SleepMemoryEngine:
                 "continuity_keys": list(compiled.get("continuity_keys") or ()),
                 "continuity_members": dict(continuity_members) if isinstance(continuity_members, Mapping) else {},
             }
+            if retry and dream is None:
+                # Keep the frozen digest available. Retry at most twice today,
+                # with fresh authority checks and fresh source records each time.
+                attempts = 1
+                if valid and day_key(valid["built_at"], tz=effective_tz) == today:
+                    attempts += valid.get("dream_failures", 0)
+                if attempts < 3:
+                    packed_atmo["_deps"]["dream_retry_at"] = now + 600 * attempts
+                    packed_atmo["_deps"]["dream_failures"] = attempts
             packed_atmo_json = json.dumps(packed_atmo, ensure_ascii=False)
 
             def write(conn):
@@ -458,7 +496,7 @@ class SleepMemoryEngine:
     ) -> dict | None:
         """Recompile and store only the digest text without generating any dream."""
         now = time.time() if now_ts is None else now_ts
-        effective_tz = self._tz if tz is None else tz
+        effective_tz = self._effective_tz(tz)
         scope = scope_tag or ("owner_private" if not domain or domain == "life" else "public_group")
         domain_hash = scope_domain_hash(domain)
         compiled = await self.compile_memory_digest(
@@ -490,9 +528,25 @@ class SleepMemoryEngine:
             "continuity_keys": merged_ckeys,
             "continuity_members": members_map,
         }
-        packed_json = json.dumps(packed, ensure_ascii=False)
-
         def write(conn):
+            # Preserve retry state from this exact scope inside the same write
+            # transaction. A concurrent successful dream must not be retried.
+            previous = conn.execute(
+                "SELECT built_at, atmosphere_summary_json FROM sleep_digests "
+                "WHERE persona_id=? AND domain_hash=? AND scope_tag=? AND valid_until>?",
+                (persona_id, domain_hash, scope, now),
+            ).fetchone()
+            if previous and day_key(previous[0], tz=effective_tz) == day_key(now, tz=effective_tz):
+                try:
+                    deps = json.loads(previous[1]).get("_deps", {})
+                    retry_at = deps.get("dream_retry_at")
+                    failures = deps.get("dream_failures")
+                except (AttributeError, TypeError, ValueError):
+                    retry_at, failures = None, None
+                if isinstance(retry_at, (int, float)) and isinstance(failures, int) and 0 < failures < 3:
+                    packed["_deps"].update(dream_retry_at=retry_at, dream_failures=failures)
+                    compiled.update(dream_retry_at=retry_at, dream_failures=failures)
+            packed_json = json.dumps(packed, ensure_ascii=False)
             conn.execute(
                 "INSERT INTO sleep_digests VALUES (?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(persona_id,domain_hash) DO UPDATE SET "
@@ -518,7 +572,7 @@ class SleepMemoryEngine:
         return compiled
 
     @staticmethod
-    async def _synthesize(generator: DreamGenerator, digest: Mapping, context: str, *, desk_clues: tuple, previous_titles: tuple):
+    async def _synthesize(generator: DreamGenerator, digest: Mapping, context: str, *, desk_clues: tuple, previous_titles: tuple, retry=None):
         try:
             return await asyncio.wait_for(generator({
                 "digest": context, "persona_id": digest["persona_id"],
@@ -526,6 +580,19 @@ class SleepMemoryEngine:
                 "desk_clues": desk_clues, "previous_titles": previous_titles,
             }), timeout=25)
         except Exception as exc:
+            from astrbot.core.provider.sources.request_retry import (
+                BackgroundProviderCoolingDown,
+                BackgroundProviderError,
+                _is_retryable_provider_request_error,
+                is_rate_limit_error,
+            )
+
+            if retry is not None and (
+                isinstance(exc, (TimeoutError, BackgroundProviderCoolingDown, BackgroundProviderError))
+                or is_rate_limit_error(exc)
+                or _is_retryable_provider_request_error(exc, retry_rate_limits=True)
+            ):
+                retry["transient"] = True
             logger.warning("REM dream synthesis failed (%s)", type(exc).__name__)
             return None
 
@@ -647,7 +714,7 @@ class SleepMemoryEngine:
         tz: tzinfo | str | None = None,
     ) -> dict | None:
         now = time.time() if now_ts is None else now_ts
-        effective_tz = self._tz if tz is None else tz
+        effective_tz = self._effective_tz(tz)
         domain_hash = scope_domain_hash(domain)
         today = day_key(now, tz=effective_tz)
         async with self._dream_lock(persona_id, domain_hash, today):
@@ -701,9 +768,10 @@ class SleepMemoryEngine:
         dream_id: str | None = None, now_ts: float | None = None, strict: bool = True,
         domain: str | None = None, manual: bool = False,
         tz: tzinfo | str | None = None,
+        retry: dict | None = None,
     ) -> dict | None:
         now = time.time() if now_ts is None else now_ts
-        effective_tz = self._tz if tz is None else tz
+        effective_tz = self._effective_tz(tz)
         today = day_key(now, tz=effective_tz)
         if digest is None:
             digest = await self.compile_memory_digest(
@@ -794,7 +862,7 @@ class SleepMemoryEngine:
             if mood_context := build_dream_context((), (), mood):
                 context += f"\n{mood_context}"
             generated = await self._synthesize(
-                dream_generator, digest, context, desk_clues=desk_clues, previous_titles=previous_titles,
+                dream_generator, digest, context, desk_clues=desk_clues, previous_titles=previous_titles, retry=retry,
             )
         parsed = self._parse_dream(generated, strict=dream_generator is not None and strict)
         if parsed is None:

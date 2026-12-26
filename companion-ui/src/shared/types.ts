@@ -297,6 +297,11 @@ export interface ModelRoutesSnapshot {
   participation_diagnostic?: {
     status?: string;
     outcome?: string;
+    // Legacy diagnostic field names returned by earlier hosts.
+    decision?: string;
+    model?: string;
+    reason?: string;
+    error_category?: string;
     final_decision?: string;
     final_model?: string;
     final_reason?: string;

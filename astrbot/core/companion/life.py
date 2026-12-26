@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
 from difflib import SequenceMatcher
+from inspect import getattr_static
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy import (
@@ -3373,11 +3374,27 @@ def _owner_private_event(config, event):
     if event is None or not getattr(event, "is_private_chat", lambda: False)():
         return False
     sender = str(getattr(event, "get_sender_id", lambda: "")())
+    platform = getattr(event, "get_platform_name", lambda: "")()
+    if isinstance(platform, str) and (platform == "aiocqhttp" or platform.startswith("onebot")):
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        missing = object()
+        for field, expected in (
+            ("sub_type", "friend"), ("message_type", "private"), ("post_type", "message"),
+            ("user_id", sender), ("self_id", str(getattr(event, "get_self_id", lambda: "")() or "")),
+        ):
+            value = raw.get(field, missing) if isinstance(raw, Mapping) else getattr_static(raw, field, missing)
+            if value is missing or not expected or str(value) != str(expected):
+                return False
+        if getattr(event, "get_group_id", lambda: "")() or sender == str(getattr(event, "get_self_id", lambda: "")()):
+            return False
     identity = _mapping(_mapping(config).get("identity"))
     owners = identity.get("owner_ids", [])
     return (
         capability_enabled(config, "identity")
+        and isinstance(owners, list)
+        and sender.isascii()
         and sender.isdecimal()
+        and sender.strip("0") != ""
         and any(
             str(owner).strip() == sender
             for owner in owners

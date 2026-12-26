@@ -44,6 +44,7 @@ tests/astrbot_plugin_openai
 dashboard/node_modules/
 dashboard/dist/
 companion-ui/dist/
+companion-ui/node_modules/
 .pnpm-store/
 package-lock.json
 yarn.lock

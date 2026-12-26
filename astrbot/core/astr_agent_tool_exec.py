@@ -32,6 +32,7 @@ from astrbot.core.message.message_event_result import (
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.provider.entites import ProviderRequest
 from astrbot.core.provider.register import llm_tools
+from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.tools.computer_tools import (
     CuaKeyboardTypeTool,
     CuaMouseClickTool,
@@ -285,39 +286,39 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
             provider_settings.get("sandbox", {}).get("booter"),
         )
 
-        # Keep persona semantics aligned with the main agent: tools=None means
-        # "all tools", including runtime computer-use tools.
-        if tools is None:
-            toolset = ToolSet()
-            handoff_names = {
-                tool.name
-                for tool in tool_mgr.func_list
-                if isinstance(tool, HandoffTool)
-            }
-            for registered_tool in tool_mgr.get_full_tool_set():
-                if registered_tool.name in handoff_names:
-                    continue
-                if registered_tool.active:
-                    toolset.add_tool(registered_tool)
-            for runtime_tool in runtime_computer_tools.values():
-                toolset.add_tool(runtime_tool)
-            return None if toolset.empty() else toolset
-
-        if not tools:
+        if tools == []:
             return None
-
+        # Resolve names against the guarded registry, including explicit
+        # agent tool lists. Never widen the persona's allowed set on handoff.
+        registry = tool_mgr.get_full_tool_set()
+        handoffs = {tool.name for tool in tool_mgr.func_list if isinstance(tool, HandoffTool)}
+        persona_tools = event.get_extra("_handoff_persona_tools")
+        main_tools = event.get_extra("_handoff_main_tools")
+        plugins = getattr(event, "plugins_name", None)
+        candidates = (
+            [*registry, *runtime_computer_tools.values()] if tools is None else tools
+        )
         toolset = ToolSet()
-        for tool_name_or_obj in tools:
-            if isinstance(tool_name_or_obj, str):
-                registered_tool = llm_tools.get_func(tool_name_or_obj)
-                if registered_tool and registered_tool.active:
-                    toolset.add_tool(registered_tool)
+        for item in candidates:
+            name = item if isinstance(item, str) else item.name
+            if name in handoffs:
+                continue
+            runtime_tool = runtime_computer_tools.get(name)
+            if runtime_tool is not None and main_tools is not None and name not in main_tools:
+                continue
+            if persona_tools is not None and name not in persona_tools:
+                if not (persona_tools and runtime_tool and main_tools and name in main_tools):
                     continue
-                runtime_tool = runtime_computer_tools.get(tool_name_or_obj)
-                if runtime_tool:
-                    toolset.add_tool(runtime_tool)
-            elif isinstance(tool_name_or_obj, FunctionTool):
-                toolset.add_tool(tool_name_or_obj)
+            # Treat inline objects as references. Only the guarded registration
+            # or the selected runtime's builtin supplies executable code.
+            tool = runtime_tool or registry.get_tool(name)
+            if tool is None or not tool.active or isinstance(tool, HandoffTool):
+                continue
+            if plugins is not None:
+                owner = SessionPluginManager.tool_plugin_name(tool)
+                if owner is not None and owner not in plugins:
+                    continue
+            toolset.add_tool(tool)
         return None if toolset.empty() else toolset
 
     @classmethod
@@ -350,6 +351,9 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
 
         # Build handoff toolset from registered tools plus runtime computer tools.
         toolset = cls._build_handoff_toolset(run_context, tool.agent.tools)
+        toolset = await SessionPluginManager.filter_tools_by_session(
+            run_context.context.event, toolset
+        )
 
         ctx = run_context.context.context
         event = run_context.context.event

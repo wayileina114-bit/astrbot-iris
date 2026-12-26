@@ -246,7 +246,7 @@ class KBSQLiteDatabase:
         async with self.get_db() as session:
             stmt = select(KBDocument).where(col(KBDocument.kb_id) == kb_id)
             if search:
-                stmt = stmt.where(col(KBDocument.doc_name).contains(search))
+                stmt = stmt.where(col(KBDocument.doc_name).contains(search, autoescape=True))
             stmt = (
                 stmt.offset(offset).limit(limit).order_by(desc(KBDocument.created_at))
             )
@@ -268,7 +268,7 @@ class KBSQLiteDatabase:
                 col(KBDocument.kb_id) == kb_id,
             )
             if search:
-                stmt = stmt.where(col(KBDocument.doc_name).contains(search))
+                stmt = stmt.where(col(KBDocument.doc_name).contains(search, autoescape=True))
             result = await session.execute(stmt)
             return result.scalar() or 0
 

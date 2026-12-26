@@ -1,8 +1,7 @@
 import inspect
-import os
 import uuid
 from collections.abc import Awaitable, Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, ClassVar
 
 from deprecated import deprecated
@@ -282,9 +281,19 @@ class StarTools:
         if not plugin_name:
             raise ValueError("Unable to resolve plugin name")
 
-        data_dir = Path(
-            os.path.join(get_astrbot_data_path(), "plugin_data", plugin_name),
-        )
+        root = (Path(get_astrbot_data_path()) / "plugin_data").resolve()
+        data_dir = root / plugin_name
+        if (
+            data_dir.name != plugin_name
+            or "\\" in plugin_name
+            or ":" in plugin_name
+            or plugin_name.endswith((".", " "))
+            or PureWindowsPath(plugin_name).is_reserved()
+            or data_dir.resolve().parent != root
+            or data_dir.is_symlink()
+            or data_dir.is_junction()
+        ):
+            raise ValueError("Invalid plugin data directory")
 
         try:
             ensure_dir(data_dir)

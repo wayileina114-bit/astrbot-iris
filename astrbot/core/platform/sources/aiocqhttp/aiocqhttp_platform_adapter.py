@@ -14,9 +14,18 @@ from aiocqhttp.exceptions import ActionFailed
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
-from astrbot.api.message_components import *
+from astrbot.api.message_components import (
+    At,
+    ComponentTypes,
+    File,
+    Json,
+    Plain,
+    Poke,
+    Reply,
+)
 from astrbot.api.platform import (
     AstrBotMessage,
+    Group,
     MessageMember,
     MessageType,
     Platform,
@@ -32,7 +41,6 @@ from astrbot.core.platform_state import PlatformSendBlocked
 from astrbot.core.source_manager import SourceManager
 
 from ...register import register_platform_adapter
-from .aiocqhttp_message_event import *
 from .aiocqhttp_message_event import AiocqhttpMessageEvent
 
 
@@ -54,8 +62,8 @@ class AiocqhttpAdapter(Platform):
         self._received_message_ids: OrderedDict[tuple[str, ...], None] = OrderedDict()
         self._friend_ids_cache: dict[str, tuple[float, frozenset[str]]] = {}
         self._account_ready_callback = None
-        self.host = platform_config["ws_reverse_host"]
-        self.port = platform_config["ws_reverse_port"]
+        self.host = platform_config.get("ws_reverse_host")
+        self.port = platform_config.get("ws_reverse_port")
 
         self.metadata = PlatformMetadata(
             name="aiocqhttp",
@@ -440,8 +448,12 @@ class AiocqhttpAdapter(Platform):
                                     file_id=m["data"]["file_id"],
                                     **routing_params,
                                 )
-                            if ret and "url" in ret:
-                                file_url = ret["url"]  # https
+                            if (
+                                isinstance(ret, dict)
+                                and isinstance(ret.get("url"), str)
+                                and ret["url"].strip()
+                            ):
+                                file_url = ret["url"]
                                 # 优先从 API 返回值获取文件名，其次从原始消息数据获取
                                 file_name = (
                                     ret.get("file_name", "")
@@ -452,7 +464,7 @@ class AiocqhttpAdapter(Platform):
                                 a = File(name=file_name, url=file_url)
                                 abm.message.append(a)
                             else:
-                                logger.error(f"获取文件失败: {ret}")
+                                logger.warning("OneBot returned no usable file URL.")
 
                         except ActionFailed as e:
                             info = getattr(e, "result", None)
@@ -619,11 +631,11 @@ class AiocqhttpAdapter(Platform):
         return abm
 
     def run(self) -> Awaitable[Any]:
-        if not self.host or not self.port:
-            logger.warning(
-                "aiocqhttp: 未配置 ws_reverse_host 或 ws_reverse_port，将使用默认值：http://0.0.0.0:6199",
-            )
-            self.host = "0.0.0.0"
+        if not self.host:
+            logger.warning("OneBot reverse host unset, using loopback.")
+            self.host = "127.0.0.1"
+        if not self.port:
+            logger.warning("OneBot reverse port unset, using 6199.")
             self.port = 6199
 
         coro = self.bot.run_task(
@@ -632,8 +644,6 @@ class AiocqhttpAdapter(Platform):
             shutdown_trigger=self.shutdown_trigger_placeholder,
         )
 
-        for handler in logging.root.handlers[:]:
-            logging.root.removeHandler(handler)
         logging.getLogger("aiocqhttp").setLevel(logging.ERROR)
         self.shutdown_event = asyncio.Event()
         return coro

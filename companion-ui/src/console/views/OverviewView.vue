@@ -11,9 +11,9 @@ import {
   Terminal,
   Activity,
 } from '@lucide/vue';
-import { NAV_ITEMS } from '@shared/nav';
+import { NAV_ITEMS, type NavTarget } from '@shared/nav';
 import { formatRelativeTime, type ThemePolarity } from '@shared/bridge';
-import type { DeskState, LifeOverview, ScreenId, StatusPayload } from '@shared/types';
+import type { DeskState, LifeOverview, StatusPayload } from '@shared/types';
 import { SCREEN_ICONS } from '../icons';
 import SquircleIcon from '@shared/components/SquircleIcon.vue';
 import MicroVial from '@shared/components/MicroVial.vue';
@@ -29,7 +29,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  navigate: [screen: ScreenId];
+  navigate: [screen: NavTarget];
   refresh: [];
 }>();
 

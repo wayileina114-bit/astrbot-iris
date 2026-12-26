@@ -46,14 +46,15 @@ class ContentSafetyCheckStage(Stage):
             self.strategy_selector.check, "\n".join(texts)
         )
         if not ok:
-            if event.is_at_or_wake_command:
-                event.set_result(
-                    MessageEventResult().message(
-                        "Your message or the model response contains inappropriate "
-                        "content and has been blocked.",
-                    ),
-                )
-                yield
+            # Stop before yielding or awaiting delivery. The scheduler runs all
+            # remaining stages on each yield from a non-stopped event.
             event.stop_event()
-            logger.info(f"Content safety check failed: {info}")
-            return
+            logger.info("Content safety check failed: %s", info)
+            if event.is_at_or_wake_command:
+                notice = MessageEventResult().message(
+                    "Your message or the model response contains inappropriate "
+                    "content and has been blocked.",
+                )
+                event.set_result(notice.stop_event())
+                await event.send(notice)
+                yield

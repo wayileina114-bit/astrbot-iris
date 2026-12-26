@@ -11,6 +11,7 @@ export interface HeaderSlotAction {
 }
 
 export interface HeaderSlotSpec {
+  active?: boolean;
   title?: string;
   tabs: HeaderSlotTab[];
   activeTab?: string;
@@ -34,6 +35,7 @@ export type HeaderCommandHandler = (cmd: { kind: 'tab' | 'action'; id: string })
 
 export interface PluginBridge {
   ready(): Promise<void>;
+  getHostOrigin?(): string;
   apiGet<T = any>(path: string, params?: Record<string, any>): Promise<T>;
   apiPost<T = any>(path: string, body?: Record<string, any>): Promise<T>;
   download?(path: string, params?: Record<string, any>): Promise<void>;
@@ -92,8 +94,9 @@ function isEmbeddedFrame(): boolean {
 
 function getAllowedHostOrigin(): string | null {
   try {
-    const origin = window.location.origin;
-    if (origin && origin !== 'null') {
+    const raw = window.AstrBotPluginView || window.AstrBotPluginPage;
+    const origin = raw?.getHostOrigin?.() ?? new URL(window.location.href).origin;
+    if (origin && origin !== 'null' && origin !== '*') {
       return origin;
     }
   } catch {
@@ -242,7 +245,7 @@ export function getBridge(): PluginBridge | null {
     forwardHostShortcut,
     onHostCapabilities,
     isEmbedded: typeof raw.isEmbedded === 'boolean' ? raw.isEmbedded : embedded,
-    hostHeaderSlot: Boolean(raw.hostHeaderSlot),
+    get hostHeaderSlot() { return Boolean(raw.hostHeaderSlot); },
   };
   return cachedBridge;
 }

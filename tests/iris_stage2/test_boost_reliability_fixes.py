@@ -726,7 +726,10 @@ def test_button_registry_bounded_lru_and_sqlite_reload(tmp_path):
     assert len(reg._cache) == 3
 
 
-def test_finalize_nextgen_turn_telemetry_backfills_mood_vector():
+@pytest.mark.parametrize(
+    ("authorized", "realm"), [(True, "private"), (False, "private"), (False, "other_private")]
+)
+def test_finalize_nextgen_turn_telemetry_backfills_mood_vector(monkeypatch, authorized, realm):
     """finalize_nextgen_turn_telemetry fills mood_vector from updated turn_ctx.mood_state."""
     recorded = []
     fake_telemetry = SimpleNamespace(
@@ -744,8 +747,13 @@ def test_finalize_nextgen_turn_telemetry_backfills_mood_vector():
         get_group_id=lambda: "",
         get_sender_id=lambda: "200",
     )
+    monkeypatch.setattr(
+        "astrbot.core.companion.soul.service.verified_owner_turn_domain",
+        lambda *_args, **_kwargs: "test-owner-domain" if authorized else None,
+    )
     turn_ctx = ensure_companion_turn_context(plugin_ctx, ev)
     assert turn_ctx is not None
+    assert (turn_ctx.owner_domain is not None) == authorized
     turn_ctx.set_mood_state(
         {
             "warmth": 0.71234,
@@ -766,10 +774,14 @@ def test_finalize_nextgen_turn_telemetry_backfills_mood_vector():
         "mood_vector": {},
         "restraint_mode": "normal",
         "aesthetic_tags": [],
-        "realm_kind": "private",
+        "realm_kind": realm,
     }
     finalize_nextgen_turn_telemetry(ev, req, plugin_ctx)
     assert len(recorded) == 1
+    if not authorized:
+        assert recorded[0]["mood_vector"] == {}
+        assert recorded[0]["restraint_mode"] == "normal"
+        return
     assert recorded[0]["mood_vector"] == {
         "warmth": 0.7123,
         "energy": 0.65,

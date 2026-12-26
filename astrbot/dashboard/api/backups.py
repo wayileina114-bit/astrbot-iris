@@ -340,6 +340,16 @@ async def download_backup(
     return _download_backup(filename=filename, token=token, service=service)
 
 
+@legacy_router.post("/download")
+async def download_dashboard_backup_form(
+    filename: str = Form(),
+    token: str = Form(),
+    service: BackupService = Depends(get_service),
+):
+    """Stream a native browser download without putting credentials in the URL."""
+    return _download_backup(filename=filename, token=token, service=service)
+
+
 @legacy_router.get("/download")
 async def download_dashboard_backup(
     filename: str | None = Query(default=None),

@@ -456,6 +456,7 @@ def _make_qzone_event(bot_id="10001", sender_id="10001"):
     return SimpleNamespace(
         get_self_id=lambda: bot_id,
         get_sender_id=lambda: sender_id,
+        get_group_id=lambda: "",
         get_extra=lambda key, default=None: extras.get(key, default),
     )
 
@@ -466,6 +467,7 @@ async def test_f03_m46_comment_patrol_partial_success_sticky_unresolved_and_hone
 ):
     def build_auto(participation_outcomes):
         auto = HostQzoneAutomation.__new__(HostQzoneAutomation)
+        auto.context = SimpleNamespace(companion_configuration=None)
         auto._active = True
         auto.authorize = AsyncMock(return_value=True)
         auto._reconcile_retained_comments = AsyncMock()

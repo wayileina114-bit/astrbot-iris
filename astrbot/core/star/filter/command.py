@@ -136,7 +136,11 @@ class CommandFilter(HandlerFilter):
                     elif isinstance(param_type_or_default_val, str):
                         # 如果 param_type_or_default_val 是字符串，直接赋值
                         result[param_name] = params[i]
-                    elif isinstance(param_type_or_default_val, bool):
+                    elif (
+                        param_type_or_default_val is bool
+                        or isinstance(param_type_or_default_val, bool)
+                        or unwrap_optional(param_type_or_default_val) == (bool,)
+                    ):
                         # 处理布尔类型
                         lower_param = str(params[i]).lower()
                         if lower_param in ["true", "yes", "1"]:
@@ -198,10 +202,11 @@ class CommandFilter(HandlerFilter):
         # 检查是否以指令开头
         message_str = re.sub(r"\s+", " ", event.get_message_str().strip())
         ok = False
-        for full_cmd in self.get_complete_command_names():
+        for full_cmd in sorted(self.get_complete_command_names(), key=len, reverse=True):
             if message_str.startswith(f"{full_cmd} ") or message_str == full_cmd:
                 ok = True
                 message_str = message_str[len(full_cmd) :].strip()
+                break
         if not ok:
             return False
 

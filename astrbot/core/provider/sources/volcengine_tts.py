@@ -2,8 +2,8 @@ import asyncio
 import base64
 import json
 import os
-import traceback
 import uuid
+from pathlib import Path
 
 import aiohttp
 
@@ -69,10 +69,6 @@ class ProviderVolcengineTTS(TTSProvider):
 
         payload = self._build_request_payload(text)
 
-        logger.debug(f"请求头: {headers}")
-        logger.debug(f"请求 URL: {self.api_base}")
-        logger.debug(f"请求体: {json.dumps(payload, ensure_ascii=False)[:100]}...")
-
         try:
             async with (
                 aiohttp.ClientSession(headers=self.request_headers) as session,
@@ -86,7 +82,6 @@ class ProviderVolcengineTTS(TTSProvider):
                 logger.debug(f"响应状态码: {response.status}")
 
                 response_text = await response.text()
-                logger.debug(f"响应内容: {response_text[:200]}...")
 
                 if response.status == 200:
                     resp_data = json.loads(response_text)
@@ -101,20 +96,11 @@ class ProviderVolcengineTTS(TTSProvider):
                             f"volcengine_tts_{generate_timestamp_id()}.mp3",
                         )
 
-                        loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(
-                            None,
-                            lambda: open(file_path, "wb").write(audio_data),
-                        )
+                        await asyncio.to_thread(Path(file_path).write_bytes, audio_data)
 
                         return file_path
-                    error_msg = resp_data.get("message", "未知错误")
-                    raise Exception(f"火山引擎 TTS API 返回错误: {error_msg}")
-                raise Exception(
-                    f"火山引擎 TTS API 请求失败: {response.status}, {response_text}",
-                )
-
-        except Exception as e:
-            error_details = traceback.format_exc()
-            logger.debug(f"火山引擎 TTS 异常详情: {error_details}")
-            raise Exception(f"火山引擎 TTS 异常: {e!s}")
+                    raise ValueError("Volcengine TTS returned no audio")
+                raise RuntimeError(f"Volcengine TTS failed (HTTP {response.status})")
+        except Exception as exc:
+            logger.debug("Volcengine TTS failed: %s", type(exc).__name__)
+            raise

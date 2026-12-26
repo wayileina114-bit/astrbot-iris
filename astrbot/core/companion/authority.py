@@ -212,7 +212,7 @@ async def domain_derivation_available(
         dep_check = getattr(authority, "_interpretation_dependencies_available", None)
         if not callable(dep_check):
             return False
-        return bool(await dep_check(session, event, payload))
+        return bool(await dep_check(session, event, payload, for_injection=for_injection))
     if has_retained:
         return False
     scope = _scope_from_domain(domain)
@@ -1341,6 +1341,7 @@ class CompanionAuthority:
                         session,
                         event,
                         payload,
+                        for_injection=for_injection,
                         _prevalidated_native=(
                             prevalidated_native
                             if session.info.get("_delivery_check_epoch", 0)
@@ -1411,6 +1412,7 @@ class CompanionAuthority:
         event,
         payload,
         *additional_payloads,
+        for_injection=False,
         _prevalidated_native=None,
         _call_memo=None,
     ):
@@ -1422,6 +1424,7 @@ class CompanionAuthority:
             payload: Stored interpretation; models cannot supply derivation metadata.
             additional_payloads: Other interpretations in the same all-or-nothing
                 reference, validated in this same transaction.
+            for_injection: Apply automatic injection limits to every ancestor.
 
         Returns:
             Whether all exact consumed interpretations remain current and authorized.
@@ -1745,7 +1748,7 @@ class CompanionAuthority:
                         if decoded_cache is not None:
                             decoded_cache[dkey] = (content, parsed_refs)
                     if not _call_legacy_available(
-                        self, content, is_private=is_private
+                        self, content, is_private=is_private, for_injection=for_injection
                     ):
                         return False
                     if kind in ("retained_timeline", "retained_relationship"):

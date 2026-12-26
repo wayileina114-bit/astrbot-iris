@@ -1103,7 +1103,9 @@ class HostDrawing:
                 disabled = (preference.value or {}).get("val", []) if preference else []
                 if not isinstance(disabled, list) or "life_share_artwork" in disabled:
                     return False
-                async with authority._feedback_transaction(actual_event, prepared, []):
+                async with authority._feedback_transaction(
+                    actual_event, prepared, [], read_only=True
+                ):
                     pass
                 current = await read_shareable_life_artwork(
                     database, entry_id, owner_private=private
@@ -1234,7 +1236,7 @@ class HostDrawing:
                 if not isinstance(disabled, list) or tool_name in disabled:
                     return False
             async with self.context.companion._feedback_transaction(
-                event, prepared, []
+                event, prepared, [], read_only=True
             ):
                 pass
             missing_attachment = False
@@ -2007,7 +2009,9 @@ class HostDrawing:
         ):
             return unavailable
         try:
-            async with authority._feedback_transaction(event, prepared, []):
+            async with authority._feedback_transaction(
+                event, prepared, [], read_only=True
+            ):
                 pass
         except (ValueError, RuntimeError):
             return unavailable
@@ -2166,7 +2170,7 @@ class HostDrawing:
             return {"state": "unavailable"}
         try:
             async with self.context.companion._feedback_transaction(
-                event, prepared, []
+                event, prepared, [], read_only=True
             ):
                 pass
             for reference in request["selection"]["references"]:
@@ -2293,7 +2297,7 @@ class HostDrawing:
             if not self._policy(event, source, grant):
                 return {"state": "permission_denied"}
             async with self.context.companion._feedback_transaction(
-                event, prepared, []
+                event, prepared, [], read_only=True
             ):
                 pass
             configuration = self.context.companion_configuration["drawing"]
@@ -2312,7 +2316,7 @@ class HostDrawing:
             if self._catalog is not catalog or not self._policy(event, source, grant):
                 return {"state": "unavailable"}
             async with self.context.companion._feedback_transaction(
-                event, prepared, []
+                event, prepared, [], read_only=True
             ):
                 pass
             return result

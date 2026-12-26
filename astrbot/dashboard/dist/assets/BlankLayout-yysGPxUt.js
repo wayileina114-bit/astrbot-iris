@@ -1,0 +1,1 @@
+import{d as e,a8 as a,w as t,ch as o,f as s,g as n,ci as r,o as c}from"./index-DvFsdct1.js";const l=e({__name:"BlankLayout",setup(p){return(u,_)=>(c(),a(o,null,{default:t(()=>[s(n(r))]),_:1}))}});export{l as default};

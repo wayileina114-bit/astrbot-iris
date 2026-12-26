@@ -1109,23 +1109,23 @@ class InternalAgentSubStage(Stage):
                                 "standard streaming mode."
                             )
 
-                        # 使用 run_live_agent，总是使用流式响应
-                        event.set_result(
-                            MessageEventResult()
-                            .set_result_content_type(ResultContentType.STREAMING_RESULT)
-                            .set_async_stream(
-                                run_live_agent(
-                                    agent_runner,
-                                    tts_provider,
-                                    self.max_step,
-                                    self.show_tool_use,
-                                    self.show_tool_call_result,
-                                    show_reasoning=show_reasoning,
-                                    buffer_intermediate_messages=self.buffer_intermediate_messages,
-                                ),
-                            ),
-                        )
-                        yield
+                        async with aclosing(
+                            run_live_agent(
+                                agent_runner,
+                                tts_provider,
+                                self.max_step,
+                                self.show_tool_use,
+                                self.show_tool_call_result,
+                                show_reasoning=show_reasoning,
+                                buffer_intermediate_messages=self.buffer_intermediate_messages,
+                            )
+                        ) as live_stream:
+                            event.set_result(
+                                MessageEventResult()
+                                .set_result_content_type(ResultContentType.STREAMING_RESULT)
+                                .set_async_stream(live_stream)
+                            )
+                            yield
 
                     elif streaming_response and not stream_to_general:
                         # 流式响应
@@ -1526,6 +1526,8 @@ class InternalAgentSubStage(Stage):
                         ),
                     )
             raise
+        finally:
+            await stream.aclose()
 
     async def _save_to_history(
         self,

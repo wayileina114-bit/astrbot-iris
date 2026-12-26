@@ -360,14 +360,15 @@ async def test_gemini_stream_keeps_conversation_header_until_consumed(
     )
     observed_headers: list[str | None] = []
 
-    async def fake_stream():
-        observed_headers.append(headers.get("x-astrbot-conversation-id"))
+    async def fake_stream(config):
+        observed_headers.append(config.http_options.headers.get("x-astrbot-conversation-id"))
+        assert "x-astrbot-conversation-id" not in headers
         yield _gemini_stream_chunk(text="ok")
 
-    async def fake_retry(provider_name, request_factory, max_attempts=None):
-        return fake_stream()
+    async def generate_stream(*, config, **kwargs):
+        return fake_stream(config)
 
-    monkeypatch.setattr(gemini_source, "retry_provider_request", fake_retry)
+    monkeypatch.setattr(provider.client.models, "generate_content_stream", generate_stream)
     responses = [
         response
         async for response in provider._query_stream(

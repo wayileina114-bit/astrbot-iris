@@ -8,6 +8,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, get_args
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from astrbot.core import file_token_service, logger
@@ -464,6 +465,17 @@ def _protected_2fa_config_changed(old_config: dict, new_config: dict) -> bool:
     )
 
 
+def _check_restricted_settings(config: dict) -> None:
+    """Reject privileged settings submitted by scoped configuration clients."""
+    if "dashboard" in config:
+        raise ApiError("Dashboard configuration requires full access", status_code=403)
+    provider_settings = config.get("provider_settings", {})
+    if not isinstance(provider_settings, dict) or any(
+        key in provider_settings for key in ("sandbox", "computer_use_runtime")
+    ):
+        raise ApiError("Sandbox configuration requires full access", status_code=403)
+
+
 async def _validate_neo_connectivity(post_config: dict) -> str | None:
     ps = post_config.get("provider_settings", {})
     runtime = ps.get("computer_use_runtime", "none")
@@ -477,7 +489,26 @@ async def _validate_neo_connectivity(post_config: dict) -> str | None:
     if not endpoint:
         return "⚠️ Shipyard Neo endpoint 未设置"
 
-    access_token = sandbox.get("shipyard_neo_access_token", "")
+    from astrbot.core.utils.public_http import public_http_session
+
+    try:
+        target = urlsplit(endpoint)
+        local = target.hostname in {"127.0.0.1", "::1", "localhost"}
+        if (
+            target.scheme not in {"http", "https"}
+            or not target.hostname
+            or target.username is not None
+            or target.password is not None
+            or target.query or target.fragment
+            or (local and (not target.port or target.path or target.netloc.lower() not in {
+                f"localhost:{target.port}", f"127.0.0.1:{target.port}", f"[::1]:{target.port}"
+            }))
+        ):
+            raise ValueError
+    except ValueError:
+        return "⚠️ Bay 地址格式有误，已跳过健康检查。"
+
+    access_token = str(sandbox.get("shipyard_neo_access_token") or "").strip()
     if not access_token:
         from astrbot.core.computer.computer_client import _discover_bay_credentials
 
@@ -491,20 +522,23 @@ async def _validate_neo_connectivity(post_config: dict) -> str | None:
 
     import aiohttp
 
+    # An explicit or discovered token establishes the configured endpoint.
+    # Never forward it to the unauthenticated check or follow a redirect.
     health_url = f"{endpoint}/health"
     try:
-        async with aiohttp.ClientSession() as session:
+        async with (aiohttp.ClientSession() if local else public_http_session()) as session:
             async with session.get(
                 health_url,
+                allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=5),
             ) as resp:
                 if resp.status != 200:
                     return (
                         f"⚠️ Bay 健康检查失败 (HTTP {resp.status})，"
-                        f"请确认 Bay 正在运行: {endpoint}"
+                        "请确认 Bay 正在运行。"
                     )
     except Exception:
-        return f"⚠️ 无法连接 Bay ({endpoint})，请确认 Bay 已启动。"
+        return "⚠️ 无法连接 Bay，请确认 Bay 已启动。"
 
     return None
 
@@ -618,12 +652,14 @@ class ConfigProfileService:
         config: dict | None,
         *,
         allow_admin_id_change: bool = True,
+        allow_dashboard_change: bool = True,
     ) -> dict:
         """Create a config profile with explicit admin-ID permission.
 
         Args:
             name: Display name for the new profile.
             config: Optional initial config content.
+            allow_dashboard_change: Whether the caller may submit dashboard settings.
             allow_admin_id_change: Whether caller may define non-default admin IDs.
 
         Returns:
@@ -643,6 +679,8 @@ class ConfigProfileService:
                 "config:edit_admin scope is required to change admins_id",
                 status_code=403,
             )
+        if not allow_dashboard_change and isinstance(config, dict):
+            _check_restricted_settings(config)
         profile_config = copy.deepcopy(config or DEFAULT_CONFIG)
         if "agent_runner" in profile_config:
             profile_config["agent_runner"] = normalize_agent_runner(
@@ -705,6 +743,7 @@ class ConfigProfileService:
         *,
         two_factor_code: str | None = None,
         allow_admin_id_change: bool = True,
+        allow_dashboard_change: bool = True,
     ) -> str | None:
         """Update a config profile with explicit admin-ID permission.
 
@@ -712,6 +751,7 @@ class ConfigProfileService:
             config_id: Identifier of the profile to update.
             config: Complete replacement config content.
             two_factor_code: Optional TOTP code for protected dashboard changes.
+            allow_dashboard_change: Whether the caller may submit dashboard settings.
             allow_admin_id_change: Whether caller may change administrator IDs.
 
         Returns:
@@ -739,6 +779,19 @@ class ConfigProfileService:
                 "config:edit_admin scope is required to change admins_id",
                 status_code=403,
             )
+        if not allow_dashboard_change:
+            _check_restricted_settings(config)
+            for key in ("sandbox", "computer_use_runtime"):
+                if key in current_config.get("provider_settings", {}):
+                    _set_nested_value(
+                        config, ("provider_settings", key),
+                        copy.deepcopy(current_config["provider_settings"][key]),
+                    )
+        # Scoped reads omit dashboard. An ordinary round trip must preserve
+        # secrets, TOTP and admin IDs even for full-replacement saves.
+        for key in ("admins_id", "dashboard"):
+            if key not in config and key in current_config:
+                config[key] = copy.deepcopy(current_config[key])
         protected_2fa_changed = _protected_2fa_config_changed(current_config, config)
         if (
             is_totp_enabled(current_config)
@@ -751,11 +804,18 @@ class ConfigProfileService:
                 data={"totp_required": True},
             )
 
-        if not _get_nested_value(config, ("dashboard", "totp", "enable")):
+        if allow_dashboard_change and not _get_nested_value(config, ("dashboard", "totp", "enable")):
             _set_nested_value(config, ("dashboard", "totp", "secret"), "")
             _set_nested_value(config, ("dashboard", "totp", "recovery_code_hash"), "")
 
-        set_pending_totp_secret(None)
+        if allow_dashboard_change:
+            if protected_2fa_changed or any(
+                _get_nested_value(config, ("dashboard", field))
+                != _get_nested_value(current_config, ("dashboard", field))
+                for field in ("username", "password", "pbkdf2_password")
+            ):
+                _set_nested_value(config, ("dashboard", "jwt_secret"), os.urandom(32).hex())
+            set_pending_totp_secret(None)
         save_config(
             config, self.acm.confs[config_id], is_core=True, runtime=self.runtime
         )
@@ -765,7 +825,7 @@ class ConfigProfileService:
         if protected_2fa_changed and self.db is not None:
             await revoke_user_trusted_devices(self.db)
         await self.core_lifecycle.reload_pipeline_scheduler(config_id)
-        warning = await _validate_neo_connectivity(config)
+        warning = await _validate_neo_connectivity(config) if allow_dashboard_change else None
         if warning:
             return f"保存成功。{warning}"
         return "保存成功~"

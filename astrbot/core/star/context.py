@@ -147,12 +147,10 @@ class PlatformManagerProtocol(Protocol):
 class Context:
     """暴露给插件的接口上下文。"""
 
-    registered_web_apis: list[RegisteredWebApi] = []
     html_renderer: HtmlRenderer
     """Text-to-image renderer, injected by the core lifecycle after creation."""
 
     # 向后兼容的变量
-    _register_tasks: list[Awaitable] = []
     _star_manager = None
 
     def __init__(
@@ -170,6 +168,8 @@ class Context:
         cron_manager: CronJobManager,
         subagent_orchestrator: SubAgentOrchestrator | None = None,
     ) -> None:
+        self.registered_web_apis: list[RegisteredWebApi] = []
+        self._register_tasks: list[Awaitable] = []
         self._event_queue = event_queue
         """事件队列。消息平台通过事件队列传递消息事件。"""
         self._config = config
@@ -917,6 +917,20 @@ class Context:
                 logger.warning("Replacing existing LLM tool: " + tool.name)
                 self.provider_manager.llm_tools.remove_func(tool.name)
             self.provider_manager.llm_tools.func_list.append(tool)
+
+    def unregister_web_apis(self, module_prefix: str) -> None:
+        """Remove only endpoints owned by a plugin package.
+
+        Args:
+            module_prefix: Qualified plugin package or module name.
+        """
+        if not module_prefix:
+            return
+        for api in self.registered_web_apis.copy():
+            handler = api[1]
+            module = getattr(getattr(handler, "func", handler), "__module__", "") or ""
+            if module == module_prefix or module.startswith(module_prefix + "."):
+                self.registered_web_apis.remove(api)
 
     def register_web_api(
         self,

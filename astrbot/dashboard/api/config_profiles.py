@@ -66,6 +66,24 @@ def _model_dict(payload) -> dict[str, Any]:
     return payload.model_dump(exclude_none=True)
 
 
+def _can_manage_dashboard(auth: AuthContext) -> bool:
+    return auth.via != "api_key" or "*" in auth.scopes
+
+
+def _profile_response(data: dict, auth: AuthContext):
+    # Never hand a scoped config client the credentials it cannot manage.
+    if not _can_manage_dashboard(auth) and isinstance(data.get("config"), dict):
+        config = dict(data["config"])
+        config.pop("dashboard", None)
+        if isinstance(config.get("provider_settings"), dict):
+            settings = dict(config["provider_settings"])
+            settings.pop("sandbox", None)
+            settings.pop("computer_use_runtime", None)
+            config["provider_settings"] = settings
+        data = {**data, "config": config}
+    return ok(data)
+
+
 def _can_edit_admin_ids(auth: AuthContext) -> bool:
     """Return whether an authenticated caller may change administrator IDs.
 
@@ -87,7 +105,7 @@ async def get_config_profile_schema(
     _auth: AuthContext = Depends(require_config_scope),
     service: ConfigProfileService = Depends(get_service),
 ):
-    return ok(service.get_profile_schema())
+    return _profile_response(service.get_profile_schema(), _auth)
 
 
 @router.get("/config-profiles")
@@ -112,6 +130,7 @@ async def create_config_profile(
             payload.name,
             payload.config,
             allow_admin_id_change=_can_edit_admin_ids(auth),
+            allow_dashboard_change=_can_manage_dashboard(auth),
         ),
         "创建成功",
     )
@@ -123,7 +142,7 @@ async def get_config_profile(
     _auth: AuthContext = Depends(require_config_scope),
     service: ConfigProfileService = Depends(get_service),
 ):
-    return ok(service.get_profile(config_id))
+    return _profile_response(service.get_profile(config_id), _auth)
 
 
 @router.put(
@@ -142,6 +161,7 @@ async def update_config_profile(
         _model_dict(payload),
         two_factor_code=request.headers.get("X-2FA-Code"),
         allow_admin_id_change=_can_edit_admin_ids(auth),
+            allow_dashboard_change=_can_manage_dashboard(auth),
     )
     return ok(message=message or "保存成功")
 
@@ -172,7 +192,7 @@ async def get_system_config_schema(
     _auth: AuthContext = Depends(require_config_scope),
     service: ConfigProfileService = Depends(get_service),
 ):
-    return ok(service.get_system_schema())
+    return _profile_response(service.get_system_schema(), _auth)
 
 
 @router.get("/system-config")
@@ -180,7 +200,7 @@ async def get_system_config(
     _auth: AuthContext = Depends(require_config_scope),
     service: ConfigProfileService = Depends(get_service),
 ):
-    return ok(service.get_system_config())
+    return _profile_response(service.get_system_config(), _auth)
 
 
 @router.get("/system-config/runtime")
@@ -188,7 +208,7 @@ async def get_system_config_runtime(
     _auth: AuthContext = Depends(require_config_scope),
     service: ConfigDisplayService = Depends(get_display_service),
 ):
-    return ok(await service.get_configs())
+    return _profile_response(await service.get_configs(), _auth)
 
 
 @router.put(
@@ -206,6 +226,7 @@ async def update_system_config(
         _model_dict(payload),
         two_factor_code=request.headers.get("X-2FA-Code"),
         allow_admin_id_change=_can_edit_admin_ids(auth),
+            allow_dashboard_change=_can_manage_dashboard(auth),
     )
     return ok(message=message or "保存成功")
 
@@ -254,7 +275,7 @@ async def get_dashboard_alias_default_config(
     _auth: AuthContext = Depends(require_config_scope),
     service: ConfigProfileService = Depends(get_service),
 ):
-    return ok(service.get_profile_schema())
+    return _profile_response(service.get_profile_schema(), _auth)
 
 
 @legacy_router.get("/abconfs")
@@ -278,6 +299,7 @@ async def create_dashboard_alias_config_profile(
                 body.get("name"),
                 body.get("config"),
                 allow_admin_id_change=_can_edit_admin_ids(auth),
+                allow_dashboard_change=_can_manage_dashboard(auth),
             ),
             "创建成功",
         )
@@ -293,11 +315,11 @@ async def get_dashboard_alias_config_profile(
     service: ConfigProfileService = Depends(get_service),
 ):
     if system_config.lower() == "1":
-        return ok(service.get_system_schema())
+        return _profile_response(service.get_system_schema(), _auth)
     if not id:
         return _alias_error("缺少配置文件 ID")
     try:
-        return ok(service.get_profile(id))
+        return _profile_response(service.get_profile(id), _auth)
     except ValueError as exc:
         return _alias_error(str(exc))
 
@@ -355,6 +377,7 @@ async def update_dashboard_alias_astrbot_config(
             config,
             two_factor_code=request.headers.get("X-2FA-Code"),
             allow_admin_id_change=_can_edit_admin_ids(auth),
+            allow_dashboard_change=_can_manage_dashboard(auth),
         )
         return ok(message=message or "保存成功~")
     except ValueError as exc:
@@ -368,7 +391,10 @@ async def get_dashboard_alias_configs(
     service: ConfigDisplayService = Depends(get_display_service),
 ):
     try:
-        return ok(await service.get_configs_from_dashboard_args(request.query_params))
+        data = await service.get_configs_from_dashboard_args(request.query_params)
+        if request.query_params.get("plugin_name"):
+            return ok(data)
+        return _profile_response(data, _auth)
     except ValueError as exc:
         return _alias_error(str(exc))
 

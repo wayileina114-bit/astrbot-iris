@@ -1205,16 +1205,14 @@ async def test_scenario_d_two_console_pages_concurrent_switches_and_cleanup():
                 if url.netloc == "companion.local" and url.scheme == "http":
                     if url.path == "/host":
                         return await route.fulfill(content_type="text/html", body=HOST)
-                    if url.path == "/bridge.js":
+                    if url.path == "/api/plugin/page/bridge-sdk.js":
                         return await route.fulfill(
                             path=CORE / "astrbot/dashboard/plugin_page_bridge.js"
                         )
                     path = (VIEWS / unquote(url.path.lstrip("/"))).resolve()
                     if path.is_relative_to(VIEWS) and path.is_file():
                         if path.name == "index.html":
-                            html = path.read_text(encoding="utf-8").replace(
-                                "</head>", '<script src="/bridge.js"></script></head>'
-                            )
+                            html = path.read_text(encoding="utf-8")
                             return await route.fulfill(
                                 content_type="text/html", body=html
                             )
@@ -1226,6 +1224,18 @@ async def test_scenario_d_two_console_pages_concurrent_switches_and_cleanup():
             await context.add_init_script(
                 """if (window.parent !== window) {
                   const intervals = new Map();
+                  const onKey = new Set();
+                  const add = window.addEventListener.bind(window);
+                  const remove = window.removeEventListener.bind(window);
+                  window.addEventListener = (name, fn, options) => {
+                    if (name === 'keydown' && options === true) onKey.add(fn);
+                    return add(name, fn, options);
+                  };
+                  window.removeEventListener = (name, fn, options) => {
+                    if (name === 'keydown' && options === true) onKey.delete(fn);
+                    return remove(name, fn, options);
+                  };
+                  window.__viewKeyHandlers = () => onKey.size;
                   const origSetInterval = window.setInterval.bind(window);
                   const origClearInterval = window.clearInterval.bind(window);
                   window.setInterval = (fn, delay, ...args) => {
@@ -1278,6 +1288,16 @@ async def test_scenario_d_two_console_pages_concurrent_switches_and_cleanup():
             await asyncio.gather(
                 go(frame_a, "shared-desk"),
                 go(frame_b, "subconscious-mri"),
+            )
+            # Re-entering a view coalesces an in-flight read. Explicit refresh
+            # must start a fresh read even if the old snapshot is still pending.
+            await asyncio.gather(
+                frame_a.locator(".dk-shell").wait_for(),
+                frame_b.locator(".mri-stat-btn").wait_for(),
+            )
+            await asyncio.gather(
+                frame_a.locator(".nso-tool-btn[aria-label=刷新]").click(),
+                frame_b.locator(".nso-tool-btn[aria-label=刷新]").click(),
             )
             await asyncio.gather(
                 page_a.wait_for_function(
@@ -1332,11 +1352,12 @@ async def test_scenario_d_two_console_pages_concurrent_switches_and_cleanup():
                 ),
             )
 
+            await frame_b.locator(".mri-stat-btn").click()
             await asyncio.gather(
-                expect(frame_a.locator(".note-card-body")).to_have_text(
+                expect(frame_a.locator(".dk-card-body")).to_have_text(
                     "PAGE-A-CURRENT"
                 ),
-                expect(frame_b.locator(".mri-node-list-btn")).to_contain_text(
+                expect(frame_b.locator(".mri-index-item")).to_contain_text(
                     "PAGE-B-CURRENT"
                 ),
             )
@@ -1359,11 +1380,9 @@ async def test_scenario_d_two_console_pages_concurrent_switches_and_cleanup():
             assert "PAGE-B-STALE" not in body_b
             assert "PAGE-A-CURRENT" not in body_b
 
-            # Verify view polling timers start when active and are cleared when leaving the view.
-            desk_delays = await frame_a.evaluate("window.__activeIntervalDelays()")
-            mri_delays = await frame_b.evaluate("window.__activeIntervalDelays()")
-            assert any(d in {1000, 5000, 30000} for d in desk_delays), desk_delays
-            assert any(d in {5000, 12000} for d in mri_delays), mri_delays
+            # Vue uses capture listeners instead of polling on these views.
+            assert await frame_a.evaluate("window.__viewKeyHandlers()") == 1
+            assert await frame_b.evaluate("window.__viewKeyHandlers()") == 1
 
             # Release mock endpoint holds and drain any queued requests before leaving views.
             drain_js = """() => {
@@ -1375,6 +1394,10 @@ async def test_scenario_d_two_console_pages_concurrent_switches_and_cleanup():
             }"""
             await asyncio.gather(page_a.evaluate(drain_js), page_b.evaluate(drain_js))
             await asyncio.gather(go(frame_a, "overview"), go(frame_b, "overview"))
+            await asyncio.gather(
+                frame_a.wait_for_function("window.__viewKeyHandlers() === 0"),
+                frame_b.wait_for_function("window.__viewKeyHandlers() === 0"),
+            )
             after_a = await frame_a.evaluate("window.__activeIntervalDelays()")
             after_b = await frame_b.evaluate("window.__activeIntervalDelays()")
             # All view-specific polling intervals (1s, 5s, 12s, 30s) must be stopped.

@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 from astrbot.core import logger
 from astrbot.core.config.default import VERSION
 from astrbot.core.desktop_runtime import is_desktop_managed_backend
+from astrbot.core.utils.archive import extract_member, validate_archive
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_path
 from astrbot.core.utils.io import download_file, ensure_dir
 from astrbot.core.utils.version_comparator import VersionComparator
@@ -316,7 +317,7 @@ async def _download_package(
     proxy: str | None = None,
     progress_callback=None,
     extract: bool = True,
-    allow_insecure_ssl_fallback: bool = True,
+    allow_insecure_ssl_fallback: bool = False,
 ) -> None:
     """Download a Dashboard package pinned to one Core version.
 
@@ -439,13 +440,12 @@ def _extract_package(
     cleanup_staging = True
     try:
         with zipfile.ZipFile(zip_path, "r") as archive:
+            try:
+                validate_archive(archive)
+            except ValueError as exc:
+                raise ValueError("Unsafe dashboard archive path or size") from exc
             for member in archive.infolist():
-                target_path = (staging_root / member.filename).resolve()
-                if not target_path.is_relative_to(staging_root):
-                    raise ValueError(
-                        f"Unsafe dashboard archive path: {member.filename}"
-                    )
-                archive.extract(member, staging_root)
+                extract_member(archive, member, staging_root)
 
         staged_dist = staging_root / "dist"
         if not _is_dist_complete(staged_dist):

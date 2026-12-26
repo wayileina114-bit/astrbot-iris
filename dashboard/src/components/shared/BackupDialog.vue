@@ -711,17 +711,7 @@ const downloadBackup = (filename) => {
         return
     }
     
-    // 直接使用浏览器下载，这样可以看到原生下载进度条
-    const downloadUrl = backupApi.downloadUrl(filename, token)
-    
-    // 创建隐藏的 a 标签触发下载
-    const link = document.createElement('a')
-    link.href = downloadUrl
-    link.download = filename
-    link.style.display = 'none'
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
+    backupApi.download(filename, token)
 }
 
 // 从列表中恢复备份

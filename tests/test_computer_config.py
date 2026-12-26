@@ -267,10 +267,10 @@ class TestDiscoverBayCredentials:
         assert result == ""
 
     @patch("astrbot.core.computer.computer_client.logger")
-    def test_endpoint_mismatch_still_returns_key(
+    def test_endpoint_mismatch_skips_key(
         self, mock_logger, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Returns key even if endpoint doesn't match, but logs a warning."""
+        """Ignore credentials issued for a different endpoint."""
         data_dir = tmp_path / "bay_data"
         cred_file = data_dir / "credentials.json"
         self._write_creds(
@@ -280,7 +280,7 @@ class TestDiscoverBayCredentials:
 
         result = _discover_bay_credentials("http://127.0.0.1:8114")
 
-        assert result == "sk-bay-mismatch"
+        assert result == ""
         mock_logger.warning.assert_called_once()
         warning_msg = mock_logger.warning.call_args[0][0]
         assert "endpoint mismatch" in warning_msg

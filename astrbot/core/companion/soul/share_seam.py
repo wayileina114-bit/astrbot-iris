@@ -267,6 +267,7 @@ async def execute_owner_share_handoff(
     now_ts: float,
     generate_fn: Callable[[Impulse], Awaitable[str | ArtworkChoice | None]],
     artwork_fn: Callable[[Impulse, ArtworkChoice], Awaitable[bool]] | None = None,
+    local_artwork_only: bool = False,
     owner_domain_hash: str | None = None,
     transport_fn: Callable[[Impulse, str], Awaitable[ShareTransportReceipt]],
     recheck_gates: Callable[[], Mapping[str, bool] | Awaitable[Mapping[str, bool]]]
@@ -290,6 +291,7 @@ async def execute_owner_share_handoff(
         now_ts: Current UTC timestamp in seconds.
         generate_fn: Async provider for the share text or current artwork choice.
         artwork_fn: Local handler for an explicit keep or desk choice.
+        local_artwork_only: Process bound artwork without any outbound attempt.
         owner_domain_hash: Owner identity captured at creation of original artwork.
         transport_fn: Async sender bound to the verified owner DM, with protocol receipt.
         recheck_gates: Synchronous reader of all five live gate flags before handoff.
@@ -319,6 +321,7 @@ async def execute_owner_share_handoff(
         local_date=local_date,
         now_ts=now_ts,
         dream_prefix=dream_prefix,
+        **({"local_artwork_only": True} if local_artwork_only else {}),
         **({"owner_domain_hash": owner_domain_hash} if owner_domain_hash else {}),
     )
     if lease is None:
@@ -386,6 +389,8 @@ async def execute_owner_share_handoff(
                     "impulse_id": lease.impulse_id,
                 }
             return {"status": "not_sent", "reason": "local_artwork_unavailable"}
+        if local_artwork_only:
+            return {"status": "skipped", "reason": "local_artwork_only"}
         attempt_started = await asyncio.to_thread(
             store.begin_attempt,
             persona_id,

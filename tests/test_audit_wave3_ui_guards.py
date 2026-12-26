@@ -1,7 +1,6 @@
 """Wave 3 regression tests for truthful MRI empty state, auth guards, and Iris III dark-mode parity."""
 
 import json
-import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,9 +11,9 @@ from astrbot.api.web import PluginRequest, bind_request_context
 from data.plugins.astrbot_plugin_cat_companion.desk_mri_api import DeskMriApiMixin
 from data.plugins.astrbot_plugin_cat_companion.main import CompanionPageApi
 
-
 ROOT = Path(__file__).resolve().parents[1]
-IRIS3_CSS = ROOT / "data" / "plugins" / "astrbot_plugin_cat_companion" / "views" / "companion" / "iris3.css"
+COMPANION_TOKENS_CSS = ROOT / "companion-ui" / "src" / "shared" / "tokens.css"
+MRI_VIEW = ROOT / "companion-ui" / "src" / "console" / "views" / "MriView.vue"
 
 
 def _anon_request(path: str, method: str = "GET") -> PluginRequest:
@@ -82,22 +81,38 @@ async def test_cat_companion_endpoints_reject_empty_username(method_name, path, 
     assert json.loads(resp.body)["state"] == "unauthenticated"
 
 
-def test_iris3_css_canvas_backdrop_and_dark_mode_dock_parity():
-    css = IRIS3_CSS.read_text(encoding="utf-8")
-    assert ".mri-camera-controls" in css
-    cam_block = css.split(".mri-camera-controls {", 1)[1].split("}", 1)[0]
-    assert "backdrop-filter: none" in cam_block
-    assert "blur(" not in cam_block
+def test_companion_ui_theme_tokens_and_mri_hud_backdrop_contract():
+    tokens = COMPANION_TOKENS_CSS.read_text(encoding="utf-8")
+    assert '[data-theme="dark"]' in tokens
+    assert '[data-theme="light"]' in tokens
+    reduced_transparency = tokens.split(
+        "@media (prefers-reduced-transparency: reduce)", 1
+    )[1]
+    assert "backdrop-filter: none !important" in reduced_transparency
+    assert "-webkit-backdrop-filter: none !important" in reduced_transparency
 
-    tooltip_block = css.split(".star-tooltip {", 1)[1].split("}", 1)[0]
-    assert "backdrop-filter: none" in tooltip_block
+    mri = MRI_VIEW.read_text(encoding="utf-8")
+    assert ".mri-stage {" in mri
+    assert ".mri-hud {" in mri
+    assert ".mri-controls {" in mri
+    assert ".mri-zoom-dock {" in mri
+    for selector in (".mri-hud {", ".mri-controls {", ".mri-zoom-dock {"):
+        block = mri.split(selector, 1)[1].split("}", 1)[0]
+        assert "backdrop-filter" not in block
 
-    dock_match = re.search(
-        r"@media\s*\(max-width:\s*1080px\)\s*and\s*\(min-width:\s*681px\)\s*\{([\s\S]*?)\n\}",
-        css,
-    )
-    assert dock_match is not None
-    dock_css = dock_match.group(1)
-    assert ':root[data-theme="dark"] .workspace' in dock_css
-    assert ':root[data-theme="dark"] .workspace-nav' in dock_css
-    assert ':root[data-theme="dark"] .overview-heartbeat' in css
+
+def test_vue_navigation_retains_responsive_theme_parity():
+    tokens = COMPANION_TOKENS_CSS.read_text(encoding="utf-8")
+    for theme in ("dark", "light"):
+        palette = tokens.split(f'[data-theme="{theme}"] {{', 1)[1].split("}", 1)[0]
+        for name in ("--bg-rail:", "--text-primary:", "--bg-hover:", "--border-subtle:"):
+            assert name in palette
+
+    shell = (MRI_VIEW.parents[1] / "App.vue").read_text(encoding="utf-8")
+    topbar = shell.split(".nso-topbar {", 1)[1].split("}", 1)[0]
+    assert "var(--bg-rail)" in topbar and "var(--border-subtle)" in topbar
+    assert "overflow-x: auto" in shell.split(".nso-nav {", 1)[1].split("}", 1)[0]
+    assert "var(--text-primary)" in shell.split(".nso-nav-btn.is-active {", 1)[1].split("}", 1)[0]
+    compact = shell.split("@media (max-width: 720px)", 1)[1].split("@media print", 1)[0]
+    assert ".nso-nav-label { display: none;" in compact and ".nso-topbar {" in compact
+    assert "@media (max-width: 900px)" in shell

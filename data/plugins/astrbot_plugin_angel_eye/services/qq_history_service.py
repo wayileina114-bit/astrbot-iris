@@ -69,7 +69,7 @@ class QQChatHistoryService:
         self.config = FetchConfig()
         self.repo = HistoryRepository()
         self.rich_content_resolver = RichContentResolver()
-        self._group_locks: Dict[str, asyncio.Lock] = {}
+        self._group_locks = weakref.WeakValueDictionary()
         self._head_windows = weakref.WeakKeyDictionary()
         self._unbridged_gaps: Dict[str, List[tuple[int, int]]] = {}
         # 仅接受当前协议端回包确认过的游标，不复用 NapCat 持久化序号。
@@ -297,8 +297,37 @@ class QQChatHistoryService:
             stop_reasons=stop_reasons,
         )
 
+    def _connection_group(self, bot, group_id):
+        """Invalidate cursors and rotation whenever the owning bot disappears."""
+        owners = self.__dict__.setdefault("_connection_owners", {})
+        identity = id(bot)
+
+        def forget(bot_id):
+            for name in (
+                "_snowluma_history_cursors", "_napcat_history_cursors",
+                "_forward_index_rotation",
+            ):
+                records = getattr(self, name, {})
+                for key in tuple(records):
+                    if key[0] == bot_id:
+                        records.pop(key, None)
+
+        owner = owners.get(identity)
+        if owner is not None and owner() is not bot:
+            forget(identity)
+        if owner is None or owner() is not bot:
+            try:
+                owners[identity] = weakref.ref(bot)
+            except TypeError:
+                owners[identity] = lambda: bot
+        if len(owners) > 64:
+            expired = next(iter(owners))
+            owners.pop(expired)
+            forget(expired)
+        return identity, str(group_id)
+
     async def _index_pending_forwards(self, bot, group_id, pending, budget):
-        key = (id(bot), str(group_id))
+        key = self._connection_group(bot, group_id) if hasattr(self, "_connection_group") else (id(bot), str(group_id))
         candidates = {str(message["message_id"]): message for message in pending}
         previous = self._forward_index_rotation.pop(key, [])
         queue = [message_id for message_id in previous if message_id in candidates]
@@ -658,7 +687,11 @@ class QQChatHistoryService:
         seen_cursors: set[int] = set()
         earliest_tail_time: Optional[int] = None
         latest_tail_time: Optional[int] = None
-        cursor_key = (id(bot), str(group_id))
+        cursor_key = (
+            self._connection_group(bot, group_id)
+            if hasattr(self, "_connection_group")
+            else (id(bot), str(group_id))
+        )
 
         while True:
             was_anchored = bool(cursor_id) and (
@@ -785,7 +818,11 @@ class QQChatHistoryService:
         )
 
     async def _fetch_page(self, bot: "Bot", group_id: str, cursor_id: int) -> List[Dict]:
-        cursor_key = (id(bot), str(group_id))
+        cursor_key = (
+            self._connection_group(bot, group_id)
+            if hasattr(self, "_connection_group")
+            else (id(bot), str(group_id))
+        )
         is_snowluma = await self._detect_snowluma_backend(bot)
 
         payload = {

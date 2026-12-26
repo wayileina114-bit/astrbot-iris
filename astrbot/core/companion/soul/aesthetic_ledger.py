@@ -7,8 +7,7 @@ import json
 import re
 import time
 import unicodedata
-from collections.abc import Mapping
-from typing import Iterable
+from collections.abc import Iterable
 
 from .store import SoulStateStore
 
@@ -135,9 +134,9 @@ class AestheticLedgerEngine:
                 conn.execute(
                     """INSERT INTO aesthetic_ledger VALUES (?,?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(persona_id,tag) DO UPDATE SET weight=min(4.0, weight + 0.05 * hit_count),
-                    hit_count=min(1000, hit_count + 1), source_pids_json=excluded.source_pids_json,
+                    hit_count=min(1000, hit_count + 1),
                     last_seen_ts=excluded.last_seen_ts, suppressed=0""",
-                    (persona_id, tag, classify_tag(tag), 1.0, 1, json.dumps([source_pid] if source_pid else []), now, 0, 0, "public_life"),
+                    (persona_id, tag, classify_tag(tag), 1.0, 1, json.dumps([str(source_pid)] if source_pid else []), now, 0, 0, "public_life"),
                 )
                 row = conn.execute("SELECT source_pids_json FROM aesthetic_ledger WHERE persona_id=? AND tag=?", (persona_id, tag)).fetchone()
                 pids = set(json.loads(row[0]))

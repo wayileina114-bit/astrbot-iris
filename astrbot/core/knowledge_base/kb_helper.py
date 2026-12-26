@@ -175,7 +175,19 @@ class KBHelper:
             return None
         return rp
 
+    def _vector_lock(self) -> asyncio.Lock:
+        if not hasattr(self, "_vec_db_lock"):
+            self._vec_db_lock = asyncio.Lock()
+        return self._vec_db_lock
+
     async def _ensure_vec_db(self) -> "FaissVecDB":
+        """Reuse one initialized index even during concurrent uploads."""
+        async with self._vector_lock():
+            if getattr(self, "vec_db", None) is not None:
+                return self.vec_db
+            return await self._open_vec_db()
+
+    async def _open_vec_db(self) -> "FaissVecDB":
         if not self.kb.embedding_provider_id:
             raise ValueError(f"知识库 {self.kb.kb_name} 未配置 Embedding Provider")
 
@@ -196,7 +208,11 @@ class KBHelper:
             embedding_provider=ep,
             rerank_provider=rp,
         )
-        await vec_db.initialize()
+        try:
+            await vec_db.initialize()
+        except BaseException:
+            await vec_db.close()
+            raise
         self.vec_db = vec_db
         # Clear stale init_error once initialization succeeds.
         self.init_error = None
@@ -208,11 +224,22 @@ class KBHelper:
 
         await self.terminate()
         if self.kb_dir.exists():
-            shutil.rmtree(self.kb_dir)
+            root = Path(self.kb_root_dir).resolve()
+            target = self.kb_dir.resolve()
+            if (
+                target.parent != root
+                or target.name != self.kb.kb_id
+                or self.kb_dir.is_symlink()
+                or self.kb_dir.is_junction()
+            ):
+                raise ValueError("Invalid knowledge base directory")
+            await asyncio.to_thread(shutil.rmtree, target)
 
     async def terminate(self) -> None:
-        if hasattr(self, "vec_db") and self.vec_db:
-            await self.vec_db.close()
+        async with self._vector_lock():
+            if getattr(self, "vec_db", None) is not None:
+                await self.vec_db.close()
+                self.vec_db = None
 
     async def upload_document(
         self,

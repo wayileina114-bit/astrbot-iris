@@ -228,7 +228,7 @@ class OpenApiService:
         if not raw_key:
             return None, "Missing API key"
 
-        key_hash = ApiKeyService.hash_key(raw_key)
+        key_hash = await asyncio.to_thread(ApiKeyService.hash_key, raw_key)
         api_key = await self.db.get_active_api_key_by_hash(key_hash)
         if not api_key:
             return None, "Invalid API key"

@@ -225,7 +225,7 @@ async def test_plugin_view_token_dependency_enforces_derived_key_and_scope():
 
 def test_server_validate_dashboard_token_isolates_asset_tokens():
     dashboard = object.__new__(AstrBotDashboard)
-    dashboard._jwt_secret = MAIN_SECRET
+    dashboard.config = {"dashboard": {"jwt_secret": MAIN_SECRET}}
 
     asset_token = _issue_asset_token()
     admin_token = _issue_admin_jwt()
@@ -261,6 +261,14 @@ def test_server_validate_dashboard_token_isolates_asset_tokens():
     )
     assert payload is None and err == "Token 过期"
 
+    dashboard.config["dashboard"]["jwt_secret"] = MAIN_SECRET + "-rotated"
+    for token, path in (
+        (admin_token, "/api/plugin/get"),
+        (asset_token, PLUGIN_PAGE_BRIDGE_PATH),
+    ):
+        payload, err = dashboard._validate_dashboard_token(token, path)
+        assert payload is None and err == "Token 无效"
+
 
 def test_security_headers_remove_wildcard_cors_and_keep_launcher_frame_ancestors(
     monkeypatch,
@@ -275,13 +283,21 @@ def test_security_headers_remove_wildcard_cors_and_keep_launcher_frame_ancestors
 
     for value in ("1", "true"):
         monkeypatch.setenv("ASTRBOT_LAUNCHER", value)
-        launcher_headers = PluginPageService.build_security_headers()
+        launcher_headers = PluginPageService.build_security_headers(
+            request_url="http://localhost:18008/api/plugin/page/page.html"
+        )
         assert "Access-Control-Allow-Origin" not in launcher_headers
         assert "X-Frame-Options" not in launcher_headers
+        assert launcher_headers["Cross-Origin-Resource-Policy"] == "same-origin"
+        asset_headers = PluginPageService.build_security_headers(asset=True)
+        assert asset_headers["Access-Control-Allow-Origin"] == "null"
+        assert asset_headers["Cross-Origin-Resource-Policy"] == "cross-origin"
         csp = launcher_headers["Content-Security-Policy"]
-        assert (
-            "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*" in csp
-        )
+        assert "tauri://localhost" in csp
+        assert "http://127.0.0.1:18008" in csp
+        assert "http://localhost:18008" in csp
+        assert ":*" not in csp
+        assert "https://localhost:18008" not in csp
 
     monkeypatch.setenv(
         "ASTRBOT_LAUNCHER_FRAME_ANCESTORS",

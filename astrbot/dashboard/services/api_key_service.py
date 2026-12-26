@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -116,7 +117,7 @@ class ApiKeyService:
         raw_key = f"abk_{secrets.token_urlsafe(32)}"
         api_key = await self.db.create_api_key(
             name=name,
-            key_hash=self.hash_key(raw_key),
+            key_hash=await asyncio.to_thread(self.hash_key, raw_key),
             key_prefix=raw_key[:12],
             scopes=scopes,  # type: ignore
             created_by=created_by,

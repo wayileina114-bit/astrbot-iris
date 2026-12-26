@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
-from urllib.parse import quote, urlencode, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import aiofiles
 import jwt
@@ -33,6 +33,38 @@ PLUGIN_PAGE_ENTRY_FILE_NAME = "index.html"
 PLUGIN_PAGE_BRIDGE_FILE = (
     Path(__file__).resolve().parent.parent / "plugin_page_bridge.js"
 )
+
+def _launcher_origins(request_url: str = "") -> list[str]:
+    """Resolve exact frame and bridge origins from Launcher configuration.
+
+    Args:
+        request_url: Address of the current plugin asset, for loopback aliases.
+
+    Returns:
+        Explicit parent origins, empty when running outside Launcher.
+    """
+    if os.environ.get("ASTRBOT_LAUNCHER", "").strip().lower() not in {"1", "true"}:
+        return []
+    allowed = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]
+    try:
+        current = urlsplit(request_url)
+        if current.scheme in {"http", "https"} and current.hostname in {"localhost", "127.0.0.1"}:
+            port = f":{current.port}" if current.port else ""
+            allowed.extend(f"{current.scheme}://{host}{port}" for host in ("localhost", "127.0.0.1"))
+    except ValueError:
+        pass
+    extra = os.environ.get("ASTRBOT_LAUNCHER_FRAME_ANCESTORS", "")
+    for origin in re.split(r"[\s,]+", extra.strip()):
+        if not re.fullmatch(r"https?://[a-zA-Z0-9.-]+(?::\d{1,5})?", origin):
+            continue
+        try:
+            parsed = urlsplit(origin)
+            if parsed.hostname and parsed.port != 0:
+                allowed.append(origin.lower())
+        except ValueError:
+            continue
+    return list(dict.fromkeys(allowed))
+
 
 _HTML_ASSET_ATTR_RE = re.compile(
     r"(?P<attr>src|href)=(?P<quote>[\"\'])(?P<url>.*?)(?P=quote)",
@@ -169,7 +201,7 @@ class PluginPageService:
             return None
 
         plugin = self.get_plugin_metadata_by_name(plugin_name)
-        if not plugin:
+        if not plugin or not plugin.activated:
             return None
 
         resolved_locale = locale
@@ -306,6 +338,7 @@ class PluginPageService:
     async def serve_bridge_sdk(
         self,
         *,
+        request_url: str = "",
         asset_token: str,
         jwt_secret: str | None = None,
         locale: str,
@@ -317,6 +350,9 @@ class PluginPageService:
                 status_code=404,
             )
         bridge_js = await self.read_plugin_page_text(self.bridge_file)
+        bridge_js = bridge_js.replace(
+            "/*__LAUNCHER_ORIGINS__*/[]", json.dumps(_launcher_origins(request_url)), 1
+        )
         initial_context = self.build_initial_context(
             asset_token=asset_token,
             jwt_secret=jwt_secret,
@@ -395,39 +431,25 @@ class PluginPageService:
         )
 
     @staticmethod
-    def build_security_headers() -> dict[str, str]:
-        launcher_mode = os.environ.get("ASTRBOT_LAUNCHER", "").strip().lower() in (
-            "1",
-            "true",
-        )
+    def build_security_headers(*, asset: bool = False, request_url: str = "") -> dict[str, str]:
         headers = {
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
-            "Cross-Origin-Resource-Policy": (
-                "cross-origin" if launcher_mode else "same-origin"
-            ),
+            "Cross-Origin-Resource-Policy": "cross-origin" if asset else "same-origin",
         }
+        if asset:
+            # The sandbox deliberately has an opaque origin. Only the scoped
+            # static resources need CORS (module scripts, fonts, etc.).
+            headers["Access-Control-Allow-Origin"] = "null"
 
-        csp = "object-src 'none'; base-uri 'self'"
-        if launcher_mode:
-            ancestors = ["'self'", "http://127.0.0.1:*", "http://localhost:*"]
-            extra_raw = os.environ.get("ASTRBOT_LAUNCHER_FRAME_ANCESTORS", "")
-            for entry in re.split(r"[\s,]+", extra_raw.strip()):
-                if not entry:
-                    continue
-                if not re.fullmatch(
-                    r"[A-Za-z][A-Za-z0-9+.-]*://[^\s;,\"'<>]+",
-                    entry,
-                ):
-                    continue
-                if entry not in ancestors:
-                    ancestors.append(entry)
-            csp = f"frame-ancestors {' '.join(ancestors)}; {csp}"
-        else:
+        allowed = _launcher_origins(request_url)
+        ancestors = " ".join(["'self'", *allowed])
+        if not allowed:
             headers["X-Frame-Options"] = "SAMEORIGIN"
-            csp = f"frame-ancestors 'self'; {csp}"
-        headers["Content-Security-Policy"] = csp
+        headers["Content-Security-Policy"] = (
+            f"frame-ancestors {ancestors}; object-src 'none'; base-uri 'self'"
+        )
         return headers
 
     @staticmethod

@@ -262,8 +262,8 @@ class AuthService:
             return self.error(str(exc))
 
         username = new_username.strip()
+        await set_dashboard_password_hashes(self.config, new_password)
         self.config["dashboard"]["username"] = username
-        set_dashboard_password_hashes(self.config, new_password)
         await set_password_storage_upgraded(self.db, self.config, True)
         await set_password_change_required(self.db, self.config, False)
         self.config.save_config()
@@ -306,8 +306,9 @@ class AuthService:
         if not isinstance(req_username, str) or not isinstance(req_password, str):
             return self.error("Invalid request payload")
 
-        login_verified = req_username == username and verify_dashboard_password(
-            password,
+        login_secret = self.config["dashboard"].get("jwt_secret")
+        login_verified = req_username == username and await asyncio.to_thread(
+            verify_dashboard_password, password,
             req_password,
         )
 
@@ -346,6 +347,7 @@ class AuthService:
                         "secret": "",
                         "recovery_code_hash": "",
                     }
+                    login_secret = self.config["dashboard"]["jwt_secret"] = os.urandom(32).hex()
                     await revoke_user_trusted_devices(self.db)
                     self.config.save_config()
                 elif len(totp_code) == 6 and totp_code.isdigit():
@@ -362,7 +364,7 @@ class AuthService:
         if (
             storage_upgraded
             and username == "astrbot"
-            and is_default_dashboard_password(password)
+            and await asyncio.to_thread(is_default_dashboard_password, password)
             and not self.demo_mode
         ):
             change_pwd_hint = True
@@ -370,6 +372,12 @@ class AuthService:
             logger.warning("为了保证安全，请尽快修改默认密码。")
         if password_change_required and not self.demo_mode:
             change_pwd_hint = True
+        if (
+            login_secret != self.config["dashboard"].get("jwt_secret")
+            or username != self.config["dashboard"]["username"]
+            or password != get_dashboard_password_hash(self.config, upgraded=storage_upgraded)
+        ):
+            return self.error("Dashboard credentials changed, please sign in again", status_code=401)
         token = self.generate_jwt(username)
         result = AuthServiceResult(
             data={
@@ -402,7 +410,10 @@ class AuthService:
         if not isinstance(req_password, str):
             return self.error("Invalid request payload")
 
-        if not verify_dashboard_password(password, req_password):
+        original_secret = self.config["dashboard"].get("jwt_secret")
+        if not await asyncio.to_thread(verify_dashboard_password, password, req_password) or (
+            original_secret != self.config["dashboard"].get("jwt_secret")
+        ):
             return self.error("原密码错误")
 
         new_pwd = post_data.get("new_password", None)
@@ -432,13 +443,15 @@ class AuthService:
                 validate_dashboard_password(new_pwd)
             except ValueError as exc:
                 return self.error(str(exc))
-            set_dashboard_password_hashes(self.config, new_pwd)
+            await set_dashboard_password_hashes(self.config, new_pwd)
             await set_password_storage_upgraded(self.db, self.config, True)
             await set_password_change_required(self.db, self.config, False)
             if is_totp_enabled(self.config):
                 await revoke_user_trusted_devices(self.db)
-        if username_to_save:
+        if username_to_save and username_to_save != self.config["dashboard"].get("username"):
             self.config["dashboard"]["username"] = username_to_save
+            if not new_pwd:
+                self.config["dashboard"]["jwt_secret"] = os.urandom(32).hex()
 
         self.config.save_config()
 
@@ -475,8 +488,8 @@ class AuthService:
 
         return dashboard_config.get(
             "username"
-        ) == "astrbot" and is_default_dashboard_password(
-            dashboard_config.get("pbkdf2_password", "")
+        ) == "astrbot" and await asyncio.to_thread(
+            is_default_dashboard_password, dashboard_config.get("pbkdf2_password", "")
         )
 
     def can_skip_default_password_auth(self) -> bool:

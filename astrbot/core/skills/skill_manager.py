@@ -10,11 +10,12 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import yaml
 
 from astrbot.core import logger
+from astrbot.core.utils.archive import extract_member, validate_archive
 from astrbot.core.utils.astrbot_path import (
     get_astrbot_builtin_plugin_path,
     get_astrbot_data_path,
@@ -727,8 +728,28 @@ class SkillManager:
 
         return [skills_by_name[name] for name in sorted(skills_by_name)]
 
+    def _local_skill_dir(self, name: str) -> Path:
+        """Resolve a single local skill without following linked directories.
+
+        Args:
+            name: Local skill directory name.
+
+        Returns:
+            A direct child of the configured skills root.
+
+        Raises:
+            ValueError: If the name or target is unsafe.
+        """
+        if not _SKILL_NAME_RE.fullmatch(name) or name.endswith(".") or PureWindowsPath(name).is_reserved():
+            raise ValueError("Invalid skill name.")
+        root = Path(self.skills_root).resolve()
+        target = root / name
+        if target.is_symlink() or target.is_junction() or target.resolve().parent != root:
+            raise ValueError("Invalid skill directory.")
+        return target
+
     def is_sandbox_only_skill(self, name: str) -> bool:
-        skill_dir = Path(self.skills_root) / name
+        skill_dir = self._local_skill_dir(name)
         skill_md_exists = _normalize_skill_markdown_path(skill_dir) is not None
         if skill_md_exists:
             return False
@@ -784,7 +805,7 @@ class SkillManager:
                 "Plugin-provided skill cannot be deleted from local skill management."
             )
 
-        skill_dir = Path(self.skills_root) / name
+        skill_dir = self._local_skill_dir(name)
         if skill_dir.exists():
             shutil.rmtree(skill_dir)
 
@@ -846,6 +867,10 @@ class SkillManager:
                 if ".." in parts:
                     raise ValueError("Zip archive contains invalid relative paths.")
 
+            validate_archive(zf)
+            if archive_skill_name:
+                self._local_skill_dir(archive_skill_name)
+
             if not root_mode and not overwrite:
                 top_dirs = {PurePosixPath(n).parts[0] for n in file_names if n.strip()}
                 conflict_dirs: list[str] = []
@@ -867,7 +892,7 @@ class SkillManager:
                     else:
                         target_name = candidate_name
 
-                    dest_dir = Path(self.skills_root) / target_name
+                    dest_dir = self._local_skill_dir(target_name)
                     if dest_dir.exists():
                         conflict_dirs.append(str(dest_dir))
 
@@ -883,7 +908,7 @@ class SkillManager:
                     member_name = member.filename.replace("\\", "/")
                     if not member_name or _is_ignored_zip_entry(member_name):
                         continue
-                    zf.extract(member, tmp_dir)
+                    extract_member(zf, member, Path(tmp_dir).resolve())
 
                 if root_mode:
                     archive_hint = _normalize_skill_name(
@@ -900,7 +925,7 @@ class SkillManager:
                             "SKILL.md not found in the root of the zip archive."
                         )
 
-                    dest_dir = Path(self.skills_root) / skill_name
+                    dest_dir = self._local_skill_dir(skill_name)
                     if dest_dir.exists() and overwrite:
                         shutil.rmtree(dest_dir)
                     elif dest_dir.exists() and not overwrite:
@@ -941,7 +966,7 @@ class SkillManager:
                         if normalized_path is None:
                             continue
 
-                        dest_dir = Path(self.skills_root) / skill_name
+                        dest_dir = self._local_skill_dir(skill_name)
                         if dest_dir.exists():
                             if not overwrite:
                                 raise FileExistsError(

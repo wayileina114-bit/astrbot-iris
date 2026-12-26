@@ -12,6 +12,7 @@ import httpx
 
 from astrbot.core.external_parser.cookies import CookieSnapshot
 from astrbot.core.external_parser.page_state import PageStateError, read_page_state
+from astrbot.core.utils.public_http import _ensure_public_http_target
 
 
 class DouyinError(ValueError):
@@ -191,8 +192,8 @@ class DouyinProtocol:
                     },
                     timeout=self.timeout,
                 )
-                if headers.get("cookie"):
-                    request.headers.pop("cookie", None)
+                for key in ("cookie", "authorization", "proxy-authorization"):
+                    request.headers.pop(key, None)
                 response = await self.client.send(
                     request, follow_redirects=False, auth=None
                 )
@@ -213,8 +214,19 @@ class DouyinProtocol:
                         return self.credentials
                     callback = result.get("redirect_url")
                     if isinstance(callback, str) and callback.startswith("https://"):
-                        cb_resp = await self.client.get(
-                            callback, headers=self.headers, follow_redirects=False, timeout=self.timeout
+                        target = urlsplit(callback)
+                        host = (target.hostname or "").lower()
+                        if target.port not in (None, 443) or not any(
+                            host == domain or host.endswith("." + domain)
+                            for domain in ("bytedance.com", "ixigua.com", "douyin.com")
+                        ):
+                            return self.credentials
+                        await _ensure_public_http_target(callback, self.client)
+                        cb_request = self.client.build_request("GET", callback, timeout=self.timeout)
+                        for key in ("cookie", "authorization", "proxy-authorization"):
+                            cb_request.headers.pop(key, None)
+                        cb_resp = await self.client.send(
+                            cb_request, follow_redirects=False, auth=None
                         )
                         for raw_cookie in cb_resp.headers.get_list("set-cookie"):
                             try:

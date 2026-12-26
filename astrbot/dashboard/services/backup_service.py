@@ -184,6 +184,8 @@ class BackupService:
         return None
 
     def list_backups(self, *, page: int, page_size: int) -> dict:
+        if page < 1 or page_size < 1:
+            raise BackupServiceError("Page and page size must be positive")
         self.ensure_cleanup_task_started()
         Path(self.backup_dir).mkdir(parents=True, exist_ok=True)
 

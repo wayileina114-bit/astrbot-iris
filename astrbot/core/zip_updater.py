@@ -1,18 +1,23 @@
 import asyncio
 import inspect
-import os
 import re
 import shutil
+import tempfile
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import certifi
 import httpx
 
 from astrbot.core import logger
 from astrbot.core.repository import GitHubRepository
-from astrbot.core.utils.io import ensure_dir, on_error
+from astrbot.core.utils.archive import (
+    MAX_DOWNLOAD_BYTES,
+    extract_member,
+    validate_archive,
+)
+from astrbot.core.utils.io import ensure_dir
 from astrbot.core.utils.version_comparator import VersionComparator
 
 __all__ = ["ReleaseInfo"]
@@ -112,8 +117,10 @@ class _RepoZipUpdater:
                     )
                     with target_path.open("wb") as file:
                         async for chunk in response.aiter_bytes(8192):
-                            file.write(chunk)
                             downloaded_size += len(chunk)
+                            if downloaded_size > MAX_DOWNLOAD_BYTES:
+                                raise ValueError("Repository download exceeds size limit")
+                            file.write(chunk)
                             elapsed_time = max(time.time() - start_time, 1)
                             await _emit_progress(
                                 {
@@ -253,96 +260,115 @@ class _RepoZipUpdater:
 
         await self._download_file(release_url, target_path + ".zip")
 
-    def _extract_archive(self, zip_path: str, target_dir: str) -> None:
-        """解压缩文件, 并将压缩包内**第一个**文件夹内的文件移动到 target_dir"""
-        ensure_dir(target_dir)
-        with zipfile.ZipFile(zip_path, "r") as z:
-            update_dir = self._resolve_archive_root_dir(z.namelist())
-            z.extractall(target_dir)
-        logger.debug(f"Finished extracting archive: {zip_path}")
+    def _extract_archive(
+        self, zip_path: str, target_dir: str, *, replace_tree: bool = False
+    ) -> None:
+        """Stage a complete update before touching the installation.
 
-        self._finalize_extracted_archive(zip_path, target_dir, update_dir)
+        Args:
+            zip_path: Downloaded ZIP path.
+            target_dir: Installation root.
+            replace_tree: Replace a plugin as a unit instead of updating core entries.
+
+        Raises:
+            ValueError: If the archive or target is unsafe.
+            OSError: If extraction or activation fails.
+        """
+        target = Path(target_dir).absolute()
+        if target.is_symlink() or target.is_junction():
+            raise ValueError("Refusing to replace a linked installation")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as work:
+            stage = Path(work).resolve() / "new"
+            stage.mkdir()
+            with zipfile.ZipFile(zip_path, "r") as archive:
+                validate_archive(archive)
+                wrapper = self._resolve_archive_root_dir(archive.namelist())
+                strip = len(Path(wrapper).parts)
+                for member in archive.infolist():
+                    extract_member(archive, member, stage, strip=strip)
+            if not any(stage.iterdir()):
+                raise ValueError("Empty update package")
+            if replace_tree:
+                changes = [(stage, target)]
+            else:
+                target.mkdir(exist_ok=True)
+                # Runtime state is not part of a core update.
+                changes = [
+                    (item, target / item.name)
+                    for item in stage.iterdir()
+                    if item.name.casefold() not in {".git", ".venv", "venv", "data", ".env"}
+                ]
+            self._activate_update(changes, target.parent)
+        try:
+            Path(zip_path).unlink()
+        except OSError:
+            logger.warning("Could not remove the downloaded update archive")
+
+    @staticmethod
+    def _activate_update(changes: list[tuple[Path, Path]], parent: Path) -> None:
+        """Swap staged entries, retaining backups until all moves succeed.
+
+        Args:
+            changes: Pairs of staged paths and authorized destinations.
+            parent: Directory on the installation filesystem.
+
+        Raises:
+            OSError: If a swap or rollback fails.
+        """
+        backup = Path(tempfile.mkdtemp(prefix=".rollback-", dir=parent))
+        applied: list[tuple[Path, Path, Path | None]] = []
+        try:
+            for src, dst in changes:
+                if dst.is_symlink() or dst.is_junction():
+                    raise ValueError("Refusing to replace a linked update target")
+                old = dst.replace(backup / dst.name) if dst.exists() else None
+                applied.append((src, dst, old))
+                src.replace(dst)
+        except BaseException:
+            try:
+                for src, dst, old in reversed(applied):
+                    if not src.exists():
+                        dst.replace(src)
+                    if old is not None:
+                        old.replace(dst)
+                backup.rmdir()
+            except OSError:
+                logger.exception("Update rollback incomplete. Retained backup at %s", backup)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
 
     @staticmethod
     def _resolve_archive_root_dir(entries: list[str]) -> str:
-        normalized_entries = [os.path.normpath(entry) for entry in entries]
-        portable_entries = [entry.replace("\\", "/") for entry in normalized_entries]
-        root_candidates: list[str] = []
+        """Preserve inner folders unless a plugin manifest identifies the root.
 
-        for raw_entry, normalized_entry, portable_entry in zip(
-            entries, normalized_entries, portable_entries
-        ):
-            if normalized_entry == ".":
+        Args:
+            entries: Member names from the validated archive.
+
+        Returns:
+            One common wrapper, or the unambiguous plugin root shared by all files.
+        """
+        wrapper = ""
+        manifest_root = None
+        files = []
+        for name in entries:
+            parts = PurePosixPath(name.replace("\\", "/")).parts
+            if not parts:
                 continue
-
-            has_children = any(
-                other_entry != portable_entry
-                and other_entry.startswith(f"{portable_entry}/")
-                for other_entry in portable_entries
-            )
-            if raw_entry.endswith(("/", "\\")) or has_children:
-                root_candidates.append(normalized_entry)
-                continue
-
-            parent_portable, _, _ = portable_entry.rpartition("/")
-            if not parent_portable:
+            if len(parts) == 1 and not name.endswith(("/", "\\")):
                 return ""
-            root_candidates.append(parent_portable.replace("/", os.sep))
-
-        if not root_candidates:
-            return ""
-        return os.path.commonpath(root_candidates)
-
-    def _finalize_extracted_archive(
-        self,
-        zip_path: str,
-        target_dir: str,
-        update_dir: str,
-    ) -> None:
-        target_root_path = os.path.normpath(target_dir)
-
-        def _join_under_root(root: str, *parts: str) -> str:
-            path = os.path.normpath(os.path.join(root, *parts))
-            try:
-                if os.path.commonpath([root, path]) != root:
-                    raise ValueError("path escapes root directory")
-            except ValueError as exc:
-                raise ValueError("path escapes root directory") from exc
-            return path
-
-        if not update_dir:
-            try:
-                os.remove(zip_path)
-            except Exception:
-                logger.warning(
-                    f"Failed to delete the update file; delete it manually: {zip_path}"
-                )
-            return
-
-        update_root_path = _join_under_root(target_root_path, update_dir)
-
-        files = os.listdir(update_root_path)
-        for f in files:
-            update_item_path = _join_under_root(update_root_path, f)
-            target_item_path = _join_under_root(target_root_path, f)
-            if os.path.isdir(update_item_path):
-                if os.path.exists(target_item_path):
-                    shutil.rmtree(target_item_path, onerror=on_error)
-            elif os.path.exists(target_item_path):
-                os.remove(target_item_path)
-            shutil.move(update_item_path, target_root_path)
-
-        try:
-            logger.debug(
-                f"Deleting temporary update files: {zip_path} and {update_root_path}"
-            )
-            shutil.rmtree(update_root_path, onerror=on_error)
-            os.remove(zip_path)
-        except Exception:
-            logger.warning(
-                "Failed to delete the update files; delete them manually: "
-                f"{zip_path} and {update_root_path}"
-            )
+            if wrapper and parts[0] != wrapper:
+                return ""
+            wrapper = parts[0]
+            if not name.endswith(("/", "\\")):
+                files.append(parts)
+                if parts[-1] in {"metadata.yaml", "metadata.yml"}:
+                    manifest_root = parts[:-1]
+        if manifest_root and all(
+            parts[:len(manifest_root)] == manifest_root for parts in files
+        ):
+            return "/".join(manifest_root)
+        return wrapper
 
     def _format_name(self, name: str) -> str:
         return name.replace("-", "_").lower()

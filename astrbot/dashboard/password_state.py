@@ -1,8 +1,10 @@
+import asyncio
+import os
+
 from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.db import BaseDatabase
 from astrbot.core.utils.auth_password import (
     hash_dashboard_password,
-    hash_md5_dashboard_password,
     is_md5_dashboard_password,
 )
 
@@ -89,6 +91,22 @@ def get_dashboard_password_hash(config: AstrBotConfig, *, upgraded: bool) -> str
     return md5_password
 
 
-def set_dashboard_password_hashes(config: AstrBotConfig, raw_password: str) -> None:
-    config["dashboard"]["pbkdf2_password"] = hash_dashboard_password(raw_password)
-    config["dashboard"]["password"] = hash_md5_dashboard_password(raw_password)
+async def set_dashboard_password_hashes(config: AstrBotConfig, raw_password: str) -> None:
+    """Compute the digest off-loop and invalidate previously issued sessions.
+
+    Args:
+        config: Dashboard configuration owning the credentials.
+        raw_password: Validated new password.
+
+    Raises:
+        RuntimeError: A competing update replaced the original credentials.
+    """
+    previous = config["dashboard"].get("jwt_secret")
+    digest = await asyncio.to_thread(hash_dashboard_password, raw_password)
+    dashboard = config["dashboard"]
+    if dashboard.get("jwt_secret") != previous:
+        raise RuntimeError("Dashboard credentials changed during password update")
+    dashboard["pbkdf2_password"] = digest
+    # Keep both field names readable without persisting a weaker second hash.
+    dashboard["password"] = digest
+    dashboard["jwt_secret"] = os.urandom(32).hex()

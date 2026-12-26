@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import Column, DateTime, Text, bindparam
+from sqlalchemy import Column, DateTime, Text, bindparam, event
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
@@ -195,7 +195,18 @@ class DocumentStorage:
                 self.DATABASE_URL,
                 echo=False,
                 future=True,
+                connect_args={"timeout": 30},
             )
+
+            @event.listens_for(self.engine.sync_engine, "connect")
+            def _configure_document_store(connection, _record):
+                cursor = connection.cursor()
+                try:
+                    cursor.execute("PRAGMA busy_timeout=30000")
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                finally:
+                    cursor.close()
+
             self.async_session_maker = sessionmaker(
                 self.engine,  # type: ignore
                 class_=AsyncSession,
@@ -565,7 +576,8 @@ class DocumentStorage:
                     f"FTS5 sparse search failed for {self.db_path}; "
                     f"falling back to in-memory BM25: {e}",
                 )
-                self.fts5_available = False
+                # A busy database or a malformed query does not remove FTS5.
+                # Capability is determined at initialization.
                 return None
 
             rows = result.mappings().all()

@@ -1,10 +1,8 @@
 import asyncio
 import os
-import re
 import shutil
 import tempfile
 import zipfile
-from copy import copy
 from pathlib import Path
 
 import yaml
@@ -16,6 +14,7 @@ from astrbot.core.repository import (
     normalize_repository_url,
     parse_repository_url,
 )
+from astrbot.core.utils.archive import validate_archive
 from astrbot.core.utils.astrbot_path import (
     get_astrbot_plugin_path,
     get_astrbot_temp_path,
@@ -243,7 +242,7 @@ class _PluginUpdater(_RepoZipUpdater):
             return plugin_path
         else:
             await self._download_repository(plugin_path, normalized_url, proxy)
-        self._extract_plugin_archive(plugin_path + ".zip", plugin_path)
+        await asyncio.to_thread(self._extract_plugin_archive, plugin_path + ".zip", plugin_path)
 
         return plugin_path
 
@@ -303,22 +302,12 @@ class _PluginUpdater(_RepoZipUpdater):
                 checkout_path = Path(temp_dir) / repository.name
                 await self._clone_repository(normalized_url, checkout_path)
                 self.inspect_plugin_directory(checkout_path)
-                remove_dir(plugin_path)
-                shutil.move(str(checkout_path), plugin_path)
+                self._activate_update([(checkout_path, Path(plugin_path))], Path(self.plugin_store_path))
             return plugin_path
         elif normalized_url:
             await self._download_repository(plugin_path, normalized_url, proxy=proxy)
 
-        self.validate_plugin_archive(plugin_path + ".zip")
-        try:
-            remove_dir(plugin_path)
-        except BaseException as e:
-            logger.error(
-                f"Failed to remove old plugin directory {plugin_path}: {e!s}; using overwrite installation.",
-            )
-
-        self._extract_plugin_archive(plugin_path + ".zip", plugin_path)
-
+        await asyncio.to_thread(self._extract_plugin_archive, plugin_path + ".zip", plugin_path)
         return plugin_path
 
     @classmethod
@@ -440,6 +429,7 @@ class _PluginUpdater(_RepoZipUpdater):
         """
         try:
             with zipfile.ZipFile(zip_path, "r") as z:
+                validate_archive(z)
                 metadata_entry = cls.find_plugin_metadata_entry(z.namelist())
                 if metadata_entry is None:
                     raise ValueError(
@@ -447,6 +437,8 @@ class _PluginUpdater(_RepoZipUpdater):
                     )
 
                 try:
+                    if z.getinfo(metadata_entry).file_size > PLUGIN_METADATA_MAX_BYTES:
+                        raise ValueError(f"{metadata_entry} exceeds 1MB.")
                     metadata_text = z.read(metadata_entry).decode("utf-8")
                     metadata = yaml.safe_load(metadata_text)
                 except UnicodeDecodeError as exc:
@@ -491,26 +483,4 @@ class _PluginUpdater(_RepoZipUpdater):
             RuntimeError: If the target directory cannot be created.
         """
         self.validate_plugin_archive(zip_path)
-        ensure_dir(target_dir)
-        logger.info(f"Extracting archive: {zip_path}")
-        with zipfile.ZipFile(zip_path, "r") as z:
-            update_dir = self._resolve_archive_root_dir(z.namelist())
-            root_parts = update_dir.replace("\\", "/").split("/")
-            archive_root = root_parts[0]
-            match = re.fullmatch(r"(.+)-([0-9a-fA-F]{40})", archive_root)
-            if match and all(
-                name == archive_root or name.startswith(archive_root + "/")
-                for name in z.namelist()
-            ):
-                short_root = f"{match[1]}-{match[2][:8]}"
-                # Shorten the temporary repository directory before extraction.
-                # Keep orig_filename intact for ZIP local-header validation.
-                for member in z.infolist():
-                    member = copy(member)
-                    member.filename = short_root + member.filename[len(archive_root) :]
-                    z.extract(member, target_dir)
-                update_dir = str(Path(short_root).joinpath(*root_parts[1:]))
-            else:
-                z.extractall(target_dir)
-
-        self._finalize_extracted_archive(zip_path, target_dir, update_dir)
+        self._extract_archive(zip_path, target_dir, replace_tree=True)

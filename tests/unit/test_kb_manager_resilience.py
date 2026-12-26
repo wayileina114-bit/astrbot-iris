@@ -189,6 +189,7 @@ async def test_update_kb_switches_instance_only_after_new_reinit_success(
     # Mock session context for database operations
     mock_session = MagicMock()
     mock_session.add = MagicMock()
+    mock_session.flush = AsyncMock()
     mock_session.commit = AsyncMock()
     mock_session.refresh = AsyncMock()
 
@@ -211,6 +212,8 @@ async def test_update_kb_switches_instance_only_after_new_reinit_success(
         # Verify: a new helper should be returned
         assert result is not None
         assert result is not old_helper
+        mock_session.flush.assert_awaited_once()
+        mock_session.refresh.assert_awaited_once_with(result.kb)
         assert result.init_error is None
         assert kb_mgr.kb_insts[mock_knowledge_base.kb_id] is result
 

@@ -1,8 +1,6 @@
 import asyncio
 import builtins
-import ntpath
 import os
-import posixpath
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -181,130 +179,6 @@ class _FakeFailingStreamAsyncClient:
         return _FakeFailingStreamResponse(self._error)
 
 
-class _FakeZipArchive:
-    def __init__(self, names: list[str]):
-        self._names = names
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        return None
-
-    def namelist(self) -> list[str]:
-        return self._names
-
-    def read(self, name: str) -> bytes:
-        if name.endswith(("metadata.yaml", "metadata.yml")):
-            return (
-                b"name: demo\ndesc: Demo plugin\nversion: 1.0.0\nauthor: AstrBot Team\n"
-            )
-        return b""
-
-    def extractall(self, target_dir: str) -> None:  # noqa: ARG002
-        return None
-
-
-def _build_fake_archive_entries(archive_root: str) -> list[str]:
-    return [
-        archive_root,
-        posixpath.join(archive_root, ".dockerignore"),
-        posixpath.join(archive_root, "metadata.yml"),
-    ]
-
-
-def _build_fake_archive_entries_with_first_file(root_dir: str) -> list[str]:
-    return [f"{root_dir}/README.md", f"{root_dir}/src/app.py"]
-
-
-def _exercise_unzip_file_windows_path_normalization(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    updater_module,
-    zip_updater_module,
-    updater,
-    target_dir: str,
-    archive_root: str,
-    logger_method: str,
-) -> dict[str, object | None]:
-    captured: dict[str, object | None] = {
-        "listdir": None,
-        "move": None,
-        "cleanup": None,
-        "removed": None,
-    }
-
-    def fake_listdir(path: str) -> list[str]:
-        captured["listdir"] = path
-        return [".dockerignore"]
-
-    monkeypatch.setattr(updater_module.os, "makedirs", lambda path, exist_ok=True: None)
-    monkeypatch.setattr(updater_module, "ensure_dir", lambda path: None)
-    monkeypatch.setattr(updater_module.os.path, "join", ntpath.join)
-    monkeypatch.setattr(updater_module.os.path, "normpath", ntpath.normpath)
-    monkeypatch.setattr(updater_module.os.path, "commonpath", ntpath.commonpath)
-    monkeypatch.setattr(updater_module.os.path, "isdir", lambda path: False)
-    monkeypatch.setattr(updater_module.os.path, "exists", lambda path: False)
-    monkeypatch.setattr(
-        updater_module.zipfile,
-        "ZipFile",
-        lambda path, mode: _FakeZipArchive(_build_fake_archive_entries(archive_root)),
-    )
-    monkeypatch.setattr(updater_module.logger, logger_method, lambda message: None)
-    monkeypatch.setattr(updater_module.logger, "warning", lambda message: None)
-    monkeypatch.setattr(updater_module.os, "listdir", fake_listdir)
-    monkeypatch.setattr(
-        zip_updater_module.shutil,
-        "move",
-        lambda src, dst: captured.__setitem__("move", (src, dst)),
-    )
-    monkeypatch.setattr(
-        zip_updater_module.shutil,
-        "rmtree",
-        lambda path, onerror=None: captured.__setitem__("cleanup", path),
-    )
-    monkeypatch.setattr(
-        updater_module.os,
-        "remove",
-        lambda path: captured.__setitem__("removed", path),
-    )
-
-    extract_archive = getattr(
-        updater,
-        "_extract_plugin_archive",
-        updater._extract_archive,
-    )
-    extract_archive("temp.zip", target_dir)
-
-    return captured
-
-
-def _assert_unzip_file_windows_path_normalization(
-    captured: dict[str, object | None],
-    *,
-    target_dir: str,
-    archive_root: str,
-) -> None:
-    normalized_root = ntpath.normpath(archive_root)
-    expected_root = (
-        target_dir
-        if normalized_root == "."
-        else ntpath.join(target_dir, normalized_root)
-    )
-    expected_file = ntpath.join(expected_root, ".dockerignore")
-
-    assert captured["removed"] == "temp.zip"
-    if normalized_root == ".":
-        assert captured["listdir"] is None
-        assert captured["move"] is None
-        assert captured["cleanup"] is None
-        return
-
-    assert captured["listdir"] == expected_root
-    assert captured["move"] == (expected_file, target_dir)
-    assert captured["cleanup"] == expected_root
-
-
 def _build_fake_httpx_module(state: _FakeAsyncClientState) -> SimpleNamespace:
     class _FakeAsyncClient:
         def __init__(self, **kwargs):
@@ -452,23 +326,21 @@ def test_plugin_unzip_file_handles_long_archive_paths(
 
 
 @pytest.mark.parametrize(
-    ("archive_root", "extracted_root"),
+    "archive_root",
     [
-        ("demo-" + "a" * 40, "demo-" + "a" * 8),
-        ("demo-" + "A" * 40 + "/plugin", "demo-" + "A" * 8 + "/plugin"),
-        ("demo-main", "demo-main"),
-        ("demo-v1.0.0", "demo-v1.0.0"),
-        ("demo-12345678", "demo-12345678"),
-        ("demo-" + "g" * 40, "demo-" + "g" * 40),
-        ("./demo-" + "a" * 40, "demo-" + "a" * 40),
-        ("", ""),
+        "demo-" + "a" * 40,
+        "demo-" + "A" * 40 + "/plugin",
+        "demo-main",
+        "demo-v1.0.0",
+        "demo-12345678",
+        "demo-" + "g" * 40,
+        "./demo-" + "a" * 40,
+        "",
     ],
 )
-def test_plugin_unzip_file_only_shortens_full_root_sha(
+def test_plugin_unzip_file_strips_only_repository_wrapper(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     archive_root: str,
-    extracted_root: str,
 ) -> None:
     zip_path = tmp_path / "plugin.zip"
     target_dir = tmp_path / "plugin"
@@ -483,26 +355,12 @@ def test_plugin_unzip_file_only_shortens_full_root_sha(
         )
         archive.writestr(f"{prefix}{internal_path}", "VALUE = 1\n")
 
-    original_open = builtins.open
-    destinations = []
-
-    def record_destination(file, mode="r", *args, **kwargs):
-        if mode == "wb" and isinstance(file, (str, os.PathLike)):
-            destinations.append(Path(file))
-        return original_open(file, mode, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", record_destination)
     updater = _PluginUpdater.__new__(_PluginUpdater)
     updater._extract_plugin_archive(str(zip_path), str(target_dir))
 
-    assert destinations == [
-        target_dir / extracted_root / "metadata.yaml",
-        target_dir / extracted_root / internal_path,
-    ]
     assert (target_dir / internal_path).read_text(encoding="utf-8") == "VALUE = 1\n"
     assert (target_dir / "metadata.yaml").is_file()
-    if extracted_root:
-        assert not (target_dir / extracted_root).exists()
+    assert {p.name for p in target_dir.iterdir()} == {"metadata.yaml", "src"}
     assert not zip_path.exists()
 
 
@@ -1707,164 +1565,79 @@ async def test_download_file_logs_url_and_target_path_on_failure(
     assert any(str(target_path) in message for message in log_messages)
 
 
-@pytest.mark.parametrize(
-    "archive_root",
-    [
-        "AstrBotDevs-AstrBot-39386ee/",
-        "AstrBotDevs-AstrBot-39386ee",
-        "owner-repo-branch/subdir/",
-        ".",
-    ],
-)
-def test_repo_unzip_file_normalizes_windows_extended_length_paths(
-    monkeypatch: pytest.MonkeyPatch,
-    archive_root: str,
-) -> None:
-    import astrbot.core.zip_updater as zip_updater_module
-
-    target_dir = r"\\?\C:\Users\admin\AppData\Local\AstrBot\backend\app"
-    captured = _exercise_unzip_file_windows_path_normalization(
-        monkeypatch,
-        updater_module=zip_updater_module,
-        zip_updater_module=zip_updater_module,
-        updater=_RepoZipUpdater(),
-        target_dir=target_dir,
-        archive_root=archive_root,
-        logger_method="debug",
-    )
-
-    _assert_unzip_file_windows_path_normalization(
-        captured, target_dir=target_dir, archive_root=archive_root
-    )
+@pytest.mark.parametrize("plugin", [True, False])
+@pytest.mark.parametrize("root", ["demo-39386ee", "owner-repo/subdir", "."])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_archive_installs_with_or_without_root_entry(tmp_path, plugin, root, explicit):
+    package = tmp_path / "temp.zip"
+    target = tmp_path / "target"
+    if os.name == "nt":
+        target = Path("\\\\?\\" + str(target))
+    with zipfile.ZipFile(package, "w") as z:
+        if explicit:
+            z.writestr(f"{root}/", "")
+        z.writestr(f"{root}/.dockerignore", "ignored")
+        z.writestr(f"{root}/metadata.yml", "name: demo\ndesc: Demo\nversion: 1.0.0\nauthor: team\n")
+    if plugin:
+        _PluginUpdater.__new__(_PluginUpdater)._extract_plugin_archive(str(package), str(target))
+    else:
+        _RepoZipUpdater()._extract_archive(str(package), str(target))
+    assert (target / ".dockerignore").read_text() == "ignored"
+    assert not package.exists()
 
 
-@pytest.mark.parametrize(
-    "archive_root",
-    [
-        "AstrBotDevs-demo-39386ee/",
-        "AstrBotDevs-demo-39386ee",
-        "owner-repo-branch/subdir/",
-        ".",
-    ],
-)
-def test_plugin_unzip_file_normalizes_windows_extended_length_paths(
-    monkeypatch: pytest.MonkeyPatch,
-    archive_root: str,
-) -> None:
-    import astrbot.core.star.updater as plugin_updater_module
-    import astrbot.core.zip_updater as zip_updater_module
-
-    target_dir = r"\\?\C:\Users\admin\AppData\Local\AstrBot\data\plugins\demo"
-    captured = _exercise_unzip_file_windows_path_normalization(
-        monkeypatch,
-        updater_module=plugin_updater_module,
-        zip_updater_module=zip_updater_module,
-        updater=_PluginUpdater.__new__(_PluginUpdater),
-        target_dir=target_dir,
-        archive_root=archive_root,
-        logger_method="info",
-    )
-
-    _assert_unzip_file_windows_path_normalization(
-        captured, target_dir=target_dir, archive_root=archive_root
-    )
+@pytest.mark.parametrize("entry", ["../escape/", "C:/escape", "/absolute", "repo/../sibling", "repo/aux.txt", "repo/linked"])
+def test_archive_checks_every_member_before_activation(tmp_path, entry):
+    package = tmp_path / "update.zip"
+    target = tmp_path / "target"
+    target.mkdir()
+    marker = target / "old"
+    marker.write_text("original")
+    with zipfile.ZipFile(package, "w") as z:
+        z.writestr("repo/old", "new")
+        info = zipfile.ZipInfo(entry)
+        if entry == "repo/linked":
+            info.external_attr = 0o120777 << 16
+        z.writestr(info, "")
+    with pytest.raises(ValueError, match="path escapes root directory"):
+        _RepoZipUpdater()._extract_archive(str(package), str(target))
+    assert marker.read_text() == "original"
+    assert list(target.iterdir()) == [marker]
+    assert package.is_file()
 
 
-@pytest.mark.parametrize(
-    ("archive_root", "expected_error"),
-    [
-        ("../escape/", "path escapes root directory"),
-        ("C:/escape", "path escapes root directory"),
-    ],
-)
-def test_repo_unzip_file_rejects_archive_roots_outside_target_dir(
-    monkeypatch: pytest.MonkeyPatch,
-    archive_root: str,
-    expected_error: str,
-) -> None:
-    import astrbot.core.zip_updater as zip_updater_module
-
-    monkeypatch.setattr(
-        zip_updater_module.os, "makedirs", lambda path, exist_ok=True: None
-    )
-    monkeypatch.setattr(zip_updater_module, "ensure_dir", lambda path: None)
-    monkeypatch.setattr(zip_updater_module.os.path, "join", ntpath.join)
-    monkeypatch.setattr(zip_updater_module.os.path, "normpath", ntpath.normpath)
-    monkeypatch.setattr(zip_updater_module.os.path, "commonpath", ntpath.commonpath)
-    monkeypatch.setattr(
-        zip_updater_module.zipfile,
-        "ZipFile",
-        lambda path, mode: _FakeZipArchive(_build_fake_archive_entries(archive_root)),
-    )
-
-    with pytest.raises(ValueError, match=expected_error):
-        _RepoZipUpdater()._extract_archive(
-            "temp.zip",
-            r"\\?\C:\Users\admin\target",
-        )
+def test_archive_checks_total_expanded_size(tmp_path, monkeypatch):
+    monkeypatch.setattr("astrbot.core.utils.archive.MAX_EXPANDED_BYTES", 5)
+    package = tmp_path / "update.zip"
+    with zipfile.ZipFile(package, "w") as z:
+        z.writestr("repo/a", "abc")
+        z.writestr("repo/b", "def")
+    with pytest.raises(ValueError, match="size limit"):
+        _RepoZipUpdater()._extract_archive(str(package), str(tmp_path / "target"))
+    assert not (tmp_path / "target").exists()
 
 
-def test_repo_unzip_file_handles_archives_without_explicit_root_dir_entry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import astrbot.core.zip_updater as zip_updater_module
+def test_activation_rolls_back_every_changed_entry(tmp_path, monkeypatch):
+    changes = []
+    for name in ("first", "second"):
+        old = tmp_path / name
+        new = tmp_path / (name + ".new")
+        old.write_text("old")
+        new.write_text("new")
+        changes.append((new, old))
+    original = Path.replace
 
-    target_dir = r"\\?\C:\Users\admin\AppData\Local\AstrBot\backend\app"
-    archive_root = "repo-root"
-    expected_root = ntpath.join(target_dir, archive_root)
-    expected_file = ntpath.join(expected_root, "README.md")
-    captured: dict[str, object | None] = {
-        "listdir": None,
-        "move": None,
-        "cleanup": None,
-        "removed": None,
-    }
+    def fail_second(src, dst):
+        if src == changes[1][0]:
+            raise PermissionError
+        return original(src, dst)
 
-    def fake_listdir(path: str) -> list[str]:
-        captured["listdir"] = path
-        return ["README.md"]
-
-    monkeypatch.setattr(
-        zip_updater_module.os, "makedirs", lambda path, exist_ok=True: None
-    )
-    monkeypatch.setattr(zip_updater_module, "ensure_dir", lambda path: None)
-    monkeypatch.setattr(zip_updater_module.os.path, "join", ntpath.join)
-    monkeypatch.setattr(zip_updater_module.os.path, "normpath", ntpath.normpath)
-    monkeypatch.setattr(zip_updater_module.os.path, "commonpath", ntpath.commonpath)
-    monkeypatch.setattr(zip_updater_module.os.path, "isdir", lambda path: False)
-    monkeypatch.setattr(zip_updater_module.os.path, "exists", lambda path: False)
-    monkeypatch.setattr(
-        zip_updater_module.zipfile,
-        "ZipFile",
-        lambda path, mode: _FakeZipArchive(
-            _build_fake_archive_entries_with_first_file(archive_root)
-        ),
-    )
-    monkeypatch.setattr(zip_updater_module.logger, "debug", lambda message: None)
-    monkeypatch.setattr(zip_updater_module.logger, "warning", lambda message: None)
-    monkeypatch.setattr(zip_updater_module.os, "listdir", fake_listdir)
-    monkeypatch.setattr(
-        zip_updater_module.shutil,
-        "move",
-        lambda src, dst: captured.__setitem__("move", (src, dst)),
-    )
-    monkeypatch.setattr(
-        zip_updater_module.shutil,
-        "rmtree",
-        lambda path, onerror=None: captured.__setitem__("cleanup", path),
-    )
-    monkeypatch.setattr(
-        zip_updater_module.os,
-        "remove",
-        lambda path: captured.__setitem__("removed", path),
-    )
-
-    _RepoZipUpdater()._extract_archive("temp.zip", target_dir)
-
-    assert captured["listdir"] == expected_root
-    assert captured["move"] == (expected_file, target_dir)
-    assert captured["cleanup"] == expected_root
-    assert captured["removed"] == "temp.zip"
+    monkeypatch.setattr(Path, "replace", fail_second)
+    with pytest.raises(PermissionError):
+        _RepoZipUpdater._activate_update(changes, tmp_path)
+    for src, dst in changes:
+        assert dst.read_text() == "old"
+        assert src.read_text() == "new"
 
 
 @pytest.mark.asyncio

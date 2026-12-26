@@ -44,7 +44,15 @@ class SessionPluginManager:
     def tool_plugin_name(tool: FunctionTool) -> str | None:
         if isinstance(tool, MCPTool) or not tool.handler_module_path:
             return None
-        plugin = star_map.get(tool.handler_module_path)
+        path = tool.handler_module_path
+        plugin = star_map.get(path)
+        if plugin is None:
+            # Handlers may live beside main.py or in nested plugin modules.
+            for module, candidate in star_map.items():
+                package = module.removesuffix(".main")
+                if path == package or path.startswith(package + "."):
+                    plugin = candidate
+                    break
         return plugin.name if plugin and not plugin.reserved else None
 
     @staticmethod

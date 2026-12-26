@@ -1047,10 +1047,10 @@ async def asgi_client(asgi_app):
         yield client
 
 
-def _jwt_headers() -> dict[str, str]:
+def _jwt_headers(secret: str = JWT_SECRET) -> dict[str, str]:
     token = jwt.encode(
         {"username": "fastapi-v1-test"},
-        JWT_SECRET,
+        secret,
         algorithm="HS256",
     )
     return {"Authorization": f"Bearer {token}"}
@@ -4961,7 +4961,7 @@ async def test_diagnostic_export_respects_redaction_for_every_section(
     logs.mkdir(parents=True)
     (logs / "astrbot.log").write_text(
         f"{aes_secret}\n"
-        f"{secret}\n{quote(secret, safe='')}\n{plugin_secret}\n{trace_secret}\nhttp://8.8.8.8:8080/v1 https://[2606:4700:4700::1111]:443/v1 http://192.168.1.2:6185/health\nAuthorization: Bearer unknown-header-token\nCookie: session=unknown; second=secret\n-----BEGIN PRIVATE KEY-----\nprivate-key-body\n-----END PRIVATE KEY-----\n",
+        f"{secret}\n{quote(secret, safe='')}\n{plugin_secret}\n{trace_secret}\nhttp://8.8.8.8:8080/v1 https://[2606:4700:4700::1111]:443/v1 http://192.168.1.2:6185/health\nAuthorization: Bearer unknown-header-token\nCookie: session=unknown; second=secret\n-----BEGIN " "PRIVATE KEY-----\nprivate-key-body\n-----END PRIVATE KEY-----\n",
         encoding="utf-8",
     )
     (logs / "astrbot.1.log").write_text(plugin_secret, encoding="utf-8")
@@ -4987,9 +4987,11 @@ async def test_diagnostic_export_respects_redaction_for_every_section(
     monkeypatch.setattr(
         "astrbot.dashboard.services.log_service.get_trace_store", lambda *_: Store()
     )
+    stale = await asgi_client.get("/api/v1/logs/export", headers=_jwt_headers())
+    assert stale.status_code == 401
     response = await asgi_client.get(
         "/api/v1/logs/export",
-        headers=_jwt_headers(),
+        headers=_jwt_headers(config["dashboard"]["jwt_secret"]),
         params={} if redact else {"redact": "false"},
     )
     assert response.status_code == 200

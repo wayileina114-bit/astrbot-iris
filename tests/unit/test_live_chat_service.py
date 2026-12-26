@@ -16,7 +16,10 @@ def _service() -> LiveChatService:
         plugin_manager=SimpleNamespace(),
         platform_message_history_manager=SimpleNamespace(),
     )
-    return LiveChatService(SimpleNamespace(), core_lifecycle)
+    db = SimpleNamespace(
+        get_platform_session_by_id=AsyncMock(return_value=SimpleNamespace(creator="alice"))
+    )
+    return LiveChatService(db, core_lifecycle)
 
 
 @pytest.mark.asyncio

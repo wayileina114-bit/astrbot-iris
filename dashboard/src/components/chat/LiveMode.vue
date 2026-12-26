@@ -291,9 +291,9 @@ function connectWebSocket(): Promise<void> {
             return;
         }
 
-        const wsUrl = chatApi.liveWebSocketUrl(token);
+        const wsUrl = chatApi.liveWebSocketUrl();
 
-        const socket = new WebSocket(wsUrl);
+        const socket = new WebSocket(wsUrl, ['astrbot', 'bearer.' + token]);
         ws = socket;
         let settled = false;
         clearWsConnectTimer();
