@@ -131,6 +131,8 @@ jobs:
 
           git update-ref refs/heads/release "$RELEASE_SHA"
           git push origin refs/heads/release:refs/heads/release
+          git update-ref refs/tags/latest "$RELEASE_SHA"
+          git push --force origin refs/tags/latest:refs/tags/latest
           echo "prev_main_sha=${PREV_MAIN_SHA}" >> "$GITHUB_OUTPUT"
           echo "release_sha=${RELEASE_SHA}" >> "$GITHUB_OUTPUT"
 
