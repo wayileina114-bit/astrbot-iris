@@ -5,10 +5,8 @@ import base64
 import copy
 import hashlib
 import io
-import ipaddress
 import os
 import re
-import socket
 import tempfile
 import weakref
 from collections.abc import Mapping
@@ -31,6 +29,10 @@ from astrbot.core.exceptions import SourceAttachmentUnavailable
 from astrbot.core.utils.active_event_registry import active_event_registry
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 from astrbot.core.utils.media_utils import file_uri_to_path, is_file_uri
+from astrbot.core.utils.public_http import (
+    _ensure_public_http_target,
+    _is_public_redirect_host,
+)
 from astrbot.core.utils.shared_reads import SharedReads
 from astrbot.core.utils.source_image import ImageIntegrityError, inspect_image
 from astrbot.core.utils.source_visual import prepare_visual
@@ -52,100 +54,6 @@ _REDIRECT_STATUSES = frozenset((301, 302, 303, 307, 308))
 _SENSITIVE_REDIRECT_HEADERS = frozenset(
     ("cookie", "authorization", "proxy-authorization")
 )
-_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
-
-
-def _is_public_resolved_ip(
-    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
-) -> bool:
-    mapped = getattr(address, "ipv4_mapped", None)
-    if mapped is not None:
-        address = mapped
-    # Allow DNS-only proxy fake-IP (198.18.0.0/15) for local TUN/proxy compatibility.
-    if isinstance(address, ipaddress.IPv4Address) and address in _FAKE_IP_NETWORK:
-        return True
-    return bool(
-        address.is_global
-        and not address.is_private
-        and not address.is_loopback
-        and not address.is_link_local
-        and not address.is_multicast
-        and not address.is_reserved
-        and not address.is_unspecified
-    )
-
-
-async def _ensure_public_http_target(
-    url: str, active_client: httpx.AsyncClient
-) -> None:
-    """Validate that an HTTP target URL and its resolved IPs are public."""
-    try:
-        parsed = urlsplit(url)
-        _ = parsed.port
-    except ValueError as exc:
-        raise ValueError("Original resource HTTP target is invalid") from exc
-    hostname = parsed.hostname or ""
-    if (
-        parsed.scheme not in {"https", "http"}
-        or not hostname
-        or parsed.username
-        or parsed.password
-        or not _is_public_redirect_host(hostname)
-    ):
-        raise ValueError("Original resource HTTP target is not public")
-    host = hostname.strip().rstrip(".").lower()
-    try:
-        ipaddress.ip_address(host)
-        return
-    except ValueError:
-        pass
-    if isinstance(getattr(active_client, "_transport", None), httpx.MockTransport):
-        return
-    try:
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            host, None, type=socket.SOCK_STREAM
-        )
-    except OSError as exc:
-        raise ValueError("Original resource HTTP host could not be resolved") from exc
-    if not infos:
-        raise ValueError("Original resource HTTP host could not be resolved")
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        raw_ip = sockaddr[0].split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError as exc:
-            raise ValueError("Original resource HTTP target is not public") from exc
-        if not _is_public_resolved_ip(resolved_ip):
-            raise ValueError("Original resource HTTP target is not public")
-
-
-def _is_public_redirect_host(hostname: str) -> bool:
-    host = hostname.strip().rstrip(".").lower()
-    if (
-        not host
-        or host == "localhost"
-        or host.endswith((".localhost", ".local", ".internal"))
-    ):
-        return False
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return "." in host
-    mapped = getattr(address, "ipv4_mapped", None)
-    if mapped is not None:
-        address = mapped
-    return bool(
-        address.is_global
-        and not address.is_private
-        and not address.is_loopback
-        and not address.is_link_local
-        and not address.is_multicast
-        and not address.is_reserved
-        and not address.is_unspecified
-    )
 
 
 def _resolve_safe_redirect(current_url: str, location) -> str | None:
@@ -1626,8 +1534,9 @@ class SourceImages:
                             try:
                                 await self._disk(output.seek, 0)
                                 await self._disk(output.truncate, 0)
+                                await _ensure_public_http_target(value, self.client)
                                 async with self.client.stream(
-                                    "GET", value, timeout=35
+                                    "GET", value, timeout=35, follow_redirects=False
                                 ) as response:
                                     if response.status_code != 200:
                                         raise ValueError(

@@ -565,7 +565,8 @@ class DocumentStorage:
                     f"FTS5 sparse search failed for {self.db_path}; "
                     f"falling back to in-memory BM25: {e}",
                 )
-                self.fts5_available = False
+                # A busy database or a malformed query does not remove FTS5.
+                # Capability is determined at initialization.
                 return None
 
             rows = result.mappings().all()

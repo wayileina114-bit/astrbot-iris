@@ -490,11 +490,11 @@ async function load() {
     if (res?.ok && Array.isArray(res.items)) {
       confirmRemove.value = null;
       if (res.draft_scope && res.draft_scope !== desk.value?.draft_scope) {
-        const previous = desk.value ? { text: '', link: '' } : draft.value;
+        const previous: DeskDraft = desk.value ? { text: '', link: '' } : draft.value;
         const restored = props.drafts.get(res.draft_scope);
         desk.value = res;
         alternate.value = props.drafts.get('previous:' + res.draft_scope);
-        if (restored && (restored.text || restored.link || restored.reply) && (previous.text || previous.link)) {
+        if (restored && (restored.text || restored.link || restored.reply) && (previous.text || previous.link || previous.reply)) {
           alternate.value = restored;
           props.drafts.set('previous:' + res.draft_scope, restored);
           draft.value = previous;

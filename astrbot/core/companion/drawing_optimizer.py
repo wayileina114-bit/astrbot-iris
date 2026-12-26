@@ -7,7 +7,7 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -159,7 +159,7 @@ class OptimizationRoute:
     timeout: float
     provider: object = None
     endpoint: str = ""
-    headers: dict | None = None
+    headers: dict | None = field(default=None, repr=False)
 
 
 class OptimizationCountExceeded(ValueError):

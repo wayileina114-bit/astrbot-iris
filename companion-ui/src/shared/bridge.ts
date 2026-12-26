@@ -242,7 +242,7 @@ export function getBridge(): PluginBridge | null {
     forwardHostShortcut,
     onHostCapabilities,
     isEmbedded: typeof raw.isEmbedded === 'boolean' ? raw.isEmbedded : embedded,
-    hostHeaderSlot: Boolean(raw.hostHeaderSlot),
+    get hostHeaderSlot() { return Boolean(raw.hostHeaderSlot); },
   };
   return cachedBridge;
 }

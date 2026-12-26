@@ -573,6 +573,9 @@ class SoulStateStore:
                             if isinstance(deps, dict):
                                 row["memory_ids"] = list(deps.get("memory_ids") or ())
                                 row["memory_refs"] = list(deps.get("memory_refs") or ())
+                                if isinstance(deps.get("dream_retry_at"), (float, int)) and isinstance(deps.get("dream_failures"), int):
+                                    row["dream_retry_at"] = deps["dream_retry_at"]
+                                    row["dream_failures"] = deps["dream_failures"]
                                 if isinstance(deps.get("memory_versions"), list):
                                     row["memory_versions"] = list(deps["memory_versions"])
                                 if isinstance(deps.get("continuity_keys"), list):

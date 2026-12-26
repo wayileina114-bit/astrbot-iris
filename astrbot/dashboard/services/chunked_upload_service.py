@@ -47,6 +47,7 @@ class UploadSession:
     received_chunks: set[int] = field(default_factory=set)
     created_at: float = 0.0
     last_activity: float = 0.0
+    assembling: bool = False
 
 
 class ChunkedUploadService:
@@ -161,6 +162,8 @@ class ChunkedUploadService:
             ChunkedUploadError: Unknown session, bad index or oversized chunk.
         """
         session = self.get_session(upload_id, owner=owner)
+        if session.assembling:
+            raise ChunkedUploadError("Upload is being assembled")
         if chunk_index < 0 or chunk_index >= session.total_chunks:
             raise ChunkedUploadError("Chunk index out of range")
 
@@ -190,7 +193,9 @@ class ChunkedUploadService:
             )
 
         try:
-            await asyncio.to_thread(os.replace, temp_path, chunk_path)
+            if session.assembling or self.sessions.get(upload_id) is not session:
+                raise ChunkedUploadError("Upload is no longer writable")
+            os.replace(temp_path, chunk_path)
         except BaseException:
             temp_path.unlink(missing_ok=True)
             raise
@@ -246,22 +251,37 @@ class ChunkedUploadService:
             missing = sorted(set(range(session.total_chunks)) - session.received_chunks)
             raise ChunkedUploadError(f"Chunks incomplete, missing: {missing[:10]}...")
 
+        if session.assembling:
+            raise ChunkedUploadError("Upload is being assembled")
         dest_path = Path(dest)
-        try:
-            with dest_path.open("wb") as outfile:
+        staged = dest_path.with_name(f".{uuid.uuid4().hex}.part")
+
+        def merge() -> int:
+            with staged.open("xb") as outfile:
                 for i in range(session.total_chunks):
                     with (session.chunk_dir / f"{i}.part").open("rb") as part:
                         shutil.copyfileobj(part, outfile)
-            size = dest_path.stat().st_size
+            size = staged.stat().st_size
             if size != session.total_size:
                 raise ChunkedUploadError(
                     f"Merged size ({size}) does not match the declared size "
                     f"({session.total_size})"
                 )
-        except BaseException:
-            dest_path.unlink(missing_ok=True)
-            raise
+            return size
 
+        session.assembling = True
+        try:
+            worker = asyncio.create_task(asyncio.to_thread(merge))
+            try:
+                size = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # A worker may still own the file when an upload is cancelled.
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
+            staged.replace(dest_path)
+        finally:
+            session.assembling = False
+            staged.unlink(missing_ok=True)
         await self.cleanup_session(upload_id)
         return size
 
@@ -282,6 +302,8 @@ class ChunkedUploadService:
             return False
         if owner is not None and session.owner != owner:
             raise ChunkedUploadError("Upload session not found or expired")
+        if session.assembling:
+            raise ChunkedUploadError("Upload is being assembled")
         await self.cleanup_session(upload_id)
         return True
 
@@ -289,11 +311,15 @@ class ChunkedUploadService:
         session = self.sessions.get(upload_id)
         if session is None:
             return
+        if session.assembling:
+            return
         if session.chunk_dir.exists():
+            session.assembling = True
             try:
-                shutil.rmtree(session.chunk_dir)
+                await asyncio.to_thread(shutil.rmtree, session.chunk_dir)
             except Exception as exc:
                 logger.warning(f"Failed to remove chunk dir {session.chunk_dir}: {exc}")
+                session.assembling = False
                 # Keep the session registered so the janitor can retry the
                 # leftover directory instead of forgetting it permanently.
                 return

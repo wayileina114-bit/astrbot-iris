@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from aiocqhttp.exceptions import ActionFailed
 from sqlalchemy import func, select
 
+from astrbot import logger
 from astrbot.core.db.po import ExternalActionJob
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
@@ -324,12 +325,11 @@ class HostPoke:
             try:
                 soul = getattr(self.context, "companion_soul", None)
                 if soul is not None:
-                    from .diary import _owner_ids_from_config
                     from .soul import resolve_soul_persona_id
+                    from .soul.service import verified_owner_turn_domain
 
-                    owners = set(_owner_ids_from_config(getattr(self.context, "companion_configuration", {})))
-                    if target in owners or str(event.get_sender_id()) in owners:
-                        pid = resolve_soul_persona_id(self.context, event=event)
+                    pid = resolve_soul_persona_id(self.context, event=event)
+                    if verified_owner_turn_domain(self.context, persona_id=pid, event=event) is not None:
                         msg_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or target)
                         await soul.apply_vitality_event(
                             pid,
@@ -340,8 +340,8 @@ class HostPoke:
                         notify = getattr(self.hooks, "notify_owner_living_changed", None)
                         if callable(notify):
                             notify(pid, section="soul")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Outgoing poke vitality update failed (%s)", type(exc).__name__)
         return result
 
     async def close(self):

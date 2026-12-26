@@ -52,7 +52,12 @@ from astrbot.dashboard.services.plugin_service import (
     PluginServiceWarning,
 )
 
-from .auth import AuthContext, ScopeDependency, require_dashboard_user
+from .auth import (
+    AuthContext,
+    ScopeDependency,
+    current_jwt_secret,
+    require_dashboard_user,
+)
 from .multipart import multipart_parts
 
 router = APIRouter(tags=["Plugins"])
@@ -84,7 +89,7 @@ async def require_plugin_view_token(request: Request) -> str:
     try:
         payload = PluginPageAuth.decode_asset_token(
             token,
-            request.app.state.jwt_secret,
+            current_jwt_secret(request),
         )
     except jwt.InvalidTokenError as exc:
         raise ApiError("Token 无效", status_code=401) from exc
@@ -301,7 +306,9 @@ def _plugin_page_payload_response(payload: PluginPageContentPayload):
     return Response(
         content=payload.content,
         media_type=payload.content_type,
-        headers=PluginPageService.build_security_headers(),
+        headers=PluginPageService.build_security_headers(
+            asset=not payload.content_type.lower().startswith("text/html")
+        ),
     )
 
 

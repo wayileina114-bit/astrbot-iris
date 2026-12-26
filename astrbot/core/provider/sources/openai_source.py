@@ -67,7 +67,7 @@ from .agy_cli_session import (
 )
 from .request_retry import (
     REQUEST_RETRY_ATTEMPTS,
-    REQUEST_RETRY_WAIT_MAX_S,
+    is_rate_limit_error,
     retry_provider_request,
 )
 
@@ -375,7 +375,9 @@ class ProviderOpenAIOfficial(Provider):
 
     def _get_image_moderation_error_patterns(self) -> list[str]:
         """Return configured moderation patterns (case-insensitive substring match, not regex)."""
-        configured = self.provider_config.get("image_moderation_error_patterns", [])
+        configured = getattr(self, "provider_config", {}).get(
+            "image_moderation_error_patterns", []
+        )
         patterns: list[str] = []
         if isinstance(configured, str):
             configured = [configured]
@@ -770,6 +772,13 @@ class ProviderOpenAIOfficial(Provider):
         self.reasoning_key = "reasoning_content"
         self._agy_session_manager = AgyCliSessionManager()
 
+    def _client_for_key(self, key: str | None):
+        """Select request-local SDK options while reusing the HTTP connection pool."""
+        client = self.client
+        if key is None or key == client.api_key:
+            return client
+        return client.with_options(api_key=key)
+
     def _get_agy_session_manager(self) -> AgyCliSessionManager:
         mgr = getattr(self, "_agy_session_manager", None)
         if mgr is None:
@@ -1019,6 +1028,16 @@ class ProviderOpenAIOfficial(Provider):
                 idx = nxt
                 continue
 
+            # If no tool response immediately follows, keep the assistant record.
+            # The later tool message may belong to a different turn and has
+            # already been removed as an orphan above.  Dropping the assistant
+            # here would also erase a valid history entry before the next user
+            # turn.
+            if not block:
+                repaired.append(msg)
+                idx += 1
+                continue
+
             # Incomplete: keep the textual part only and drop orphan tool_calls.
             dropped_assistant += 1
             content = msg.get("content")
@@ -1052,6 +1071,7 @@ class ProviderOpenAIOfficial(Provider):
         tools: ToolSet | None,
         *,
         request_max_retries: int | None = None,
+        request_api_key: str | None = None,
         conversation_id: str | None = None,
         authoritative_agy: bool = False,
         authoritative_epoch: str | None = None,
@@ -1133,7 +1153,7 @@ class ProviderOpenAIOfficial(Provider):
                     obs_timing.mark_if_absent("t_wire", at_ns=now_ns)
                 except Exception:
                     pass
-            return self.client.chat.completions.create(
+            return self._client_for_key(request_api_key).chat.completions.create(
                 **payloads,
                 stream=False,
                 extra_body=extra_body,
@@ -1209,6 +1229,7 @@ class ProviderOpenAIOfficial(Provider):
         tools: ToolSet | None,
         *,
         request_max_retries: int | None = None,
+        request_api_key: str | None = None,
         conversation_id: str | None = None,
         authoritative_agy: bool = False,
         authoritative_epoch: str | None = None,
@@ -1296,7 +1317,7 @@ class ProviderOpenAIOfficial(Provider):
                     obs_timing.record_transport_meta(sdk_max_retries=0)
                 except Exception:
                     pass
-            return self.client.chat.completions.create(
+            return self._client_for_key(request_api_key).chat.completions.create(
                 **payloads,
                 stream=True,
                 extra_body=extra_body,
@@ -1728,38 +1749,41 @@ class ProviderOpenAIOfficial(Provider):
             func_name_ls = []
             tool_call_ids = []
             tool_call_extra_content_dict = {}
-            for tool_call in choice.message.tool_calls:
-                if isinstance(tool_call, str):
-                    # workaround for #1359
-                    tool_call = json.loads(tool_call)
-                if tools is None:
-                    # 工具集未提供
-                    # Should be unreachable
-                    raise Exception("工具集未提供")
+            def field(obj, name):
+                return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
-                if tool_call.type == "function":
-                    # workaround for #1454
-                    if isinstance(tool_call.function.arguments, str):
-                        try:
-                            args = json.loads(tool_call.function.arguments)
-                        except json.JSONDecodeError as e:
-                            logger.error(f"解析参数失败: {e}")
-                            args = {}
-                    else:
-                        args = tool_call.function.arguments
-                    # Some API may return None for tools with no parameters
+            for tool_call in choice.message.tool_calls:
+                try:
+                    if isinstance(tool_call, str):
+                        tool_call = json.loads(tool_call)
+                    if field(tool_call, "type") != "function":
+                        continue
+                    function = field(tool_call, "function")
+                    name = field(function, "name")
+                    call_id = field(tool_call, "id")
+                    args = field(function, "arguments")
+                    if isinstance(args, str):
+                        args = json.loads(args or "{}")
                     if args is None:
                         args = {}
-                    args_ls.append(args)
-                    func_name_ls.append(tool_call.function.name)
-                    tool_call_ids.append(tool_call.id)
+                    if (
+                        not isinstance(name, str) or not name.strip()
+                        or not isinstance(call_id, str) or not call_id.strip()
+                        or not isinstance(args, dict)
+                    ):
+                        raise ValueError
+                except (ValueError, TypeError):
+                    logger.warning("Ignoring malformed provider tool call")
+                    continue
+                args_ls.append(args)
+                func_name_ls.append(name)
+                tool_call_ids.append(call_id)
+                extra_content = field(tool_call, "extra_content")
+                if extra_content is not None:
+                    tool_call_extra_content_dict[call_id] = extra_content
 
-                    # gemini-2.5 / gemini-3 series extra_content handling
-                    extra_content = getattr(tool_call, "extra_content", None)
-                    if extra_content is not None:
-                        tool_call_extra_content_dict[tool_call.id] = extra_content
-
-            llm_response.role = "tool"
+            if func_name_ls:
+                llm_response.role = "tool"
             llm_response.tools_call_args = args_ls
             llm_response.tools_call_name = func_name_ls
             llm_response.tools_call_ids = tool_call_ids
@@ -2125,7 +2149,7 @@ class ProviderOpenAIOfficial(Provider):
         max_retries: int,
         image_fallback_used: bool = False,
     ) -> tuple:
-        """Rotate a rate-limited key without changing the requested evidence.
+        """Retry transient failures before output without changing request inputs.
 
         Args:
             e: Actual provider failure, with no implicit text-only substitute.
@@ -2139,8 +2163,7 @@ class ProviderOpenAIOfficial(Provider):
             image_fallback_used: Existing shared adapter state, passed through.
 
         Returns:
-            Retry state for a known unsubmitted connection failure or another
-            configured key after an explicit rate limit.
+            Request-local retry state, including the selected key.
 
         Raises:
             ProviderContentBlockedError: The provider explicitly rejected content.
@@ -2148,49 +2171,70 @@ class ProviderOpenAIOfficial(Provider):
         """
         if isinstance(e, ProviderContentBlockedError):
             raise e
-        if self._is_content_moderated_upload_error(e):
-            raise ProviderContentBlockedError("Provider rejected image content") from e
-        cause, visited = e, set()
-        while cause is not None and id(cause) not in visited:
-            visited.add(id(cause))
-            if type(cause).__name__ in {"ConnectError", "ConnectTimeout"}:
-                if retry_cnt + 1 < max_retries:
-                    logger.warning(
-                        "Provider connection failed before submission; retrying (%s/%s).",
-                        retry_cnt + 2,
-                        max_retries,
+        has_images = self._context_contains_image(payloads.get("messages", []))
+        if image_fallback_used or not has_images:
+            raise e
+
+        error_text = "\n".join(self._extract_error_text_candidates(e)).lower()
+        is_known_image_failure = (
+            self._is_content_moderated_upload_error(e)
+            or "not a vlm" in error_text
+            or "invalid_attachment" in error_text
+            or "invalid attachment" in error_text
+            or "download attachment" in error_text
+        )
+        if is_known_image_failure:
+            def strip_images(messages: list) -> list:
+                stripped = []
+                for message in messages:
+                    if not isinstance(message, dict):
+                        stripped.append(message)
+                        continue
+                    content = message.get("content")
+                    if not isinstance(content, list):
+                        stripped.append(message)
+                        continue
+                    stripped.append(
+                        {
+                            **message,
+                            "content": [
+                                part
+                                for part in content
+                                if not (
+                                    isinstance(part, dict)
+                                    and part.get("type") == "image_url"
+                                )
+                            ],
+                        }
                     )
-                    await asyncio.sleep(
-                        min(2 ** min(retry_cnt, 5), REQUEST_RETRY_WAIT_MAX_S)
-                    )
-                    return (
-                        False,
-                        chosen_key,
-                        available_api_keys,
-                        payloads,
-                        context_query,
-                        func_tool,
-                        image_fallback_used,
-                    )
-                break
-            cause = cause.__cause__
-        if getattr(e, "status_code", None) == 429:
-            if chosen_key in available_api_keys:
-                available_api_keys.remove(chosen_key)
-            if available_api_keys and retry_cnt + 1 < max_retries:
+                return stripped
+
+            payloads["messages"] = strip_images(payloads.get("messages", []))
+            context_query = strip_images(context_query)
+            return (
+                False,
+                chosen_key,
+                available_api_keys,
+                payloads,
+                context_query,
+                func_tool,
+                True,
+            )
+        if is_rate_limit_error(e) and chosen_key in available_api_keys:
+            available_api_keys.remove(chosen_key)
+            if available_api_keys and retry_cnt + 1 < max_retries and not getattr(
+                getattr(e, "usage", None), "total", 0
+            ):
                 logger.warning("Provider rate limit; trying another configured key.")
                 return (
-                    False,
-                    random.choice(available_api_keys),
-                    available_api_keys,
-                    payloads,
-                    context_query,
-                    func_tool,
-                    image_fallback_used,
+                    False, random.choice(available_api_keys), available_api_keys,
+                    payloads, context_query, func_tool, image_fallback_used,
                 )
         if is_connection_error(e):
-            proxy = self.provider_config.get("proxy", "")
-            log_connection_failure("OpenAI", e, proxy)
+            log_connection_failure("OpenAI", e, self.provider_config.get("proxy", ""))
+        # _query/_query_stream have already consumed the remaining bounded
+        # transport retry budget. Retrying here would multiply that budget
+        # once per outer key/image fallback cycle.
         raise e
 
     async def text_chat(
@@ -2234,7 +2278,7 @@ class ProviderOpenAIOfficial(Provider):
             field_name="request_max_retries",
             source="OpenAI",
         )
-        available_api_keys = self.api_keys.copy()
+        available_api_keys = list(dict.fromkeys(self.api_keys)) or [""]
         chosen_key = random.choice(available_api_keys)
         image_fallback_used = False
 
@@ -2249,16 +2293,24 @@ class ProviderOpenAIOfficial(Provider):
                             _obs.record_transport_meta(
                                 retry_scope="provider_adapter", overwrite=True
                             )
-                    self.client.api_key = chosen_key
                     query_kwargs = self._conversation_query_kwargs(
                         conversation_id,
                         payloads.get("model"),
                         kwargs,
                     )
+                    query_signature = inspect.signature(self._query)
+                    if (
+                        "request_api_key" in query_signature.parameters
+                        or any(
+                            parameter.kind is inspect.Parameter.VAR_KEYWORD
+                            for parameter in query_signature.parameters.values()
+                        )
+                    ):
+                        query_kwargs["request_api_key"] = chosen_key
                     llm_response = await self._query(
                         payloads,
                         func_tool,
-                        request_max_retries=1,
+                        request_max_retries=max(1, max_retries - retry_cnt),
                         **query_kwargs,
                     )
                     break
@@ -2356,7 +2408,7 @@ class ProviderOpenAIOfficial(Provider):
             field_name="request_max_retries",
             source="OpenAI",
         )
-        available_api_keys = self.api_keys.copy()
+        available_api_keys = list(dict.fromkeys(self.api_keys)) or [""]
         chosen_key = random.choice(available_api_keys)
         image_fallback_used = False
 
@@ -2371,17 +2423,25 @@ class ProviderOpenAIOfficial(Provider):
                             _obs.record_transport_meta(
                                 retry_scope="provider_adapter", overwrite=True
                             )
-                    self.client.api_key = chosen_key
                     query_kwargs = self._conversation_query_kwargs(
                         conversation_id,
                         payloads.get("model"),
                         kwargs,
                     )
+                    query_signature = inspect.signature(self._query_stream)
+                    if (
+                        "request_api_key" in query_signature.parameters
+                        or any(
+                            parameter.kind is inspect.Parameter.VAR_KEYWORD
+                            for parameter in query_signature.parameters.values()
+                        )
+                    ):
+                        query_kwargs["request_api_key"] = chosen_key
                     async with aclosing(
                         self._query_stream(
                             payloads,
                             func_tool,
-                            request_max_retries=1,
+                            request_max_retries=max(1, max_retries - retry_cnt),
                             **query_kwargs,
                         )
                     ) as stream:
@@ -2439,7 +2499,9 @@ class ProviderOpenAIOfficial(Provider):
         return self.api_keys
 
     def set_key(self, key) -> None:
-        self.client.api_key = key
+        self.client = self._client_for_key(key)
+        self.chosen_api_key = key
+        self.api_keys = [key]
 
     async def assemble_context(
         self,

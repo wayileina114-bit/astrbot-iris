@@ -3,6 +3,8 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing, nullcontext
 from typing import cast
 
+from aiocqhttp.exceptions import ActionFailed
+
 from astrbot.core import logger
 from astrbot.core.log import log_context
 from astrbot.core.platform import AstrMessageEvent
@@ -11,6 +13,7 @@ from astrbot.core.platform.sources.webchat.webchat_event import WebChatMessageEv
 from astrbot.core.platform.sources.wecom_ai_bot.wecomai_event import (
     WecomAIBotMessageEvent,
 )
+from astrbot.core.platform_state import PlatformSendBlocked
 from astrbot.core.utils.trace import trace_execution
 
 from .bootstrap import ensure_builtin_stages_registered
@@ -137,17 +140,32 @@ class PipelineScheduler:
                         event.set_extra("_companion_finish_reply_drawing", None)
                         await finish_drawing()
 
-                # Send the closing frame before the event is marked complete.
-                if isinstance(event, WebChatMessageEvent | WecomAIBotMessageEvent):
-                    await event.send(None)
-
                 outcome = "completed"
                 logger.debug("pipeline execution completed.")
+        except (PlatformSendBlocked, ActionFailed) as exc:
+            # Direct sends outside RespondStage can fail too. Never mark them delivered.
+            logger.warning(
+                "Platform delivery failed (%s, retcode=%s)",
+                type(exc).__name__,
+                getattr(exc, "retcode", "unknown"),
+            )
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
         finally:
-            if not delivery_done.done():
-                delivery_done.set_result(outcome == "completed")
-            if isinstance(completion, asyncio.Future) and not completion.done():
-                completion.set_result({"state": outcome})
+            try:
+                if isinstance(event, WebChatMessageEvent | WecomAIBotMessageEvent):
+                    await event.send(None)
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                raise
+            except Exception as exc:
+                if outcome == "completed":
+                    outcome = "failed"
+                    raise
+                logger.warning("Closing frame failed (%s)", type(exc).__name__)
+            finally:
+                if not delivery_done.done():
+                    delivery_done.set_result(outcome == "completed")
+                if isinstance(completion, asyncio.Future) and not completion.done():
+                    completion.set_result({"state": outcome})

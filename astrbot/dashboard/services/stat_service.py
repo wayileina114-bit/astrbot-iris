@@ -40,6 +40,7 @@ from astrbot.core.utils.auth_password import (
     is_default_dashboard_password,
     is_md5_dashboard_password,
 )
+from astrbot.core.utils.public_http import public_http_session
 from astrbot.core.utils.storage_cleaner import StorageCleaner
 from astrbot.core.utils.version_comparator import VersionComparator
 from astrbot.dashboard.password_state import (
@@ -581,7 +582,7 @@ class StatService:
             start_time = time.time()
 
             async with (
-                aiohttp.ClientSession() as session,
+                public_http_session() as session,
                 session.get(
                     test_url,
                     timeout=aiohttp.ClientTimeout(total=10),
@@ -627,7 +628,7 @@ class StatService:
 
             start_time = time.time()
             async with (
-                aiohttp.ClientSession() as session,
+                public_http_session() as session,
                 session.get(
                     f"{normalized_url}/",
                     # Some mirrors reject non-pip user agents, so mimic pip itself.
@@ -677,7 +678,7 @@ class StatService:
             if parsed.scheme not in ("http", "https") or not parsed.netloc:
                 raise StatServiceError("index_url must be a valid http(s) URL")
 
-            async with aiohttp.ClientSession() as session:
+            async with public_http_session() as session:
                 # pip ships a single platform independent wheel and every mirror
                 # serves the same file, which keeps the numbers comparable.
                 package_page_url = f"{normalized_url}/pip/"
@@ -809,7 +810,7 @@ class StatService:
             start_time = time.time()
             received = 0
             async with (
-                aiohttp.ClientSession() as session,
+                public_http_session() as session,
                 session.get(
                     test_url,
                     timeout=aiohttp.ClientTimeout(total=_SPEED_SAMPLE_SECONDS + 5),

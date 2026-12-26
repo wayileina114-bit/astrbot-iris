@@ -35,6 +35,7 @@ const bridgeConnecting = ref(false);
 const bridgeError = ref('');
 const theme = ref<ThemePolarity>(detectInitialTheme());
 
+let isDisposed = false;
 let unsubContext: (() => void) | undefined;
 let unsubHeaderCmd: (() => void) | undefined;
 let unsubHostCaps: (() => void) | undefined;
@@ -66,6 +67,7 @@ function onEmbeddedKeydown(event: KeyboardEvent) {
 }
 
 onBeforeUnmount(() => {
+  isDisposed = true;
   clearTimeout(timer);
   window.removeEventListener('keydown', onEmbeddedKeydown);
   cleanupBridgeListeners();
@@ -93,39 +95,42 @@ async function connectBridge() {
   bridgeReady.value = false;
   cleanupBridgeListeners();
   try {
-    if (!bridge.value) bridge.value = getBridge() || await waitForBridge(3000);
-    if (!bridge.value) {
+    const activeBridge = bridge.value ?? getBridge() ?? await waitForBridge(3000);
+    if (isDisposed) return;
+    bridge.value = activeBridge;
+    if (!activeBridge) {
       bridgeError.value = '未检测到宿主桥接（AstrBotPluginView），请确认在 AstrBot 控制台中打开此页面。';
       return;
     }
     if (isHostEmbedded.value) {
       unsubHostCaps = bridge.value.onHostCapabilities?.((caps) => {
-        if (caps.headerSlot) {
-          hostHeaderSlot.value = true;
-          pushHeaderSlot();
-        }
+        if (isDisposed) return;
+        hostHeaderSlot.value = Boolean(caps.headerSlot);
+        if (hostHeaderSlot.value) pushHeaderSlot();
       });
       unsubHeaderCmd = bridge.value.onHeaderCommand?.((cmd) => {
         if (cmd?.kind === 'action' && cmd?.id === 'refresh') refreshNonce.value += 1;
       });
     }
     await bridge.value.ready();
+    if (isDisposed) return;
     unsubContext = bridge.value.onContext?.((ctx: any) => {
       if (typeof ctx?.isDark === 'boolean') {
         theme.value = ctx.isDark ? 'dark' : 'light';
         applyTheme(theme.value, false);
       }
-      if (ctx?.hostHeaderSlot && isHostEmbedded.value) {
-        hostHeaderSlot.value = true;
-        pushHeaderSlot();
+      if (typeof ctx?.hostHeaderSlot === 'boolean' && isHostEmbedded.value) {
+        hostHeaderSlot.value = ctx.hostHeaderSlot;
+        if (hostHeaderSlot.value) pushHeaderSlot();
       }
     });
-    if (isHostEmbedded.value || bridge.value.hostHeaderSlot) {
+    if (isHostEmbedded.value && bridge.value.hostHeaderSlot && !hostHeaderSlot.value) {
       hostHeaderSlot.value = true;
       pushHeaderSlot();
     }
     bridgeReady.value = true;
   } catch (err) {
+    if (isDisposed) return;
     cleanupBridgeListeners();
     bridgeReady.value = false;
     bridgeError.value = err instanceof Error && err.message
@@ -144,7 +149,7 @@ onMounted(async () => {
 
 <template>
   <div class="rtp-shell">
-    <header v-if="!isHostEmbedded && !hostHeaderSlot" class="rtp-bar od-prism-top">
+    <header v-if="!hostHeaderSlot" class="rtp-bar od-prism-top">
       <div class="rtp-brand">
         <span class="mono rtp-eyebrow">PATCH // ROUTING</span>
         <h1>模型分工配线架</h1>

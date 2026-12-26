@@ -32,7 +32,7 @@ from .mood_physics import (
     _apply_decay as _apply_mood_decay,
 )
 from .obsession_arcs import ObsessionEngine
-from .sleep_memory import SleepMemoryEngine, day_key, scope_domain_hash, scrub_digest
+from .sleep_memory import SleepMemoryEngine, scope_domain_hash, scrub_digest
 from .store import SoulStateStore
 
 logger = logging.getLogger(__name__)
@@ -289,6 +289,11 @@ def get_companion_turn_context(
         )
         if ctx.owner_ids_fingerprint != owner_fp:
             ctx.invalidate("owner_ids_changed")
+            return None
+        if ctx.owner_domain is not None and verified_owner_turn_domain(
+            context, persona_id=ctx.persona_id, event=event
+        ) != ctx.owner_domain:
+            ctx.invalidate("owner_domain_changed")
             return None
         if ctx.scope and _turn_scope_epoch(context, ctx.scope) != ctx.scope_epoch:
             ctx.invalidate("scope_epoch_changed")
@@ -596,10 +601,11 @@ class SoulService:
         self.manager = manager
         self.store = store if store is not None else SoulStateStore()
         wrap_soul_store_turn_view_snapshot(self.store)
-        self.mood = MoodPhysicsEngine(self.store)
+        self.mood = MoodPhysicsEngine(self.store, get_zone=self._local_zone)
         self.sleep = SleepMemoryEngine(
             self.store,
             validate_dreams=self._authorized_dream_rows,
+            get_zone=self._local_zone,
             desk_authority=self._desk_authority,
         )
         self.obsessions = ObsessionEngine(self.store)
@@ -1577,10 +1583,23 @@ class SoulService:
             return 0.25 * strength * math.exp(-elapsed / (6 * 3600.0))
         return await self.mood.activation_boost(persona_id=persona_id, now_ts=now_ts)
 
+    def _local_zone(self):
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        get_config = getattr(self.context, "get_config", None)
+        if not callable(get_config):
+            return None
+        try:
+            return ZoneInfo(get_config().get("timezone") or "Asia/Shanghai")
+        except (AttributeError, TypeError, ValueError, ZoneInfoNotFoundError):
+            return ZoneInfo("Asia/Shanghai")
+
     async def _dream_records(self, now: float, domain: str) -> list[dict]:
         from ..life import _owner_private_context
 
-        local_now = datetime.fromtimestamp(now).astimezone()
+        local_now = datetime.fromtimestamp(now, self._local_zone())
+        if local_now.tzinfo is None:
+            local_now = local_now.astimezone()
         today = local_now.date()
         try:
             memories, _ = await _owner_private_context(
@@ -1656,6 +1675,8 @@ class SoulService:
             + json.dumps(scene, ensure_ascii=False)
         )
         from astrbot.core.provider.sources.request_retry import (
+            BackgroundProviderCoolingDown,
+            background_provider_call,
             clear_provider_rate_limit,
             is_rate_limit_error,
             mark_provider_rate_limited,
@@ -1666,11 +1687,12 @@ class SoulService:
             (getattr(provider, "provider_config", None) or {}).get("id") or ""
         )
         if provider_id and provider_rate_limit_remaining(provider_id) > 0:
-            raise RuntimeError(f"Provider {provider_id} is in shared 429 cooldown")
+            raise BackgroundProviderCoolingDown("Dream provider is in shared 429 cooldown")
         try:
-            response = await provider.text_chat(
-                prompt=prompt, system_prompt=system_prompt
-            )
+            with background_provider_call(provider_id):
+                response = await provider.text_chat(
+                    prompt=prompt, system_prompt=system_prompt
+                )
         except BaseException as exc:
             if provider_id and is_rate_limit_error(exc):
                 mark_provider_rate_limited(provider_id, exc)
@@ -1744,7 +1766,7 @@ class SoulService:
         try:
             if (cached := await self.get_frozen_digest(
                 persona_id=persona_id, domain=domain, viewer_scope="owner_private", now_ts=now,
-            )) and day_key(cached["built_at"]) == day_key(now):
+            )) and self.sleep.cycle_cached(cached, now):
                 return {"state": "cached", **cached}
             dream_records = await self._dream_records(now, domain)
             rec_ckeys = sorted(

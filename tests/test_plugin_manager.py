@@ -1202,7 +1202,7 @@ async def test_turn_plugin_toggles_llm_tools_from_plugin_child_module(
     monkeypatch.setattr(star_manager_module.sp, "global_get", mock_global_get)
     monkeypatch.setattr(star_manager_module.sp, "global_put", mock_global_put)
     monkeypatch.setattr(plugin_manager_pm, "_terminate_plugin", mock_terminate)
-    monkeypatch.setattr(plugin_manager_pm, "reload", mock_reload)
+    monkeypatch.setattr(plugin_manager_pm, "_reload_locked", mock_reload)
 
     try:
         await plugin_manager_pm.turn_off_plugin(plugin.root_dir_name)
@@ -1296,7 +1296,7 @@ async def test_turn_plugin_preserves_user_disabled_llm_tools(
     monkeypatch.setattr(star_manager_module.sp, "global_get", mock_global_get)
     monkeypatch.setattr(star_manager_module.sp, "global_put", mock_global_put)
     monkeypatch.setattr(plugin_manager_pm, "_terminate_plugin", mock_terminate)
-    monkeypatch.setattr(plugin_manager_pm, "reload", mock_reload)
+    monkeypatch.setattr(plugin_manager_pm, "_reload_locked", mock_reload)
 
     try:
         await plugin_manager_pm.turn_off_plugin(plugin.root_dir_name)
@@ -2815,7 +2815,7 @@ async def test_turn_on_plugin_after_deactivated_reload_reactivates_tools(
     monkeypatch.setattr(star_manager_module.sp, "global_get", mock_global_get)
     monkeypatch.setattr(star_manager_module.sp, "global_put", mock_global_put)
     monkeypatch.setattr(plugin_manager_pm, "_terminate_plugin", mock_terminate)
-    monkeypatch.setattr(plugin_manager_pm, "reload", mock_reload)
+    monkeypatch.setattr(plugin_manager_pm, "_reload_locked", mock_reload)
 
     try:
         await plugin_manager_pm.turn_on_plugin(plugin_name)

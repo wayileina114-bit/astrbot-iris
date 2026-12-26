@@ -1,6 +1,7 @@
 import asyncio
 import os
 import uuid
+from pathlib import Path, PureWindowsPath
 from typing import TypedDict, TypeVar
 
 from astrbot.core import AstrBotConfig, logger
@@ -84,13 +85,43 @@ class AstrBotConfigManager:
             )
         return self.abconf_data
 
+    @staticmethod
+    def _profile_path(filename: str) -> Path:
+        """Resolve a mapped profile under the managed config directory.
+
+        Args:
+            filename: A profile file name from the persisted mapping.
+
+        Returns:
+            The validated direct child path.
+
+        Raises:
+            ValueError: The mapping identifies an invalid path or a link.
+        """
+        root = Path(get_astrbot_config_path()).resolve()
+        if not isinstance(filename, str) or not filename.lower().endswith(".json"):
+            raise ValueError("Invalid configuration file name")
+        path = root / filename
+        if (
+            path.name != filename or "\\" in filename or ":" in filename
+            or PureWindowsPath(filename).is_reserved()
+            or path.resolve().parent != root or path.is_symlink() or path.is_junction()
+        ):
+            raise ValueError("Invalid configuration file path")
+        return path
+
     def _load_all_configs(self) -> None:
         """Load all configurations from the shared preferences."""
         abconf_data = self._get_abconf_data()
         self.abconf_data = abconf_data
         for uuid_, meta in abconf_data.items():
-            filename = meta["path"]
-            conf_path = os.path.join(get_astrbot_config_path(), filename)
+            try:
+                if uuid_ == "default":
+                    continue
+                conf_path = str(self._profile_path(meta["path"]))
+            except (KeyError, TypeError, ValueError, OSError):
+                logger.warning("Skipping invalid configuration mapping")
+                continue
             if os.path.exists(conf_path):
                 conf = AstrBotConfig(config_path=conf_path)
                 self.confs[uuid_] = conf
@@ -205,7 +236,7 @@ class AstrBotConfigManager:
         async with self._abconf_lock:
             conf_uuid = str(uuid.uuid4())
             conf_file_name = f"abconf_{conf_uuid}.json"
-            conf_path = os.path.join(get_astrbot_config_path(), conf_file_name)
+            conf_path = str(self._profile_path(conf_file_name))
             conf = AstrBotConfig(config_path=conf_path, default_config=config)
             conf.save_config()
             await self._save_conf_mapping(
@@ -239,10 +270,11 @@ class AstrBotConfigManager:
                 return False
 
             # 获取配置文件路径
-            conf_path = os.path.join(
-                get_astrbot_config_path(),
-                abconf_data[conf_id]["path"],
-            )
+            try:
+                conf_path = self._profile_path(abconf_data[conf_id]["path"])
+            except (KeyError, TypeError, ValueError, OSError):
+                logger.warning("Refusing to delete invalid configuration mapping")
+                return False
 
             # 删除配置文件
             try:

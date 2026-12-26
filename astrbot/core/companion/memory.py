@@ -1820,35 +1820,23 @@ class MemoryService:
                 if not inclusive or not str(payload.get("content") or "").strip():
                     continue
             if refs:
+                if not scope:
+                    continue
                 heads = (
                     await session.execute(
-                        select(
-                            SourceHead.source_id,
-                            SourceHead.allowed,
-                            SourceHead.conflicted,
-                        ).where(
-                            *(
-                                [SourceHead.scope == scope]
-                                if scope is not None
-                                else []
-                            ),
+                        select(SourceHead.source_id, SourceHead.revision).where(
+                            SourceHead.scope == scope,
+                            SourceHead.allowed.is_(True),
+                            SourceHead.conflicted.is_(False),
                             SourceHead.source_id.in_(
                                 sorted({ref["message_id"] for ref in refs})
                             ),
                         )
                     )
                 ).all()
-                states = {}
-                for source_id, allowed, conflicted in heads:
-                    prior = states.setdefault(source_id, (True, False))
-                    states[source_id] = (
-                        prior[0] and bool(allowed),
-                        prior[1] or bool(conflicted),
-                    )
-                # Fail closed: an unknown, denied or conflicted source taints
-                # the whole revision.
+                states = dict(heads)
                 if any(
-                    states.get(ref["message_id"], (False, False)) != (True, False)
+                    states.get(ref["message_id"]) != str(ref["revision"])
                     for ref in refs
                 ):
                     continue
@@ -2549,7 +2537,8 @@ class MemoryService:
                 )
                 if head is not None and previous is None and head.allowed:
                     previous = await self._latest_valid_prior_revision(
-                        session, domain, "memory", identity, head.revision + 1
+                        session, domain, "memory", identity, head.revision + 1,
+                        self.authority.sources._scope(event),
                     )
                 if operation == "revise" and head is not None:
                     next_rev = head.revision + 1

@@ -1186,7 +1186,13 @@ class HostProactiveSchedule:
             logger.debug("No proactive fallback routes available")
         return ()
 
-    def _route_current(self, config, pid, index, provider=None):
+    async def _generate_background(self, *, chat_provider_id, **kwargs):
+        from astrbot.core.provider.sources.request_retry import background_provider_call
+
+        with background_provider_call(chat_provider_id):
+            return await self.context.llm_generate(chat_provider_id=chat_provider_id, **kwargs)
+
+    def _route_current(self, config, pid, primary_id, provider=None):
         if self._llm_call is not None:
             return True
         current = self._config()
@@ -1195,7 +1201,7 @@ class HostProactiveSchedule:
             for k in ("life_enabled", "life_provider_id", "provider_id")
         ):
             return False
-        if index and pid not in self._fallback_routes():
+        if pid != primary_id and pid not in self._fallback_routes():
             return False
         return provider is None or self.context.get_provider_by_id(pid) is provider
 
@@ -1416,7 +1422,8 @@ class HostProactiveSchedule:
             if provider is None:
                 raise ValueError("No default proactive planning provider is available")
             provider_id = provider.provider_config["id"]
-        candidate_provider_ids = [provider_id]
+        original_provider_ids = [provider_id]
+        candidate_provider_ids = original_provider_ids
         if self._llm_call is None and provider_id:
             for fb_id in self._fallback_routes():
                 if (
@@ -1429,9 +1436,9 @@ class HostProactiveSchedule:
             )
 
             candidate_provider_ids = order_provider_ids_for_rate_limit(
-                candidate_provider_ids
+                original_provider_ids
             )
-        model = self._llm_call or self.context.llm_generate
+        model = self._llm_call or self._generate_background
         async def plan(prompt_data, *, private=False):
             nonlocal private_used, thread_choice
             private_used = private_used or private
@@ -1530,12 +1537,12 @@ class HostProactiveSchedule:
                     float(config["provider_timeout_seconds"]), remaining_budget
                 )
 
-                async def guard_plan(provider, route=active_provider_id, position=idx):
+                async def guard_plan(provider, route=active_provider_id):
                     if private and not await private_current():
                         return False
-                    return self._route_current(config, route, position, provider)
+                    return self._route_current(config, route, provider_id, provider)
 
-                if not self._route_current(config, active_provider_id, idx) or (
+                if not self._route_current(config, active_provider_id, provider_id) or (
                     private and not await private_current()
                 ):
                     return {"action": "stay_silent"}
@@ -1642,7 +1649,6 @@ class HostProactiveSchedule:
                             thread_choice = (
                                 calls[1][0],
                                 active_provider_id,
-                                idx,
                                 selected,
                             )
                         return {"action": "stay_silent"}
@@ -2015,11 +2021,11 @@ class HostProactiveSchedule:
             for pos, (idx, active_provider_id) in enumerate(ordered_react_routes):
 
                 async def guard_reaction(
-                    provider, route=active_provider_id, position=idx
+                    provider, route=active_provider_id
                 ):
                     if private_used and not await private_current():
                         return False
-                    return self._route_current(config, route, position, provider)
+                    return self._route_current(config, route, provider_id, provider)
 
                 if not await guard_reaction(None):
                     raise ValueError("Reaction context changed")
@@ -2153,13 +2159,13 @@ class HostProactiveSchedule:
             return "active_chat_deferred"
 
         if thread_choice is not None:
-            options, route, position, selected = thread_choice
+            options, route, selected = thread_choice
 
             def current():
                 return (
                     identity_current()
                     and self._config()["enabled"]
-                    and self._route_current(config, route, position, selected)
+                    and self._route_current(config, route, provider_id, selected)
                 )
 
             if not current() or not used_threads or not await self._permitted():
@@ -2321,7 +2327,7 @@ class HostProactiveSchedule:
                     config, now, quiet_active=quiet_active,
                     blocked_outcome=reachout_outcome or result["outcome"],
                     configured=configured, platform=platform, account=account,
-                    provider_ids=candidate_provider_ids, persona=persona,
+                    provider_ids=original_provider_ids, persona=persona,
                 )
             self._wakeup.set()
             return result["outcome"]
@@ -2373,7 +2379,7 @@ class HostProactiveSchedule:
         await self._run_owner_share_if_ready(
             config, now, quiet_active=quiet_active, blocked_outcome=outcome,
             configured=configured, platform=platform, account=account,
-            provider_ids=candidate_provider_ids, persona=persona,
+            provider_ids=original_provider_ids, persona=persona,
         )
         self._wakeup.set()
         return outcome
@@ -2824,8 +2830,9 @@ class HostProactiveSchedule:
                 + "你刚完成了一件想顺手告诉主人的小事。用自然、简短的第一人称私聊语气发给主人（1-2句，不超过90字），"
                 "不要使用模板套话，也不要编造未发生的事实。只输出要发送的正文。"
             )
-            model = self._llm_call or self.context.llm_generate
+            model = self._llm_call or self._generate_background
             active_providers = [pid for pid in provider_ids if pid]
+            primary_id = active_providers[0] if active_providers else None
             if self._llm_call is None and len(active_providers) > 1:
                 from astrbot.core.provider.sources.request_retry import (
                     order_provider_ids_for_rate_limit,
@@ -2847,18 +2854,18 @@ class HostProactiveSchedule:
                     or await _live_dream(impulse) == selected_dream
                 )
 
-            for index, pid in enumerate(active_providers):
+            for pid in active_providers:
 
-                async def guard_share(provider, route=pid, position=index):
+                async def guard_share(provider, route=pid):
                     return await share_current() and self._route_current(
-                        config, route, position, provider
+                        config, route, primary_id, provider
                     )
 
                 share_guard = (
                     {"provider_guard": guard_share} if self._llm_call is None else {}
                 )
                 try:
-                    if not self._route_current(config, pid, index):
+                    if not self._route_current(config, pid, primary_id):
                         return None
                     if await _pre_transport_verify() is not None:
                         return None

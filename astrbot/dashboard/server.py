@@ -121,6 +121,8 @@ def _check_body_limit(
         if path.startswith(prefix):
             limit = route_limit
             break
+    if content_length < 0:
+        return 400, "Invalid Content-Length"
     if content_length > limit:
         return 413, f"Request body exceeds the {limit} bytes limit"
     return None
@@ -306,9 +308,11 @@ class AstrBotDashboard:
             # can reject oversized bodies before any parsing happens.
             raw_length = request_.headers.get("content-length")
             try:
-                content_length = int(raw_length) if raw_length else None
+                if raw_length is not None and not raw_length.isdecimal():
+                    raise ValueError
+                content_length = int(raw_length) if raw_length is not None else None
             except ValueError:
-                content_length = None
+                return JSONResponse(error("Invalid Content-Length"), status_code=400)
             rejection = _check_body_limit(
                 request_.url.path,
                 content_length,
@@ -339,13 +343,13 @@ class AstrBotDashboard:
             "/api/auth/setup-status",
             "/api/auth/setup",
             "/api/stat/versions",
+            "/api/backup/download",  # Validated by BackupService.
         }
         allowed_endpoint_prefixes = [
             "/api/file",
             "/api/v1/files/tokens",
             "/api/platform/webhook",
             "/api/stat/start-time",
-            "/api/backup/download",  # 备份下载使用 URL 参数传递 token
         ]
         if path in allowed_exact_endpoints or any(
             path.startswith(prefix) for prefix in allowed_endpoint_prefixes
@@ -402,9 +406,10 @@ class AstrBotDashboard:
             A tuple of the decoded payload and an error message. The payload is
             present only when the token is valid for the current request path.
         """
+        secret = self.config["dashboard"]["jwt_secret"]
         primary_error = "Token 无效"
         try:
-            payload = jwt.decode(token, self._jwt_secret, algorithms=["HS256"])
+            payload = jwt.decode(token, secret, algorithms=["HS256"])
         except jwt.ExpiredSignatureError:
             primary_error = "Token 过期"
         except jwt.InvalidTokenError:
@@ -423,7 +428,7 @@ class AstrBotDashboard:
             return None, primary_error
 
         try:
-            payload = PluginPageAuth.decode_asset_token(token, self._jwt_secret)
+            payload = PluginPageAuth.decode_asset_token(token, secret)
         except jwt.ExpiredSignatureError:
             return None, "Token 过期"
         except jwt.InvalidTokenError:

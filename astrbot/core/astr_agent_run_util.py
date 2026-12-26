@@ -675,8 +675,7 @@ async def run_live_agent(
         if not tts_task.done():
             tts_task.cancel()
 
-        # 确保队列被消费
-        pass
+        await asyncio.gather(feeder_task, tts_task, return_exceptions=True)
 
     tts_end_time = time.time()
 

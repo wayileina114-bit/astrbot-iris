@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from astrbot.core.db import BaseDatabase
@@ -29,7 +29,12 @@ def normalize_umo_for_workspace(umo: str) -> str:
         Filesystem-safe workspace directory name.
     """
     normalized = re.sub(r"[^A-Za-z0-9._-]+", "_", umo.strip())
-    return normalized or "unknown"
+    if normalized in {".", ".."}:
+        return "dot" if normalized == "." else "dotdot"
+    normalized = normalized.rstrip(".") or "unknown"
+    if PureWindowsPath(normalized).is_reserved():
+        return f"_{normalized}"
+    return normalized
 
 
 def normalize_project_workspace_type(value: Any) -> str:
@@ -71,9 +76,11 @@ def default_workspace_root(umo: str) -> Path:
     Returns:
         The legacy workspace directory path.
     """
-    return (
-        Path(get_astrbot_workspaces_path()) / normalize_umo_for_workspace(umo)
-    ).resolve(strict=False)
+    base = Path(get_astrbot_workspaces_path()).resolve()
+    target = base / normalize_umo_for_workspace(umo)
+    if target.is_symlink() or target.is_junction() or target.resolve().parent != base:
+        raise ValueError("Invalid workspace path")
+    return target
 
 
 def project_workspace_root(project_id: str) -> Path:
@@ -85,10 +92,7 @@ def project_workspace_root(project_id: str) -> Path:
     Returns:
         The project workspace directory path.
     """
-    safe_project_id = re.sub(r"[^A-Za-z0-9._-]+", "_", project_id.strip())
-    return (Path(get_astrbot_workspaces_path()) / f"project_{safe_project_id}").resolve(
-        strict=False
-    )
+    return default_workspace_root(f"project_{project_id.strip()}")
 
 
 def workspace_path_to_root(path: str) -> Path:

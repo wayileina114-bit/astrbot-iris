@@ -57,6 +57,10 @@ class RecursiveCharacterChunker(BaseChunker):
         overlap = kwargs.get("chunk_overlap", self.chunk_overlap)
         chunk_size = kwargs.get("chunk_size", self.chunk_size)
 
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+        if overlap < 0 or overlap >= chunk_size:
+            raise ValueError("chunk_overlap must be non-negative and less than chunk_size")
         text_length = self.length_function(text)
         if text_length <= chunk_size:
             return [text]
@@ -110,17 +114,13 @@ class RecursiveCharacterChunker(BaseChunker):
                         combined_text = "".join(current_chunk)
                         final_chunks.append(combined_text)
 
-                        # 处理重叠部分
-                        overlap_start = max(0, len(combined_text) - overlap)
-                        if overlap_start > 0:
-                            overlap_text = combined_text[overlap_start:]
-                            current_chunk = [overlap_text, split]
-                            current_chunk_length = (
-                                self.length_function(overlap_text) + split_length
-                            )
-                        else:
-                            current_chunk = [split]
-                            current_chunk_length = split_length
+                        # Never let overlap push the new chunk over its budget.
+                        keep = min(overlap, len(combined_text), chunk_size - split_length)
+                        prefix = combined_text[-keep:] if keep else ""
+                        while prefix and self.length_function(prefix + split) > chunk_size:
+                            prefix = prefix[1:]
+                        current_chunk = [prefix, split]
+                        current_chunk_length = self.length_function(prefix + split)
                     else:
                         # 添加到当前块
                         current_chunk.append(split)
@@ -132,7 +132,7 @@ class RecursiveCharacterChunker(BaseChunker):
 
                 return final_chunks
 
-        return [text]
+        return self._split_by_character(text, chunk_size, overlap)
 
     def _split_by_character(
         self,

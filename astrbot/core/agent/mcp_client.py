@@ -260,18 +260,18 @@ def _prepare_stdio_env(config: dict) -> dict:
 
 
 def _merge_environment_variables(env: dict) -> dict:
-    """合并环境变量，处理Windows不区分大小写的情况"""
+    # Inherit only launcher essentials. Credentials must be set explicitly
+    # for each server. Windows variable names are case insensitive.
     merged = env.copy()
-
-    # 将用户环境变量转换为统一的大小写形式便于比较
-    user_keys_lower = {k.lower(): k for k in merged.keys()}
-
-    for sys_key, sys_value in os.environ.items():
-        sys_key_lower = sys_key.lower()
-        if sys_key_lower not in user_keys_lower:
-            # 使用系统环境变量中的原始大小写
-            merged[sys_key] = sys_value
-
+    supplied = {key.lower() for key in merged}
+    inherited = {
+        "appdata", "comspec", "home", "homedrive", "homepath", "localappdata",
+        "path", "pathext", "programdata", "programfiles", "systemdrive",
+        "systemroot", "temp", "tmp", "username", "userprofile", "windir",
+    }
+    for key, value in os.environ.items():
+        if key.lower() in inherited and key.lower() not in supplied:
+            merged[key] = value
     return merged
 
 
@@ -671,7 +671,7 @@ class MCPClient:
         task.cancel()
         self._old_connection_tasks.append(task)
 
-    async def _reconnect(self) -> None:
+    async def _reconnect(self, failed_session: mcp.ClientSession | None = None) -> None:
         """Reconnect to the MCP server using the stored configuration.
 
         Cancels the current _connection_task (which owns the exit_stack and all
@@ -679,12 +679,16 @@ class MCPClient:
         task enters and exits its own anyio cancel scope, there is no
         cross-task cancel-scope violation and no GC finalizer surprise.
 
-        Uses asyncio.Lock to ensure thread-safe reconnection in concurrent environments.
+        Args:
+            failed_session: Session that reported the failure, if any.
+
 
         Raises:
             Exception: raised when reconnection fails
         """
         async with self._reconnect_lock:
+            if failed_session is not None and self.session is not failed_session and self.session is not None:
+                return
             if self._reconnecting:
                 logger.debug(
                     f"MCP Client {self._server_name} is already reconnecting, skipping"
@@ -753,11 +757,15 @@ class MCPClient:
             reraise=True,
         )
         async def _call_with_retry():
-            if not self.session:
+            if self._reconnecting:
+                async with self._reconnect_lock:
+                    pass
+            session = self.session
+            if session is None:
                 raise ValueError("MCP session is not available for MCP function tools.")
 
             try:
-                return await self.session.call_tool(
+                return await session.call_tool(
                     name=tool_name,
                     arguments=arguments,
                     read_timeout_seconds=read_timeout_seconds,
@@ -767,7 +775,7 @@ class MCPClient:
                     f"MCP tool {tool_name} call failed (ClosedResourceError), attempting to reconnect..."
                 )
                 # Attempt to reconnect
-                await self._reconnect()
+                await self._reconnect(session)
                 # Reraise the exception to trigger tenacity retry
                 raise
 

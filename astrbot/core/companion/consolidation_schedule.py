@@ -179,6 +179,9 @@ def build_domain_event(context, domain: str) -> AstrMessageEvent:
     event.set_extra("_trace_persona_id", persona_id)
     if context.companion.domain(event) != domain:
         raise ValueError("Consolidation event does not match its domain")
+    from .diary import _BOUND_DIARY_EVENT
+
+    event._diary_binding = _BOUND_DIARY_EVENT
     return event
 
 

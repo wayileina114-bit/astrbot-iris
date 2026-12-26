@@ -10,7 +10,6 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
-from inspect import getattr_static
 from time import perf_counter, perf_counter_ns, time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -43,6 +42,7 @@ from astrbot.core.companion.intents import (
 )
 from astrbot.core.companion.life import (
     _mapping,
+    _owner_private_event,
     _str,
     _timestamp,
     is_negated_desk_hit,
@@ -51,9 +51,6 @@ from astrbot.core.companion.life import (
     read_owner_activity_card,
     sync_life_from_chat,
     text_acknowledges_desk_item,
-)
-from astrbot.core.companion.life import (
-    _owner_private_event as _life_owner_private_event,
 )
 from astrbot.core.companion.memory import (
     chat_recall_budget,
@@ -192,24 +189,6 @@ During a technical wake, the scheduler settles technical_wake.intent_id; reply n
 """
 
 
-def _owner_private_event(config, event):
-    if not _life_owner_private_event(config, event):
-        return False
-    platform = getattr(event, "get_platform_name", lambda: "")()
-    if isinstance(platform, str) and (platform == "aiocqhttp" or platform.startswith("onebot")):
-        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        missing = object()
-        for field, expected in (
-            ("sub_type", "friend"), ("message_type", "private"), ("post_type", "message"),
-        ):
-            value = raw.get(field, missing) if isinstance(raw, Mapping) else getattr_static(raw, field, missing)
-            if value is missing and field != "sub_type":
-                continue
-            if not isinstance(value, str) or value != expected:
-                return False
-    return True
-
-
 async def _share_reply_accepted(event, reply_text):
     """Require an accepted conversational send, never just a generated proposal."""
     done = event.get_extra("_host_delivery_done")
@@ -329,8 +308,21 @@ class CompanionHooks:
                 soul = getattr(self.context, "companion_soul", None)
                 if soul is not None:
                     pid = resolve_soul_persona_id(self.context, event=event)
-                    if verified_owner_turn_domain(self.context, persona_id=pid, event=event) is not None:
-                        msg_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or f"t{int(time.time())}")
+                    # Pokes are native notices. They never grant private message reads.
+                    admission = poke_admission(event) if callable(getattr(event, "get_extra", None)) else None
+                    verified = verified_owner_turn_domain(self.context, persona_id=pid, event=event) is not None
+                    if admission is not None:
+                        from astrbot.core.companion.diary import _owner_ids_from_config
+
+                        verified = (
+                            admission.owner is self
+                            and event.get_platform_name() == "aiocqhttp"
+                            and event.is_private_chat()
+                            and admission.actor_id in _owner_ids_from_config(self.context.companion_configuration)
+                            and admission.target_id == event.get_self_id()
+                        )
+                    if verified:
+                        msg_id = str(getattr(getattr(event, "message_obj", None), "message_id", "") or f"t{int(time())}")
                         await soul.apply_vitality_event(
                             pid,
                             f"incoming_poke:{msg_id}",
@@ -338,8 +330,8 @@ class CompanionHooks:
                             {"warmth": 0.025, "pout_level": -0.02},
                         )
                         self.notify_owner_living_changed(pid, section="soul")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Private poke vitality update failed (%s)", type(exc).__name__)
         return admitted
 
     async def admit_direct(self, event, *, session=None):

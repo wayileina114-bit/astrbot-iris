@@ -561,10 +561,11 @@ class ProviderAnthropic(Provider):
         self._apply_thinking_config(payloads)
         self._sanitize_assistant_messages(payloads)
 
+        client = self.client
         try:
             completion = await retry_provider_request(
                 "Anthropic",
-                lambda: self.client.messages.create(
+                lambda: client.messages.create(
                     **payloads,
                     stream=False,
                     extra_body=extra_body,
@@ -680,9 +681,10 @@ class ProviderAnthropic(Provider):
         self._apply_thinking_config(payloads)
         self._sanitize_assistant_messages(payloads)
 
+        client = self.client
         async with retry_provider_request_context(
             "Anthropic",
-            lambda: self.client.messages.stream(
+            lambda: client.messages.stream(
                 **payloads,
                 extra_body=extra_body,
                 extra_headers=build_conversation_headers(conversation_id),
@@ -1091,6 +1093,11 @@ class ProviderAnthropic(Provider):
         return models_str
 
     def set_key(self, key: str) -> None:
+        """Swap the SDK view without modifying the headers of active requests."""
+        self.client = self.client.with_options(
+            api_key=key,
+            default_headers={"X-Api-Key": key, "Authorization": f"Bearer {key}"},
+        )
         self.chosen_api_key = key
 
     async def terminate(self):

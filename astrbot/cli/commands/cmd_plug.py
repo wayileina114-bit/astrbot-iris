@@ -3,6 +3,7 @@ import shutil
 from pathlib import Path
 
 import click
+import yaml
 
 from ..utils import (
     PluginStatus,
@@ -13,6 +14,7 @@ from ..utils import (
     install_local_plugin,
     manage_plugin,
 )
+from ..utils.plugin import _validate_plugin_dir_name
 
 
 @click.group()
@@ -51,9 +53,10 @@ def display_plugins(plugins, title=None, color=None) -> None:
 def new(name: str) -> None:
     """Create a new plugin"""
     base_path = _get_data_path()
+    name = _validate_plugin_dir_name(name, base_path)
     plug_path = base_path / "plugins" / name
 
-    if plug_path.exists():
+    if plug_path.exists() or plug_path.is_symlink() or plug_path.is_junction():
         raise click.ClickException(f"Plugin {name} already exists")
 
     author = click.prompt("Enter plugin author", type=str)
@@ -62,7 +65,7 @@ def new(name: str) -> None:
     if not re.match(r"^\d+\.\d+(\.\d+)?$", version.lower().lstrip("v")):
         raise click.ClickException("Version must be in x.y or x.y.z format")
     repo = click.prompt("Enter plugin repository URL:", type=str)
-    if not repo.startswith("http"):
+    if not repo.startswith(("https://", "http://")):
         raise click.ClickException("Repository URL must start with http")
 
     click.echo("Downloading plugin template...")
@@ -74,12 +77,9 @@ def new(name: str) -> None:
     click.echo("Rewriting plugin metadata...")
     # Rewrite metadata.yaml
     with open(plug_path / "metadata.yaml", "w", encoding="utf-8") as f:
-        f.write(
-            f"name: {name}\n"
-            f"desc: {desc}\n"
-            f"version: {version}\n"
-            f"author: {author}\n"
-            f"repo: {repo}\n",
+        yaml.safe_dump(
+            {"name": name, "desc": desc, "version": version, "author": author, "repo": repo},
+            f, allow_unicode=True, sort_keys=False,
         )
 
     # Rewrite README.md
@@ -94,7 +94,7 @@ def new(name: str) -> None:
 
     new_content = content.replace(
         '@register("helloworld", "YourName", "一个简单的 Hello World 插件", "1.0.0")',
-        f'@register("{name}", "{author}", "{desc}", "{version}")',
+        f"@register({name!r}, {author!r}, {desc!r}, {version!r})",
     )
 
     with open(plug_path / "main.py", "w", encoding="utf-8") as f:
@@ -198,14 +198,21 @@ def remove(name: str) -> None:
     if not plugin or not plugin.get("local_path"):
         raise click.ClickException(f"Plugin {name} does not exist or is not installed")
 
-    plugin_path = plugin["local_path"]
+    plugin_path = Path(plugin["local_path"])
+    if plugin_path.parent.resolve() != (base_path / "plugins").resolve():
+        raise click.ClickException("Invalid local plugin path")
 
     click.confirm(
         f"Are you sure you want to uninstall plugin {name}?", default=False, abort=True
     )
 
     try:
-        shutil.rmtree(plugin_path)
+        if plugin_path.is_symlink():
+            plugin_path.unlink()
+        elif plugin_path.is_junction():
+            plugin_path.rmdir()
+        else:
+            shutil.rmtree(plugin_path)
         click.echo(f"Plugin {name} has been uninstalled")
     except Exception as e:
         raise click.ClickException(f"Failed to uninstall plugin {name}: {e}")

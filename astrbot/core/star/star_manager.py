@@ -758,7 +758,7 @@ class PluginManager:
         if module_patterns:
             for pattern in module_patterns:
                 for key in list(sys.modules.keys()):
-                    if key.startswith(pattern):
+                    if self._is_plugin_module_path(key, pattern.rstrip(".")):
                         del sys.modules[key]
                         logger.debug(f"Removed module {key}")
 
@@ -801,6 +801,10 @@ class PluginManager:
                 logger.info(
                     f"Removed plugin registry entry: {metadata.name or dir_name}"
                 )
+
+        unregister = getattr(self.context, "unregister_web_apis", None)
+        if callable(unregister):
+            unregister(module_prefix)
 
         # 清理 handlers
         for handler in list(star_handlers_registry):
@@ -894,6 +898,7 @@ class PluginManager:
             The concrete function tools to inspect for plugin ownership.
         """
         if isinstance(func_tool, HandoffTool):
+            yield func_tool
             agent = getattr(func_tool, "agent", None)
             tools = getattr(agent, "tools", None) if agent else None
             for tool in tools or []:
@@ -942,6 +947,8 @@ class PluginManager:
         """
         if not plugin_module_path:
             return
+        if plugin_module_path.startswith(("data.plugins.", "astrbot.builtin_stars.")):
+            plugin_module_path = ".".join(plugin_module_path.split(".")[:3])
         for func_tool in llm_tools.func_list:
             for concrete_tool in cls._iter_concrete_llm_tools(func_tool):
                 if cls._is_plugin_llm_tool(concrete_tool, plugin_module_path):
@@ -1029,49 +1036,63 @@ class PluginManager:
 
         """
         async with self._pm_lock:
-            specified_module_path = None
-            if specified_plugin_name:
-                for smd in star_registry:
-                    if smd.name == specified_plugin_name:
-                        specified_module_path = smd.module_path
-                        break
+            return await self._reload_locked(specified_plugin_name)
 
-            # 终止插件
-            if not specified_module_path:
-                # 重载所有插件
-                for smd in list(star_registry):
-                    try:
-                        await self._terminate_plugin(smd)
-                    except Exception as e:
-                        logger.warning(traceback.format_exc())
-                        logger.warning(
-                            f"Plugin {smd.name} did not terminate cleanly: {e!s}. "
-                            "The plugin may not work correctly.",
-                        )
-                    if smd.name and smd.module_path:
-                        await self._unbind_plugin(smd.name, smd.module_path)
+    async def _reload_locked(self, specified_plugin_name):
+        """Reload under the manager lock acquired by reload or turn_on_plugin.
 
-                star_handlers_registry.clear()
-                star_map.clear()
-                star_registry.clear()
-            else:
-                # 只重载指定插件
-                smd = star_map.get(specified_module_path)
-                if smd:
-                    try:
-                        await self._terminate_plugin(smd)
-                    except Exception as e:
-                        logger.warning(traceback.format_exc())
-                        logger.warning(
-                            f"Plugin {smd.name} did not terminate cleanly: {e!s}. "
-                            "The plugin may not work correctly.",
-                        )
-                    if smd.name and smd.activated:
-                        await self._unbind_plugin(smd.name, specified_module_path)
+        Args:
+            specified_plugin_name: Registered name or None for all plugins.
 
-            result = await self.load(specified_module_path)
+        Returns:
+            A success flag and an optional failure message.
+        """
+        specified_module_path = None
+        if specified_plugin_name is not None:
+            for smd in star_registry:
+                if smd.name == specified_plugin_name:
+                    specified_module_path = smd.module_path
+                    break
 
-            return result
+            if not specified_module_path or specified_module_path not in star_map:
+                return False, f"Plugin {specified_plugin_name!r} is not registered."
+
+        # 终止插件
+        if not specified_module_path:
+            # 重载所有插件
+            for smd in list(star_registry):
+                try:
+                    await self._terminate_plugin(smd)
+                except Exception as e:
+                    logger.warning(traceback.format_exc())
+                    logger.warning(
+                        f"Plugin {smd.name} did not terminate cleanly: {e!s}. "
+                        "The plugin may not work correctly.",
+                    )
+                if smd.name and smd.module_path:
+                    await self._unbind_plugin(smd.name, smd.module_path)
+
+            star_handlers_registry.clear()
+            star_map.clear()
+            star_registry.clear()
+        else:
+            # 只重载指定插件
+            smd = star_map.get(specified_module_path)
+            if smd:
+                try:
+                    await self._terminate_plugin(smd)
+                except Exception as e:
+                    logger.warning(traceback.format_exc())
+                    logger.warning(
+                        f"Plugin {smd.name} did not terminate cleanly: {e!s}. "
+                        "The plugin may not work correctly.",
+                    )
+                if smd.name and smd.activated:
+                    await self._unbind_plugin(smd.name, specified_module_path)
+
+        result = await self.load(specified_module_path)
+
+        return result
 
     async def load(
         self,
@@ -1804,61 +1825,32 @@ class PluginManager:
             plugin_module_path: 插件的完整模块路径
 
         """
-        plugin = None
-        del star_map[plugin_module_path]
-        for i, p in enumerate(star_registry):
-            if p.name == plugin_name:
-                plugin = p
-                del star_registry[i]
-                break
-        for handler in star_handlers_registry.get_handlers_by_module_name(
-            plugin_module_path,
-        ):
-            logger.info(
-                f"Removed handler {handler.handler_name} from plugin {plugin_name} "
-                f"({len(star_handlers_registry)})",
-            )
-            star_handlers_registry.remove(handler)
-
-        for k in [
-            k
-            for k in star_handlers_registry.star_handlers_map
-            if k.startswith(plugin_module_path)
-        ]:
-            del star_handlers_registry.star_handlers_map[k]
-
-        # llm_tools 中移除该插件的工具函数绑定
-        to_remove = []
-        for func_tool in llm_tools.func_list:
-            mp = func_tool.handler_module_path
-            if (
-                mp
-                and mp.startswith(plugin_module_path)
-                and not mp.endswith(("astrbot.builtin_stars", "data.plugins"))
-            ):
-                to_remove.append(func_tool)
-        for func_tool in to_remove:
-            llm_tools.func_list.remove(func_tool)
-
-        # Unregister platform adapters registered by this plugin
-        # module_path is like "data.plugins.my_plugin.main", extract prefix like "data.plugins.my_plugin"
-        module_prefix = ".".join(plugin_module_path.split(".")[:-1])
-        if module_prefix:
-            unregistered_adapters = unregister_platform_adapters_by_module(
-                module_prefix
-            )
-            for adapter_name in unregistered_adapters:
-                logger.info(
-                    f"Removed platform adapter {adapter_name} from plugin {plugin_name}",
-                )
-
-        if plugin is None:
+        if not plugin_module_path:
             return
+        plugin = star_map.get(plugin_module_path)
+        if plugin is not None and plugin.name != plugin_name:
+            raise ValueError("Mismatched plugin name and module")
+        if plugin_module_path.startswith(("data.plugins.", "astrbot.builtin_stars.")):
+            package = plugin_module_path.split(".")[2]
+            if package:
+                self._cleanup_plugin_state(
+                    package, is_reserved=plugin_module_path.startswith("astrbot.builtin_stars.")
+                )
+                return
 
-        self._purge_modules(
-            root_dir_name=plugin.root_dir_name,
-            is_reserved=plugin.reserved,
-        )
+        # Standalone modules do not have a managed plugin package.
+        star_map.pop(plugin_module_path, None)
+        if plugin in star_registry:
+            star_registry.remove(plugin)
+        for handler in list(star_handlers_registry):
+            if self._is_plugin_module_path(handler.handler_module_path, plugin_module_path):
+                star_handlers_registry.remove(handler)
+        llm_tools.func_list[:] = [
+            tool for tool in llm_tools.func_list
+            if not self._is_plugin_llm_tool(tool, plugin_module_path)
+        ]
+        unregister_platform_adapters_by_module(plugin_module_path)
+        self._purge_modules(module_patterns=[plugin_module_path])
 
     async def update_plugin(
         self,
@@ -1944,7 +1936,13 @@ class PluginManager:
         if star_metadata.star_cls is None:
             return
 
-        if "__del__" in star_metadata.star_cls_type.__dict__:
+        from .base import Star
+
+        plugin = star_metadata.star_cls
+        terminate = getattr(type(plugin), "terminate", None)
+        if callable(terminate) and terminate is not Star.terminate:
+            await plugin.terminate()
+        elif "__del__" in type(plugin).__dict__ and type(plugin).__del__ is not Star.__del__:
             loop = asyncio.get_running_loop()
             future = loop.run_in_executor(
                 None,
@@ -1962,8 +1960,6 @@ class PluginManager:
                     )
 
             future.add_done_callback(_log_del_exception)
-        elif "terminate" in star_metadata.star_cls_type.__dict__:
-            await star_metadata.star_cls.terminate()
 
         # 触发插件卸载事件
         handlers = star_handlers_registry.get_handlers_by_event_type(
@@ -1979,24 +1975,27 @@ class PluginManager:
                 logger.error(traceback.format_exc())
 
     async def turn_on_plugin(self, plugin_name: str) -> None:
-        plugin = self.context.get_registered_star(plugin_name)
-        if plugin is None:
-            raise Exception(f"插件 {plugin_name} 不存在。")
-        inactivated_plugins: list = await sp.global_get("inactivated_plugins", [])
-        inactivated_llm_tools: list = await sp.global_get("inactivated_llm_tools", [])
-        if plugin.module_path in inactivated_plugins:
-            inactivated_plugins.remove(plugin.module_path)
-        await sp.global_put("inactivated_plugins", inactivated_plugins)
-
-        for func_tool in self._iter_plugin_llm_tools(plugin.module_path):
-            func_tool.active = func_tool.name not in inactivated_llm_tools
-
-        success, error = await self.reload(plugin_name)
-        if not success:
-            raise Exception(error or f"插件 {plugin_name} 启用失败。")
-        current_plugin = self.context.get_registered_star(plugin_name)
-        if current_plugin:
-            current_plugin.activated = True
+        async with self._pm_lock:
+            plugin = self.context.get_registered_star(plugin_name)
+            if plugin is None:
+                raise ValueError(f"Plugin {plugin_name!r} is not registered.")
+            before = list(await sp.global_get("inactivated_plugins", []))
+            disabled = await sp.global_get("inactivated_llm_tools", [])
+            await sp.global_put(
+                "inactivated_plugins", [p for p in before if p != plugin.module_path]
+            )
+            try:
+                success, error = await self._reload_locked(plugin_name)
+                if not success:
+                    raise RuntimeError(error or f"Could not enable plugin {plugin_name!r}")
+            except (Exception, asyncio.CancelledError):
+                await sp.global_put("inactivated_plugins", before)
+                raise
+            current = self.context.get_registered_star(plugin_name)
+            if current:
+                current.activated = True
+                for tool in self._iter_plugin_llm_tools(current.module_path):
+                    tool.active = tool.name not in disabled
 
     async def install_plugin_from_file(
         self, zip_file_path: str, ignore_version_check: bool = False

@@ -404,8 +404,9 @@ def classify_owner_affect(text: str) -> dict[str, float]:
 class MoodPhysicsEngine:
     """Apply bounded mood updates for the current owner-private turn."""
 
-    def __init__(self, store: SoulStateStore):
+    def __init__(self, store: SoulStateStore, *, get_zone=None):
         self.store = store
+        self._get_zone = get_zone
 
     async def on_owner_message(
         self,
@@ -433,8 +434,8 @@ class MoodPhysicsEngine:
         updated["persona_id"] = persona_id
         return await self.store.save_mood_state(updated)
 
-    @staticmethod
     def _owner_message_state(
+        self,
         previous: dict | None,
         message_text: str,
         now: float,
@@ -454,6 +455,8 @@ class MoodPhysicsEngine:
             vector = MoodVector.from_dict(previous)
 
         deltas = classify_owner_affect(message_text)
+        if tz is None and self._get_zone is not None:
+            tz = self._get_zone()
         if get_sky_phase(now, tz=tz)["phase"] == "midnight":
             deltas["owner_fatigue_est"] = deltas.get("owner_fatigue_est", 0.0) + 0.04
             deltas["warmth"] = deltas.get("warmth", 0.0) + 0.015

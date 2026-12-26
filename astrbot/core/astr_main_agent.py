@@ -845,7 +845,11 @@ async def _ensure_persona_and_skills(
         req.func_tool.merge(persona_toolset)
 
     # sub agents integration
-    orch_cfg = plugin_context.get_config().get("subagent_orchestrator", {})
+    event.set_extra(
+        "_handoff_persona_tools",
+        frozenset(persona["tools"]) if persona and persona.get("tools") is not None else None,
+    )
+    orch_cfg = plugin_context.get_config(umo=event.unified_msg_origin).get("subagent_orchestrator", {})
     so = plugin_context.subagent_orchestrator
     if orch_cfg.get("main_enable", False) and so:
         remove_dup = bool(orch_cfg.get("remove_main_duplicate_tools", False))
@@ -898,11 +902,7 @@ async def _ensure_persona_and_skills(
                     continue
                 req.func_tool.remove_tool(tool_name)
 
-        router_prompt = (
-            plugin_context.get_config()
-            .get("subagent_orchestrator", {})
-            .get("router_system_prompt", "")
-        ).strip()
+        router_prompt = orch_cfg.get("router_system_prompt", "").strip()
         if router_prompt:
             req.system_prompt += f"\n{router_prompt}\n"
 
@@ -1584,7 +1584,7 @@ def _append_system_reminders(
             try:
                 now = datetime.datetime.now(zoneinfo.ZoneInfo(timezone))
             except Exception as exc:  # noqa: BLE001
-                logger.error("ʱ�����ô���: %s, ʹ�ñ���ʱ��", exc)
+                logger.warning("Invalid timezone, using local time (%s)", type(exc).__name__)
         if now is None:
             now = datetime.datetime.now().astimezone()
         current_time = now.strftime("%Y-%m-%d %H:%M (%Z)")
@@ -1674,7 +1674,15 @@ async def _wire_nextgen_turn_seams(
         )
         from astrbot.core.companion.telemetry import get_default_telemetry
 
+        private_window = bool(getattr(event, "is_private_chat", lambda: False)())
         turn_ctx = ensure_companion_turn_context(plugin_context, event, req=req)
+        if turn_ctx is not None and private_window and turn_ctx.owner_domain is None:
+            # An early hook may have run before the host bound the native domain.
+            if verified_owner_turn_domain(
+                plugin_context, persona_id=turn_ctx.persona_id, event=event
+            ) is not None:
+                turn_ctx.invalidate("owner_domain_ready")
+                turn_ctx = ensure_companion_turn_context(plugin_context, event, req=req)
         if turn_ctx is not None:
             persona_id = turn_ctx.persona_id
             owner_private = turn_ctx.owner_domain is not None
@@ -1690,7 +1698,7 @@ async def _wire_nextgen_turn_seams(
         aesthetic_tags: list[str] = []
         dynamic_parts: list[str] = []
         if soul is not None and not owner_private:
-            if not event.is_private_chat():
+            if not private_window:
                 digest = await soul.get_frozen_digest(
                     persona_id=persona_id, domain=domain, viewer_scope="public_group",
                 )
@@ -1698,7 +1706,7 @@ async def _wire_nextgen_turn_seams(
                     text = str(digest["digest_text"])
                     dynamic_parts.append(f"<Soul Digest>\n{text}\n</Soul Digest>")
             # No owner-mood read or write is reachable from a group event.
-            group_id = str(getattr(event.message_obj, "group_id", "") or "")
+            group_id = "" if private_window else str(getattr(event.message_obj, "group_id", "") or "")
             raw_group_msg = str(getattr(event, "message_str", "") or "")
             comp_cfg = getattr(plugin_context, "companion_configuration", None)
             from astrbot.core.companion.settings import excluded_group_ids_from_config
@@ -1867,7 +1875,7 @@ async def _wire_nextgen_turn_seams(
                 "mood_vector": mood,
                 "restraint_mode": restraint_mode,
                 "aesthetic_tags": aesthetic_tags,
-                "realm_kind": "private" if owner_private else "group",
+                "realm_kind": "private" if private_window else "group",
             }
             return
         frozen = _get_or_build_frozen_prefix(req)
@@ -1900,7 +1908,7 @@ async def _wire_nextgen_turn_seams(
                 "mood_vector": mood,
                 "restraint_mode": restraint_mode,
                 "aesthetic_tags": aesthetic_tags,
-                "realm_kind": "private" if owner_private else "group",
+                "realm_kind": "private" if private_window else "group",
             })
         except Exception:  # noqa: BLE001
             logger.debug("Companion turn telemetry unavailable", exc_info=True)
@@ -2009,6 +2017,7 @@ def finalize_nextgen_turn_telemetry(
                 turn_ctx = get_companion_turn_context(event, plugin_context)
                 if (
                     turn_ctx is not None
+                    and turn_ctx.owner_domain is not None
                     and not getattr(turn_ctx, "invalidated", False)
                     and getattr(turn_ctx, "has_mood_state", False)
                     and isinstance(getattr(turn_ctx, "mood_state", None), dict)
@@ -2251,8 +2260,6 @@ def _apply_sandbox_tools(
         if not ep or not at:
             logger.error("Shipyard sandbox configuration is incomplete.")
             return
-        os.environ["SHIPYARD_ENDPOINT"] = ep
-        os.environ["SHIPYARD_ACCESS_TOKEN"] = at
 
     tool_mgr = llm_tools
     req.func_tool.add_tool(tool_mgr.get_builtin_tool(ExecuteShellTool))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 
 import jwt
@@ -92,6 +93,21 @@ def _get_dashboard_state_username(request: Request) -> str | None:
     return None
 
 
+def current_jwt_secret(request: Request) -> str:
+    """Resolve the active signing secret after account or TOTP changes.
+
+    Args:
+        request: Current FastAPI request.
+
+    Returns:
+        The live dashboard secret or the standalone API server's key.
+    """
+    state = request.app.state
+    config = getattr(getattr(state, "core_lifecycle", None), "astrbot_config", {})
+    secret = config.get("dashboard", {}).get("jwt_secret") if isinstance(config, dict) else None
+    return secret or state.jwt_secret
+
+
 def _extract_dashboard_jwt(request: Request) -> str | None:
     auth_header = request.headers.get("Authorization", "").strip()
     if auth_header.startswith("Bearer "):
@@ -116,7 +132,7 @@ async def require_dashboard_user(request: Request) -> str:
     try:
         payload = jwt.decode(
             token,
-            request.app.state.jwt_secret,
+            current_jwt_secret(request),
             algorithms=["HS256"],
         )
     except jwt.ExpiredSignatureError as exc:
@@ -141,7 +157,7 @@ async def _require_api_key_scope(
     if scope not in ALL_OPEN_API_SCOPES:
         raise ApiError("Insufficient API key scope", status_code=403)
 
-    key_hash = ApiKeyService.hash_key(raw_key)
+    key_hash = await asyncio.to_thread(ApiKeyService.hash_key, raw_key)
     api_key = await request.app.state.db.get_active_api_key_by_hash(key_hash)
     if not api_key:
         raise ApiError("Invalid API key", status_code=401)
@@ -179,7 +195,7 @@ async def require_scope(request: Request, scope: str) -> AuthContext:
     try:
         payload = jwt.decode(
             token,
-            request.app.state.jwt_secret,
+            current_jwt_secret(request),
             algorithms=["HS256"],
         )
     except jwt.ExpiredSignatureError as exc:
@@ -302,6 +318,7 @@ def _has_auth_credentials(request: Request) -> bool:
         or request.query_params.get("api_key")
         or request.query_params.get("key")
         or request.headers.get("X-API-Key")
+        or request.cookies.get(DASHBOARD_JWT_COOKIE_NAME)
     )
 
 
@@ -464,7 +481,7 @@ async def dashboard_setup(
     payload: AuthSetupRequest,
     service: AuthService = Depends(get_auth_service),
 ):
-    return await _setup(request, payload, service, None)
+    return await _setup(request, payload, service, await optional_system_auth(request))
 
 
 @legacy_router.post("/setup-authenticated")

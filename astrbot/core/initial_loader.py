@@ -26,32 +26,34 @@ class InitialLoader:
     async def start(self) -> None:
         core_lifecycle = AstrBotCoreLifecycle(self.log_broker, self.db)
 
+        tasks = []
         try:
-            await core_lifecycle.initialize()
-        except Exception as e:
-            logger.critical(traceback.format_exc())
-            logger.critical(f"😭 Failed to initialize AstrBot: {e} !!!")
-            return
+            try:
+                await core_lifecycle.initialize()
+            except Exception as exc:
+                logger.critical(traceback.format_exc())
+                logger.critical("Failed to initialize AstrBot (%s)", type(exc).__name__)
+                return
 
-        core_task = core_lifecycle.start()
-
-        webui_dir = self.webui_dir
-
-        self.dashboard_server = AstrBotDashboard(
-            core_lifecycle,
-            self.db,
-            core_lifecycle.dashboard_shutdown_event,
-            webui_dir,
-        )
-
-        coro = self.dashboard_server.run()
-        if coro:
-            # 启动核心任务和仪表板服务器
-            task = asyncio.gather(core_task, coro)
-        else:
-            task = core_task
-        try:
-            await task  # 整个AstrBot在这里运行
+            self.dashboard_server = AstrBotDashboard(
+                core_lifecycle,
+                self.db,
+                core_lifecycle.dashboard_shutdown_event,
+                self.webui_dir,
+            )
+            tasks.append(asyncio.create_task(core_lifecycle.start(), name="core"))
+            dashboard = self.dashboard_server.run()
+            if dashboard is not None:
+                tasks.append(asyncio.ensure_future(dashboard))
+            await asyncio.gather(*tasks)
         except asyncio.CancelledError:
-            logger.info("🌈 Shutting down AstrBot...")
-            await core_lifecycle.stop()
+            logger.info("Shutting down AstrBot...")
+            raise
+        finally:
+            try:
+                await core_lifecycle.stop()
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)

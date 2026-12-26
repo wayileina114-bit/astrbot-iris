@@ -301,6 +301,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
         tools: ToolSet | None,
         *,
         request_max_retries: int | None = None,
+        request_api_key: str | None = None,
         conversation_id: str | None = None,
     ) -> LLMResponse:
         """Send a non-streaming Responses API request.
@@ -309,6 +310,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
             payloads: Prepared Responses API payload.
             tools: Functions available to the model.
             request_max_retries: Maximum transport-level request attempts.
+            request_api_key: Optional request-local key for rotation.
 
         Returns:
             Normalized AstrBot LLM response.
@@ -349,7 +351,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
 
         response = await retry_provider_request(
             "OpenAI Responses",
-            lambda: self.client.responses.create(
+            lambda: self._client_for_key(request_api_key).responses.create(
                 **payloads,
                 stream=False,
                 extra_body=extra_body,
@@ -372,6 +374,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
         tools: ToolSet | None,
         *,
         request_max_retries: int | None = None,
+        request_api_key: str | None = None,
         conversation_id: str | None = None,
     ) -> AsyncGenerator[LLMResponse, None]:
         """Send a streaming Responses API request.
@@ -380,6 +383,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
             payloads: Prepared Responses API payload.
             tools: Functions available to the model.
             request_max_retries: Maximum transport-level request attempts.
+            request_api_key: Optional request-local key for rotation.
 
         Yields:
             Text/reasoning deltas followed by one complete normalized response.
@@ -420,7 +424,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
 
         stream = await retry_provider_request(
             "OpenAI Responses",
-            lambda: self.client.responses.create(
+            lambda: self._client_for_key(request_api_key).responses.create(
                 **payloads,
                 stream=True,
                 extra_body=extra_body,

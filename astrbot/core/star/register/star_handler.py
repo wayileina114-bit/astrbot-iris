@@ -745,6 +745,7 @@ def register_agent(
         )
         handoff_tool = HandoffTool(agent=agent)
         handoff_tool.handler = awaitable
+        handoff_tool.handler_module_path = awaitable.__module__
         llm_tools.func_list.append(handoff_tool)
         return RegisteringAgent(agent)
 

@@ -2,9 +2,7 @@ import shutil
 import tempfile
 import uuid
 from enum import Enum
-from io import BytesIO
-from pathlib import Path
-from zipfile import ZipFile
+from pathlib import Path, PureWindowsPath
 
 import click
 import httpx
@@ -41,6 +39,10 @@ def _validate_plugin_dir_name(plugin_name: str, source_path: Path) -> str:
         or plugin_name in {".", ".."}
         or plugin_path.is_absolute()
         or has_separator
+        or ":" in plugin_name
+        or plugin_name.endswith((".", " "))
+        or not plugin_name.isprintable()
+        or PureWindowsPath(plugin_name).is_reserved()
         or plugin_path.name != plugin_name
     ):
         raise click.ClickException(
@@ -66,6 +68,7 @@ def download_repository(
         httpx.HTTPError: If the repository archive cannot be downloaded.
     """
     from astrbot.core.repository import GitHubRepository
+    from astrbot.core.zip_updater import _RepoZipUpdater
 
     temp_dir = Path(tempfile.mkdtemp())
     try:
@@ -85,14 +88,9 @@ def download_repository(
         with httpx.Client(follow_redirects=True, trust_env=True) as client:
             response = client.get(download_url)
             response.raise_for_status()
-            zip_content = BytesIO(response.content)
-        with ZipFile(zip_content) as z:
-            z.extractall(temp_dir)
-            namelist = z.namelist()
-            root_dir = Path(namelist[0]).parts[0] if namelist else ""
-            if target_path.exists():
-                shutil.rmtree(target_path)
-            shutil.move(temp_dir / root_dir, target_path)
+            archive = temp_dir / "package.zip"
+            archive.write_bytes(response.content)
+        _RepoZipUpdater()._extract_archive(str(archive), str(target_path), replace_tree=True)
     finally:
         if temp_dir.exists():
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -286,46 +284,27 @@ def manage_plugin(
         proxy (str, optional): Proxy server address
 
     """
-    plugin_name = plugin["name"]
-    repo_url = plugin["repo"]
-
-    # If updating and local path exists, use it directly
-    if is_update and plugin.get("local_path"):
-        target_path = Path(plugin["local_path"])
-    else:
-        target_path = plugins_dir / plugin_name
-
-    backup_path = Path(f"{target_path}_backup") if is_update else None
-
-    # Check if plugin exists
-    if is_update and not target_path.exists():
-        raise click.ClickException(
-            f"Plugin {plugin_name} is not installed and cannot be updated"
-        )
-
-    # Backup existing plugin
-    if is_update and backup_path is not None and backup_path.exists():
-        shutil.rmtree(backup_path)
-    if is_update and backup_path is not None:
-        shutil.copytree(target_path, backup_path)
+    plugin_name = _validate_plugin_dir_name(plugin["name"], plugins_dir)
+    root = plugins_dir.resolve()
+    target_path = (
+        Path(plugin["local_path"])
+        if is_update and plugin.get("local_path")
+        else root / plugin_name
+    )
+    if (
+        target_path.parent.resolve() != root
+        or target_path.resolve().parent != root
+        or target_path.is_symlink()
+        or target_path.is_junction()
+    ):
+        raise click.ClickException("Cannot replace an editable or external plugin")
+    if is_update and not target_path.is_dir():
+        raise click.ClickException(f"Plugin {plugin_name} is not installed")
+    if not is_update and target_path.exists():
+        raise click.ClickException(f"Plugin {plugin_name} already exists")
 
     try:
-        click.echo(
-            f"{'Updating' if is_update else 'Downloading'} plugin {plugin_name} from {repo_url}...",
-        )
-        download_repository(repo_url, target_path, proxy)
-
-        # Update succeeded, delete backup
-        if is_update and backup_path is not None and backup_path.exists():
-            shutil.rmtree(backup_path)
-        click.echo(
-            f"Plugin {plugin_name} {'updated' if is_update else 'installed'} successfully"
-        )
-    except Exception as e:
-        if target_path.exists():
-            shutil.rmtree(target_path, ignore_errors=True)
-        if is_update and backup_path is not None and backup_path.exists():
-            shutil.move(backup_path, target_path)
-        raise click.ClickException(
-            f"Error {'updating' if is_update else 'installing'} plugin {plugin_name}: {e}",
-        )
+        download_repository(plugin["repo"], target_path, proxy)
+    except Exception as exc:
+        raise click.ClickException(f"Unable to install plugin {plugin_name}: {exc}") from exc
+    click.echo(f"Plugin {plugin_name} {'updated' if is_update else 'installed'} successfully")

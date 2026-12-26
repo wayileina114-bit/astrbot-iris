@@ -3330,8 +3330,9 @@ class TestApplySandboxTools:
 
         module._apply_sandbox_tools(config, req, "session-123")
 
-        assert os.environ.get("SHIPYARD_ENDPOINT") == "https://shipyard.example.com"
-        assert os.environ.get("SHIPYARD_ACCESS_TOKEN") == "test-token"
+        assert req.func_tool is not None
+        assert "SHIPYARD_ENDPOINT" not in os.environ
+        assert "SHIPYARD_ACCESS_TOKEN" not in os.environ
 
     def test_apply_sandbox_tools_shipyard_missing_endpoint(self, mock_context):
         """Test that shipyard config is skipped when endpoint is missing."""

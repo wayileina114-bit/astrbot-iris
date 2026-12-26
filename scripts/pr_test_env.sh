@@ -10,6 +10,7 @@ RUN_SYNC=true
 RUN_LINT=true
 RUN_SMOKE=true
 RUN_DASHBOARD=false
+RUN_DASHBOARD_EXPLICIT=false
 
 usage() {
   cat <<'EOF'
@@ -42,6 +43,7 @@ while (($# > 0)); do
       ;;
     --with-dashboard)
       RUN_DASHBOARD=true
+      RUN_DASHBOARD_EXPLICIT=true
       shift
       ;;
     --skip-sync)
@@ -58,6 +60,7 @@ while (($# > 0)); do
       ;;
     --no-dashboard)
       RUN_DASHBOARD=false
+      RUN_DASHBOARD_EXPLICIT=true
       shift
       ;;
     -h | --help)
@@ -72,7 +75,7 @@ while (($# > 0)); do
   esac
 done
 
-if [[ "$PROFILE" == "full" && "$RUN_DASHBOARD" == false ]]; then
+if [[ "$PROFILE" == "full" && "$RUN_DASHBOARD_EXPLICIT" == false ]]; then
   RUN_DASHBOARD=true
 fi
 

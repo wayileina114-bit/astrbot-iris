@@ -26,8 +26,8 @@ class ImageRoute:
     model: str
     size: str
     timeout: float
-    credentials: tuple[str, ...]
-    headers: Mapping[str, str] = field(default_factory=dict)
+    credentials: tuple[str, ...] = field(repr=False)
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     extra_body: Mapping[str, Any] = field(default_factory=dict)
     square_lock: bool = False
 

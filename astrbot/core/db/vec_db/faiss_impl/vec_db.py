@@ -233,10 +233,13 @@ class FaissVecDB(BaseVecDB):
             List[Result]: 查询结果
 
         """
+        if k <= 0:
+            return []
+        use_rerank = rerank and self.rerank_provider is not None
         embedding = await self.embedding_provider.get_embedding(query)
         scores, indices = await self.embedding_storage.search(
             vector=np.array(embedding).astype("float32"),
-            k=fetch_k if metadata_filters else k,
+            k=max(fetch_k, k) if metadata_filters or use_rerank else k,
         )
         if len(indices[0]) == 0 or indices[0][0] == -1:
             return []
@@ -260,22 +263,18 @@ class FaissVecDB(BaseVecDB):
             score = scores[0][i]
             result_docs.append(Result(similarity=float(score), data=fetch_doc))
 
-        top_k_results = result_docs[:k]
-
-        if rerank and self.rerank_provider:
-            documents = [doc.data["text"] for doc in top_k_results]
-            reranked_results = await self.rerank_provider.rerank(query, documents)
-            reranked_results = sorted(
-                reranked_results,
-                key=lambda x: x.relevance_score,
-                reverse=True,
+        if use_rerank and result_docs:
+            documents = [doc.data["text"] for doc in result_docs]
+            ranked = await self.rerank_provider.rerank(query, documents)
+            indices_by_score = dict.fromkeys(
+                item.index for item in sorted(
+                    ranked, key=lambda item: item.relevance_score, reverse=True
+                ) if 0 <= item.index < len(result_docs)
             )
-            top_k_results = [
-                top_k_results[reranked_result.index]
-                for reranked_result in reranked_results
-            ]
-
-        return top_k_results
+            for index in range(len(result_docs)):
+                indices_by_score.setdefault(index)
+            return [result_docs[index] for index in list(indices_by_score)[:k]]
+        return result_docs[:k]
 
     async def _rollback_partial_insert(
         self,

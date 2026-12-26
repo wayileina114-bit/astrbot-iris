@@ -1,6 +1,6 @@
 (function attachAstrBotPluginPageBridge() {
   const CHANNEL = "astrbot-plugin-page";
-  const SELF_ORIGIN = window.location.origin;
+  const SELF_ORIGIN = new URL(window.location.href).origin;
   const pendingRequests = new Map();
   const sseHandlers = new Map();
   const contextHandlers = new Set();
@@ -29,7 +29,7 @@
   })();
   const hostCapabilities = {
     isEmbedded: isEmbedHost,
-    hostHeaderSlot: isEmbedHost,
+    hostHeaderSlot: false,
     navigate: isEmbedHost,
     presence: isEmbedHost,
   };
@@ -43,34 +43,15 @@
   });
 
   function getTargetOrigin() {
-    if (
-      typeof parentOrigin === "string" &&
-      parentOrigin &&
-      parentOrigin !== "null"
-    ) {
-      return parentOrigin;
-    }
-    if (SELF_ORIGIN !== "null") {
-      return SELF_ORIGIN;
-    }
-    return "*";
+    return parentOrigin || SELF_ORIGIN;
   }
 
   function isAllowedParentOrigin(origin) {
-    if (typeof origin !== "string" || !origin) {
-      return false;
-    }
-    if (parentOrigin) {
-      return origin === parentOrigin;
-    }
-    if (SELF_ORIGIN === "null") {
-      return true;
-    }
-    return origin === SELF_ORIGIN;
+    return SELF_ORIGIN !== "null" && origin === SELF_ORIGIN;
   }
 
   function send(kind, payload, transfer) {
-    if (!window.parent || window.parent === window) {
+    if (SELF_ORIGIN === "null" || !window.parent || window.parent === window) {
       return;
     }
     window.parent.postMessage(
@@ -85,7 +66,7 @@
   }
 
   function sendHostEvent(type, payload) {
-    if (!window.parent || window.parent === window) {
+    if (SELF_ORIGIN === "null" || !window.parent || window.parent === window) {
       return;
     }
     window.parent.postMessage(

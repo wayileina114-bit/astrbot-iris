@@ -42,7 +42,7 @@ async def _create_api_key(
     return create_data["data"]["api_key"], create_data["data"]["key_id"]
 
 
-@pytest_asyncio.fixture(scope="module")
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def core_lifecycle_td(tmp_path_factory):
     tmp_db_path = tmp_path_factory.mktemp("data") / "test_data_api_key.db"
     db = SQLiteDatabase(str(tmp_db_path))
@@ -96,7 +96,7 @@ def _resolve_dashboard_password(core_lifecycle_td: AstrBotCoreLifecycle) -> str:
     return password
 
 
-@pytest_asyncio.fixture(scope="module")
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def authenticated_header(
     app: FastAPIAppAdapter, core_lifecycle_td: AstrBotCoreLifecycle
 ):
@@ -113,7 +113,7 @@ async def authenticated_header(
     return {"Authorization": f"Bearer {token}"}
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_api_key_scope_and_revoke(
     app: FastAPIAppAdapter, authenticated_header: dict
 ):
@@ -176,7 +176,7 @@ async def test_api_key_scope_and_revoke(
     assert revoked_access_res.status_code == 401
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_send_message_with_api_key(
     app: FastAPIAppAdapter, authenticated_header: dict
 ):
@@ -202,7 +202,7 @@ async def test_open_send_message_with_api_key(
     assert send_data["status"] == "ok"
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_chat_send_auto_session_id_and_username(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -308,7 +308,7 @@ async def test_open_chat_send_auto_session_id_and_username(
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_chat_admin_subscope_allows_configured_admin_username(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -357,7 +357,7 @@ async def test_chat_admin_subscope_allows_configured_admin_username(
     assert data["data"]["allow_admin_role"] is True
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_chat_sessions_pagination(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -422,7 +422,7 @@ async def test_open_chat_sessions_pagination(
     assert missing_username_data["message"] == "Missing key: username"
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_chat_configs_list(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -452,7 +452,7 @@ async def test_open_chat_configs_list(
         assert isinstance(item["is_default"], bool)
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_api_auth_validation_and_key_carriers(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -496,7 +496,7 @@ async def test_open_api_auth_validation_and_key_carriers(
         assert isinstance(data["data"]["bot_ids"], list)
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_chat_send_conversation_alias_and_blank_username(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -560,7 +560,7 @@ async def test_open_chat_send_conversation_alias_and_blank_username(
     assert blank_username_data["message"] == "username is empty"
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_chat_send_config_resolution(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -699,7 +699,7 @@ async def test_open_chat_send_config_resolution(
     update_route.assert_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_chat_sessions_input_validation_and_filtering(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -776,7 +776,7 @@ async def test_open_chat_sessions_input_validation_and_filtering(
     assert empty_username_data["message"] == "username is empty"
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_send_message_error_paths(
     app: FastAPIAppAdapter, authenticated_header: dict
 ):
@@ -833,7 +833,7 @@ async def test_open_send_message_error_paths(
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_open_api_key_scope_normalization(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -913,7 +913,7 @@ async def test_open_api_key_scope_normalization(
     )
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_config_edit_admin_subscope_controls_admin_id_changes(
     app: FastAPIAppAdapter,
     authenticated_header: dict,
@@ -939,6 +939,15 @@ async def test_config_edit_admin_subscope_controls_admin_id_changes(
     )
     config_data = await config_res.get_json()
     original_config = copy.deepcopy(config_data["data"]["config"])
+    assert "dashboard" not in original_config
+    for url in ("/api/v1/system-config", "/api/v1/config-profiles/default"):
+        forbidden = await test_client.put(
+            url,
+            json={**original_config, "dashboard": {"username": "changed"}},
+            headers={"X-API-Key": edit_admin_key},
+        )
+        assert forbidden.status_code == 403
+    dashboard_before = copy.deepcopy(core_lifecycle_td.astrbot_config["dashboard"])
     changed_config = copy.deepcopy(original_config)
     changed_config["admins_id"] = [*original_config["admins_id"], "api-admin-test"]
 
@@ -963,6 +972,7 @@ async def test_config_edit_admin_subscope_controls_admin_id_changes(
         assert allowed_res.status_code == 200
         assert allowed_data["status"] == "ok"
         assert "api-admin-test" in core_lifecycle_td.astrbot_config["admins_id"]
+        assert core_lifecycle_td.astrbot_config["dashboard"] == dashboard_before
     finally:
         restore_res = await test_client.put(
             "/api/v1/system-config",
@@ -972,7 +982,7 @@ async def test_config_edit_admin_subscope_controls_admin_id_changes(
         assert restore_res.status_code == 200
 
 
-@pytest.mark.asyncio
+@pytest.mark.asyncio(loop_scope="module")
 async def test_file_scope_is_available_for_developer_api_key(
     app: FastAPIAppAdapter,
     authenticated_header: dict,

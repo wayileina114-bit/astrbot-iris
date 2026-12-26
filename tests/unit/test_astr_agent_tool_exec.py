@@ -817,3 +817,27 @@ async def test_external_runner_cancel_closes_pending_tool_executor():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await results.aclose()
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_handoff_intersects_persona_and_session_permissions(monkeypatch, explicit):
+    from astrbot.core.star.star import star_map
+
+    mgr = FunctionToolManager()
+    mgr.func_list = [
+        FunctionTool(name=name, description=name, parameters={"type": "object"})
+        for name in ("allowed", "other_persona", "other_plugin")
+    ]
+    mgr.func_list[2].handler_module_path = "data.plugins.example.tools"
+    monkeypatch.setitem(star_map, "data.plugins.example.main", SimpleNamespace(name="example", reserved=False))
+    event = _DummyEvent()
+    event.plugins_name = []
+    event.set_extra("_handoff_persona_tools", frozenset({"allowed", "other_plugin"}))
+    ctx = SimpleNamespace(get_config=lambda **_kw: {}, get_llm_tool_manager=lambda: mgr)
+    run = ContextWrapper(context=SimpleNamespace(event=event, context=ctx))
+    tools = [tool.name for tool in mgr.func_list] if explicit else None
+    result = FunctionToolExecutor._build_handoff_toolset(run, tools)
+    assert [tool.name for tool in result] == ["allowed"]
+    assert isinstance(result.get_tool("allowed"), _PermissionGuardedTool)
+    event.set_extra("_handoff_persona_tools", frozenset())
+    assert FunctionToolExecutor._build_handoff_toolset(run, tools) is None

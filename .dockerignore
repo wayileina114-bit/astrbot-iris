@@ -25,3 +25,4 @@ tests/
 .astrbot
 .astrbot-tmp
 astrbot.lock
+scripts/.publish_public_iris*.json

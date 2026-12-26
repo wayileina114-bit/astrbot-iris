@@ -21,22 +21,22 @@ def _terminate_child_processes() -> None:
     try:
         parent = psutil.Process(os.getpid())
         children = parent.children(recursive=True)
-        logger.info("Terminating %s child processes.", len(children))
-        for child in children:
-            logger.info("Terminating child process %s", child.pid)
+    except psutil.Error as exc:
+        logger.warning("Could not enumerate child processes (%s)", type(exc).__name__)
+        return
+
+    logger.info("Terminating %s child processes.", len(children))
+    for child in children:
+        try:
             child.terminate()
             try:
                 child.wait(timeout=3)
-            except psutil.NoSuchProcess:
-                continue
             except psutil.TimeoutExpired:
-                logger.info(
-                    "Child process %s did not terminate cleanly; killing it.",
-                    child.pid,
-                )
                 child.kill()
-    except psutil.NoSuchProcess:
-        pass
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.Error as exc:
+            logger.warning("Could not stop child %s (%s)", child.pid, type(exc).__name__)
 
 
 def _collect_flag_values(argv: list[str], flag: str) -> str | None:

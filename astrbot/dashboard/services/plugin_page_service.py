@@ -169,7 +169,7 @@ class PluginPageService:
             return None
 
         plugin = self.get_plugin_metadata_by_name(plugin_name)
-        if not plugin:
+        if not plugin or not plugin.activated:
             return None
 
         resolved_locale = locale
@@ -395,7 +395,7 @@ class PluginPageService:
         )
 
     @staticmethod
-    def build_security_headers() -> dict[str, str]:
+    def build_security_headers(*, asset: bool = False) -> dict[str, str]:
         launcher_mode = os.environ.get("ASTRBOT_LAUNCHER", "").strip().lower() in (
             "1",
             "true",
@@ -404,14 +404,24 @@ class PluginPageService:
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
-            "Cross-Origin-Resource-Policy": (
-                "cross-origin" if launcher_mode else "same-origin"
-            ),
+            "Cross-Origin-Resource-Policy": "cross-origin" if asset else "same-origin",
         }
+        if asset:
+            # The sandbox deliberately has an opaque origin. Only the scoped
+            # static resources need CORS (module scripts, fonts, etc.).
+            headers["Access-Control-Allow-Origin"] = "null"
 
-        csp = "object-src 'none'; base-uri 'self'"
+        ancestors = ["'self'"]
         if launcher_mode:
-            ancestors = ["'self'", "http://127.0.0.1:*", "http://localhost:*"]
+            ancestors.extend(
+                [
+                    "http://127.0.0.1:*",
+                    "http://localhost:*",
+                    "tauri://localhost",
+                    "http://tauri.localhost",
+                    "https://tauri.localhost",
+                ]
+            )
             extra_raw = os.environ.get("ASTRBOT_LAUNCHER_FRAME_ANCESTORS", "")
             for entry in re.split(r"[\s,]+", extra_raw.strip()):
                 if not entry:
@@ -423,11 +433,11 @@ class PluginPageService:
                     continue
                 if entry not in ancestors:
                     ancestors.append(entry)
-            csp = f"frame-ancestors {' '.join(ancestors)}; {csp}"
         else:
             headers["X-Frame-Options"] = "SAMEORIGIN"
-            csp = f"frame-ancestors 'self'; {csp}"
-        headers["Content-Security-Policy"] = csp
+        headers["Content-Security-Policy"] = (
+            f"frame-ancestors {' '.join(ancestors)}; object-src 'none'; base-uri 'self'"
+        )
         return headers
 
     @staticmethod

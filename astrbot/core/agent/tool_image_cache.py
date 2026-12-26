@@ -6,6 +6,7 @@ This module allows LLM to review images before deciding whether to send them to 
 import base64
 import os
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import ClassVar
 
@@ -85,14 +86,14 @@ class ToolImageCache:
             CachedImage object with file path.
         """
         ext = self._get_file_extension(mime_type)
-        file_name = f"{tool_call_id}_{index}{ext}"
+        file_name = f"{uuid.uuid4().hex}{ext}"
         file_path = os.path.join(self._cache_dir, file_name)
 
         try:
             # Runtime cache cleanup may remove empty subdirectories.
             os.makedirs(self._cache_dir, exist_ok=True)
             image_bytes = base64.b64decode(base64_data)
-            with open(file_path, "wb") as f:
+            with open(file_path, "xb") as f:
                 f.write(image_bytes)
             logger.debug(f"Saved tool image to: {file_path}")
         except Exception as e:

@@ -95,13 +95,8 @@ function stateLabel(raw: string | null | undefined): string {
 function jumpToProvider(providerId?: string) {
   const clean = providerId && providerId !== '默认' && providerId !== '继承默认' ? providerId : '';
   const query = clean ? { highlight: clean } : {};
-  const host = (window as any).AstrBotPluginView;
-  if (typeof host?.navigateHost === 'function') {
-    host.navigateHost('/providers', query);
-    return;
-  }
-  if (window.parent && window.parent !== window) {
-    window.parent.postMessage({ type: 'astrbot:host:navigate', path: '/providers', query }, '*');
+  if (props.bridge?.navigateHost && window.parent !== window) {
+    props.bridge.navigateHost('/providers', query);
     return;
   }
   emit('toast', 'warn', '请在 AstrBot 宿主「模型提供商」页面中检查配置');
@@ -447,6 +442,7 @@ async function loadEditableIndex() {
   const results = await Promise.allSettled(
     SETTINGS_SECTIONS.map((sec) => props.bridge!.apiGet<SettingsSnapshot>('page/settings', { section: sec })),
   );
+  if (disposed) return;
   results.forEach((res, idx) => {
     const sec = SETTINGS_SECTIONS[idx];
     if (res.status !== 'fulfilled' || res.value?.state !== 'available' || !Array.isArray(res.value.fields)) {
@@ -474,6 +470,7 @@ async function saveQuickRoute() {
       revision: meta.revision,
       changes: { [meta.fieldId]: editValue.value },
     });
+    if (disposed) return;
     if (res?.state === 'saved' || res?.state === 'available') {
       emit('toast', 'ok', res.state === 'saved' ? `已更新「${target}」并重载插件` : `「${target}」配置未变化`);
       saved.confirm();
@@ -524,10 +521,12 @@ async function load(manual = false) {
       }
       snapshot.value = data;
       await loadEditableIndex();
+      if (disposed) return;
       if (manual) refreshed.confirm();
       isStale.value = false;
     } else throw new Error('unavailable');
   } catch {
+    if (disposed) return;
     errorText.value = snapshot.value ? '刷新失败，当前显示可能已过期' : '暂时无法读取模型分工';
     isStale.value = Boolean(snapshot.value);
   } finally {

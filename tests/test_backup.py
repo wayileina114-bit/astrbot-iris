@@ -82,6 +82,7 @@ def mock_main_db():
 
     # 模拟异步上下文管理器
     session = AsyncMock()
+    session.begin = MagicMock(return_value=AsyncMock())
     db.get_db = MagicMock(
         return_value=AsyncMock(__aenter__=AsyncMock(return_value=session))
     )
@@ -702,6 +703,7 @@ class TestAstrBotImporter:
         assert result.success is False
         assert any("清空主数据库失败" in err for err in result.errors)
         assert any("清空表 platform_stats 失败" in err for err in result.errors)
+        importer._clear_main_db.assert_awaited_once()
         importer._import_main_database.assert_not_awaited()
 
 
@@ -1078,6 +1080,42 @@ class TestBackupIntegration:
         ("model", "data"),
         [
             (
+                po.CompanionPendingAffect,
+                {
+                    "domain": "test-scope",
+                    "entry_id": "input-1",
+                    "revision": 2,
+                    "created_at": 10.0,
+                },
+            ),
+            (
+                po.QzonePatrolReceipt,
+                {
+                    "audience": "test-scope",
+                    "operation": "patrol",
+                    "manual": False,
+                    "started_at": 10.0,
+                    "finished_at": 12.0,
+                    "confirmed": 1,
+                    "unknown": 0,
+                    "failed": 0,
+                    "skipped_unresolved": 0,
+                    "unreadable": 0,
+                    "status": "complete",
+                },
+            ),
+            (
+                po.QzonePatrolReceiptDetail,
+                {
+                    "audience": "test-scope",
+                    "operation": "patrol",
+                    "manual": False,
+                    "started_at": 10.0,
+                    "finished_at": 12.0,
+                    "detail_json": '{"confirmed":1}',
+                },
+            ),
+            (
                 UmoAlias,
                 {
                     "umo": "qq:GroupMessage:123",
@@ -1136,7 +1174,16 @@ class TestBackupIntegration:
                 },
             ),
         ],
-        ids=["umo-alias", "umo-sender", "provider-stats", "api-key", "revoked-api-key"],
+        ids=[
+            "pending-affect",
+            "patrol-receipt",
+            "patrol-receipt-detail",
+            "umo-alias",
+            "umo-sender",
+            "provider-stats",
+            "api-key",
+            "revoked-api-key",
+        ],
     )
     async def test_persistent_models_roundtrip(
         self, tmp_path, monkeypatch, model, data
@@ -1163,7 +1210,8 @@ class TestBackupIntegration:
             async with target.get_db() as session:
                 async with session.begin():
                     primary_key = next(iter(model.__table__.primary_key)).name
-                    session.add(model(**(data | {primary_key: 999})))
+                    other_key = "stale" if isinstance(data.get(primary_key), str) else 999
+                    session.add(model(**(data | {primary_key: other_key})))
             exporter = AstrBotExporter(
                 main_db=source, config_path=str(tmp_path / "missing-config.json")
             )

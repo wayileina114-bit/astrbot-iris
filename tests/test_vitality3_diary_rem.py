@@ -249,7 +249,10 @@ async def quiet_diary(tmp_path, monkeypatch):
     companion = CompanionManager(context)
     extra = {"_trace_persona_id": PERSONA}
     event = SimpleNamespace(
-        unified_msg_origin="qq:FriendMessage:200", message_obj=SimpleNamespace(message_id="maintenance"),
+        unified_msg_origin="qq:FriendMessage:200", message_obj=SimpleNamespace(
+            message_id="maintenance",
+            raw_message={"post_type": "message", "message_type": "private", "sub_type": "friend", "user_id": "200", "self_id": "100"},
+        ),
         get_extra=extra.get, set_extra=extra.__setitem__, get_platform_name=lambda: "aiocqhttp",
         get_sender_id=lambda: "200", get_self_id=lambda: "100", is_private_chat=lambda: True,
         get_group_id=lambda: "",

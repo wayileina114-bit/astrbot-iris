@@ -463,6 +463,13 @@ class HostActions:
                             except asyncio.CancelledError:
                                 # The original acknowledged receipt is still complete.
                                 cancelled = True
+                            except Exception as exc:
+                                # Compaction is optional. Never turn a confirmed
+                                # submission into an unknown, quota-bearing action.
+                                logger.warning(
+                                    "Retaining original media receipt after compaction failed (%s)",
+                                    type(exc).__name__,
+                                )
         except BaseException as exc:
             encoded_receipt = None
             receipt = (
@@ -508,7 +515,12 @@ class HostActions:
                 settle_t0 = time.perf_counter_ns()
             else:
                 settle_timing = None
-            await asyncio.shield(_settle_job())
+            settlement = asyncio.create_task(_settle_job())
+            try:
+                await asyncio.shield(settlement)
+            except asyncio.CancelledError:
+                await asyncio.shield(settlement)
+                cancelled = True
             if settle_timing is not None and settle_timing.enabled:
                 try:
                     settle_timing.record_rerank_local(

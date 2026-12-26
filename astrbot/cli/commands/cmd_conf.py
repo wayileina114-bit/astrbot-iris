@@ -135,21 +135,14 @@ def _get_nested_item(obj: dict[str, Any], path: str) -> Any:
 
 def _set_dashboard_password(config: dict[str, Any], raw_password: str) -> None:
     """Set dashboard password hashes and clear password migration flags."""
-    from astrbot.core.utils.auth_password import (
-        hash_dashboard_password,
-        hash_md5_dashboard_password,
-    )
+    import os
 
-    _set_nested_item(
-        config,
-        "dashboard.pbkdf2_password",
-        hash_dashboard_password(raw_password),
-    )
-    _set_nested_item(
-        config,
-        "dashboard.password",
-        hash_md5_dashboard_password(raw_password),
-    )
+    from astrbot.core.utils.auth_password import hash_dashboard_password
+
+    digest = hash_dashboard_password(raw_password)
+    _set_nested_item(config, "dashboard.pbkdf2_password", digest)
+    _set_nested_item(config, "dashboard.password", digest)
+    _set_nested_item(config, "dashboard.jwt_secret", os.urandom(32).hex())
     _set_nested_item(config, "dashboard.password_storage_upgraded", True)
     _set_nested_item(config, "dashboard.password_change_required", False)
 

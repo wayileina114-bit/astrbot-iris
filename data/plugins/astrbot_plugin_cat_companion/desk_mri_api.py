@@ -4509,8 +4509,8 @@ class DeskMriApiMixin:
                             y=float(ritual_item.get("y", 0.5)),
                             pinned=bool(ritual_item.get("pinned")),
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Desk ritual projection failed (%s)", type(exc).__name__)
             _LIVE_BUS.publish("desk")
             _notify_living_hooks(self.plugin.context, persona_id)
 
@@ -5597,30 +5597,35 @@ class DeskMriApiMixin:
             return json_response({"error": "invalid media digest"}, status_code=400, headers=HUB_HEADERS)
         cache = self._hub_paths()[2]
         media_dir = cache.directory / "desk_media"
+        state = await asyncio.to_thread(cache.load_readonly)
+        persona_id, owner_scope = self._persona_id(), self._desk_owner_scope()
+        visible = _visible_desk_items(
+            state,
+            persona_id,
+            owner_scope,
+            revoked_external_refs=await self._revoked_external_refs_for_state(
+                state,
+                persona_id,
+                owner_scope,
+            ),
+        )
+        if not any((card.get("payload") or {}).get("sha256") == digest for card in visible.values()):
+            return json_response({"error": "media not found"}, status_code=404, headers=HUB_HEADERS)
+
+        def read_limited(path):
+            with path.open("rb") as file:
+                return file.read(MAX_MEDIA_BYTES + 1)
+
         for suffix, media_type in (("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp")):
             target = (media_dir / f"{digest}.{suffix}").resolve()
             try:
                 if target.parent != media_dir.resolve() or not media_dir.resolve().is_relative_to(self._hub_paths()[2].directory.resolve()):
                     continue
-                raw = await asyncio.to_thread(target.read_bytes)
+                raw = await asyncio.to_thread(read_limited, target)
                 if len(raw) > MAX_MEDIA_BYTES or hashlib.sha256(raw).hexdigest() != digest or not any(raw.startswith(sig) for sig in MEDIA_TYPES):
                     continue
             except OSError:
                 continue
-            state = await asyncio.to_thread(cache.load_readonly)
-            persona_id, owner_scope = self._persona_id(), self._desk_owner_scope()
-            visible = _visible_desk_items(
-                state,
-                persona_id,
-                owner_scope,
-                revoked_external_refs=await self._revoked_external_refs_for_state(
-                    state,
-                    persona_id,
-                    owner_scope,
-                ),
-            )
-            if not any((card.get("payload") or {}).get("sha256") == digest for card in visible.values()):
-                return json_response({"error": "media not found"}, status_code=404, headers=HUB_HEADERS)
             if request.query.get("format", "").strip().lower() == "json":
                 encoded = base64.b64encode(raw).decode("ascii")
                 return json_response(

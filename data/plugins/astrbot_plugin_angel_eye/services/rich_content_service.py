@@ -11,6 +11,13 @@ class RichContentResolver:
     def __init__(self):
         self._cache = {}
 
+    def _remember(self, key, bot, nodes, count, ttl):
+        # Retain the actual client as an identity guard, including for
+        # unhashable protocol adapters. Bound negative and positive entries.
+        self._cache[key] = (time.monotonic() + ttl, copy.deepcopy(nodes), count, bot)
+        while len(self._cache) > 24:
+            self._cache.pop(next(iter(self._cache)))
+
     async def enrich_messages(self, bot, messages, *, scope, budget=None):
         if budget is None:
             budget = [3]
@@ -49,7 +56,13 @@ class RichContentResolver:
                 continue
             key = (id(bot), str(scope), str(reference))
             cached = self._cache.get(key)
-            nodes = copy.deepcopy(cached[1]) if cached and time.monotonic() - cached[0] < 300 else None
+            if cached and (cached[3] is not bot or time.monotonic() >= cached[0]):
+                self._cache.pop(key, None)
+                cached = None
+            if cached and cached[1] is None:
+                data["_content_status"] = "timeout"
+                continue
+            nodes = copy.deepcopy(cached[1]) if cached else None
             total_nodes = cached[2] if nodes is not None else 0
             if nodes is None:
                 if budget[0] <= 0:
@@ -68,10 +81,9 @@ class RichContentResolver:
                     nodes = nodes[:20]
                     if len(json.dumps(nodes, ensure_ascii=False)) > 262144:
                         raise ValueError("forward contents too large")
-                    self._cache[key] = (time.monotonic(), copy.deepcopy(nodes), total_nodes)
-                    while len(self._cache) > 24:
-                        self._cache.pop(next(iter(self._cache)))
+                    self._remember(key, bot, nodes, total_nodes, 300)
                 except asyncio.TimeoutError:
+                    self._remember(key, bot, None, 0, 15)
                     data["_content_status"] = "timeout"
                     continue
                 except Exception:

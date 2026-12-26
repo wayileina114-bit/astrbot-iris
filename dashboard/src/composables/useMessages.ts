@@ -1032,7 +1032,7 @@ export function useMessages(options: UseMessagesOptions) {
     }
 
     const token = localStorage.getItem("token") || "";
-    const ws = new WebSocket(chatApi.unifiedWebSocketUrl(token));
+    const ws = new WebSocket(chatApi.unifiedWebSocketUrl(), ["astrbot", "bearer." + token]);
     chatWebSockets[sessionId] = ws;
 
     ws.onmessage = (event) => {

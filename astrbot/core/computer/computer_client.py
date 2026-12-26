@@ -171,27 +171,19 @@ def _discover_bay_credentials(endpoint: str) -> str:
             continue
         try:
             data = json.loads(cred_path.read_text())
+            if not isinstance(data, dict):
+                continue
             api_key = data.get("api_key", "")
-            if api_key:
-                # Optionally verify endpoint matches
-                cred_endpoint = data.get("endpoint", "")
+            if isinstance(api_key, str) and api_key:
+                cred_endpoint = data.get("endpoint")
                 if (
-                    cred_endpoint
-                    and endpoint
-                    and cred_endpoint.rstrip("/") != endpoint.rstrip("/")
+                    not isinstance(cred_endpoint, str)
+                    or not endpoint
+                    or cred_endpoint.rstrip("/") != endpoint.rstrip("/")
                 ):
-                    logger.warning(
-                        "[Computer] credentials.json endpoint mismatch: "
-                        "file=%s, configured=%s — using key anyway",
-                        cred_endpoint,
-                        endpoint,
-                    )
-                masked_key = f"{api_key[:4]}..." if len(api_key) >= 6 else "redacted"
-                logger.info(
-                    "[Computer] Auto-discovered Bay API key from %s (prefix=%s)",
-                    cred_path,
-                    masked_key,
-                )
+                    logger.warning("[Computer] Skipping credentials with endpoint mismatch")
+                    continue
+                logger.info("[Computer] Found Bay credentials for configured endpoint")
                 return api_key
         except (json.JSONDecodeError, OSError) as exc:
             logger.debug("[Computer] Failed to read %s: %s", cred_path, exc)
@@ -500,16 +492,12 @@ async def _sync_skills_to_sandbox(booter: ComputerBooter) -> None:
 
     temp_dir = Path(get_astrbot_temp_path())
     temp_dir.mkdir(parents=True, exist_ok=True)
-    zip_base = temp_dir / "skills_bundle"
-    zip_path = zip_base.with_suffix(".zip")
     bundle_root = temp_dir / f"skills_bundle_{uuid.uuid4().hex}"
+    zip_base = bundle_root
+    zip_path = bundle_root.with_suffix(".zip")
 
     try:
         if sync_skill_dirs:
-            if zip_path.exists():
-                zip_path.unlink()
-            if bundle_root.exists():
-                shutil.rmtree(bundle_root)
             bundle_root.mkdir(parents=True)
             for skill_name, skill_dir in sync_skill_dirs:
                 shutil.copytree(skill_dir, bundle_root / skill_name)

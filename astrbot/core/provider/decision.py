@@ -122,7 +122,8 @@ class DecisionService:
                 if isinstance(provider_id, str) and provider_id
                 else type(resolved).__name__
             )
-            logger.info(
+            log = logger.info if outcome in {"returned", "interrupted"} else logger.warning
+            log(
                 "Decision call requested_route=%s adapter=%s questions=%d outcome=%s elapsed_ms=%d",
                 sha256(route.encode(errors="replace")).hexdigest()[:10],
                 type(resolved).__name__,

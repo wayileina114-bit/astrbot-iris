@@ -41,6 +41,11 @@ ReceiveJson = Callable[[], Awaitable[dict]]
 CloseWebSocket = Callable[[int, str], Awaitable[None]]
 
 
+# 16 kHz mono, signed 16-bit PCM. Limit both bytes and Python object count.
+MAX_AUDIO_BYTES = 16_000 * 2 * 300
+MAX_AUDIO_FRAMES = 16_384
+
+
 class LiveChatAuthError(Exception):
     pass
 
@@ -56,6 +61,7 @@ class LiveChatSession:
         self.is_processing = False
         self.should_interrupt = False
         self.audio_frames: list[bytes] = []
+        self.audio_bytes = 0
         self.current_stamp: str | None = None
         self.temp_audio_path: str | None = None
         self.temp_audio_paths: set[str] = set()
@@ -70,11 +76,19 @@ class LiveChatSession:
         self.is_speaking = True
         self.current_stamp = stamp
         self.audio_frames = []
+        self.audio_bytes = 0
         logger.debug(f"[Live Chat] {self.username} 开始说话 stamp={stamp}")
 
     def add_audio_frame(self, data: bytes) -> None:
-        if self.is_speaking:
-            self.audio_frames.append(data)
+        if not self.is_speaking or not data:
+            return
+        if len(self.audio_frames) >= MAX_AUDIO_FRAMES or self.audio_bytes + len(data) > MAX_AUDIO_BYTES:
+            self.is_speaking = False
+            self.audio_frames.clear()
+            self.audio_bytes = 0
+            raise ValueError("Audio recording exceeds the session limit")
+        self.audio_bytes += len(data)
+        self.audio_frames.append(data)
 
     async def end_speaking(self, stamp: str) -> tuple[str | None, float]:
         start_time = time.time()
@@ -122,6 +136,9 @@ class LiveChatSession:
                 except OSError as remove_exc:
                     logger.warning(f"[Live Chat] 删除未完成临时文件失败: {remove_exc}")
             return None, 0.0
+        finally:
+            self.audio_frames.clear()
+            self.audio_bytes = 0
 
     def cleanup(self) -> None:
         paths = set(self.temp_audio_paths)
@@ -203,13 +220,17 @@ class LiveChatService:
         receive_json: ReceiveJson,
         send_json: SendJson,
         close: CloseWebSocket,
+        accept: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        secret = self.config["dashboard"].get("jwt_secret")
         try:
             username = self.authenticate_token(token)
         except LiveChatAuthError as exc:
             await close(1008, str(exc))
             return
 
+        if accept is not None:
+            await accept()
         live_session = self.create_session(username)
         logger.info(f"[Live Chat] WebSocket 连接建立: {username}")
 
@@ -238,6 +259,9 @@ class LiveChatService:
         try:
             while True:
                 message = await receive_json()
+                if secret != self.config["dashboard"].get("jwt_secret"):
+                    await close(1008, "Authentication expired")
+                    return
                 ct = force_ct or message.get("ct", "live")
                 if ct == "chat":
                     if message.get("t") == "send":
@@ -485,6 +509,18 @@ class LiveChatService:
             if msg_type == "send" or message.get("message_id")
             else {}
         )
+
+        target = message.get("session_id")
+        if msg_type in {"bind", "send"} and target and target != session.session_id:
+            owned = await self.db.get_platform_session_by_id(target) if isinstance(target, str) else None
+            if owned is None or owned.creator != session.username:
+                await self.send_chat_payload(
+                    session,
+                    {"ct": "chat", "t": "error", "code": "PERMISSION_DENIED",
+                     "data": "Session is unavailable", **request_metadata},
+                    send_json,
+                )
+                return
 
         if msg_type == "bind":
             chat_session_id = message.get("session_id")
@@ -873,10 +909,16 @@ class LiveChatService:
             if not audio_data_b64:
                 return
             try:
-                audio_data = base64.b64decode(audio_data_b64)
+                remaining = MAX_AUDIO_BYTES - session.audio_bytes
+                if not isinstance(audio_data_b64, str) or len(audio_data_b64) > 4 * ((remaining + 2) // 3):
+                    raise ValueError("Audio frame too large")
+                audio_data = base64.b64decode(audio_data_b64, validate=True)
                 session.add_audio_frame(audio_data)
-            except Exception as exc:
-                logger.error(f"[Live Chat] 解码音频数据失败: {exc}")
+            except ValueError:
+                session.audio_frames.clear()
+                session.audio_bytes = 0
+                session.is_speaking = False
+                await send_json({"t": "error", "code": "INVALID_AUDIO", "data": "Invalid or oversized recording"})
             return
 
         if msg_type == "end_speaking":
