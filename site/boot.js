@@ -31,6 +31,7 @@
   const params = safeGet(() => new URLSearchParams(location.search));
   const ut = normalizeTheme(params ? params.get('theme') : null);
   const ul = normalizeLang(params ? params.get('lang') : null);
+  const isEnPath = Boolean(safeGet(() => /(?:^|\/)en(?:\/(?:index\.html)?)?$/i.test(location.pathname)));
 
   const st = normalizeTheme(safeGet(() => window.localStorage.getItem('astrbot_iris_theme')));
   const sl = normalizeLang(safeGet(() => window.localStorage.getItem('astrbot_iris_lang')));
@@ -38,7 +39,7 @@
   const prefersLight = Boolean(safeGet(() => window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches));
 
   const th = ut || st || (prefersLight ? 'light' : 'dark');
-  const lg = ul || sl || resolveLocale();
+  const lg = ul || (isEnPath ? 'en' : null) || sl || resolveLocale();
 
   const d = document.documentElement;
   d.setAttribute('data-theme', th);
