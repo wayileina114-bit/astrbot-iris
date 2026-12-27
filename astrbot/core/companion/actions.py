@@ -570,11 +570,25 @@ class HostActions:
             )
             if any(sources.get(ref, {}).get("state") != "available" for ref in refs):
                 return {"state": "unavailable"}
-        result = (
-            json.loads(job.receipt)
-            if job.receipt
-            else {"state": job.state, "retry_allowed": False}
-        )
+        try:
+            result = (
+                json.loads(job.receipt)
+                if job.receipt
+                else {"state": job.state, "retry_allowed": False}
+            )
+            if not isinstance(result, dict):
+                return {"state": "unknown", "retry_allowed": False}
+            if job.namespace == "numeric_embedding":
+                if job.state == "acknowledged":
+                    from .vector_codec import checked_embedding_receipt
+
+                    result = checked_embedding_receipt(result)
+                elif result.get("state") != job.state or any(
+                    field in result for field in ("values", "values_f32", "pruned")
+                ):
+                    return {"state": "unknown", "retry_allowed": False}
+        except (TypeError, ValueError, RecursionError):
+            return {"state": "unknown", "retry_allowed": False}
         result["job_id"] = job.job_id
         return result
 

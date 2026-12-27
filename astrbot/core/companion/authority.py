@@ -728,6 +728,33 @@ class CompanionAuthority:
                 remaining -= len(body)
         return extra if self.domain(event) == prepared.domain else []
 
+    @staticmethod
+    async def _read_snapshot_authority_stamp(session, scope: str | None):
+        """Read trigger-maintained authority/scope versions on this connection.
+
+        Returns ``None`` (failing closed to ``PRAGMA data_version``) whenever
+        the stamp tables or triggers are not installed on this database.
+        """
+        scope_key = scope if isinstance(scope, str) and scope else "__all__"
+        try:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT "
+                        "(SELECT version FROM _companion_authority_stamp WHERE id = 1), "
+                        "COALESCE((SELECT version FROM _companion_scope_stamp WHERE scope = :scope), 0), "
+                        "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+                        "AND name = 'tr_cas_source_heads_update')"
+                    ),
+                    {"scope": scope_key},
+                )
+            ).one_or_none()
+        except Exception:
+            return None
+        if row is None or row[0] is None or not row[2]:
+            return None
+        return (int(row[0]), int(row[1]), scope_key)
+
     @asynccontextmanager
     async def _feedback_transaction(
         self,
@@ -888,10 +915,24 @@ class CompanionAuthority:
                     )
             yield session, evidence
             if verify_read_snapshot:
+                # Capture trigger-maintained authority/scope counters inside the
+                # read snapshot before releasing it; if an unrelated table
+                # (e.g. provider_stats or another scope's clean insert) bumped
+                # PRAGMA data_version, we avoid discarding valid read work and
+                # escalating to a serialized BEGIN IMMEDIATE write lock.
+                stamp_before = await self._read_snapshot_authority_stamp(
+                    session, scope
+                )
                 # End the SQLite snapshot while holding the same pooled connection.
                 # A data_version read inside the snapshot still sees its old value.
                 await session.execute(text("ROLLBACK"))
                 changed = await session.scalar(text("PRAGMA data_version")) != version
+                if changed and stamp_before is not None:
+                    stamp_after = await self._read_snapshot_authority_stamp(
+                        session, scope
+                    )
+                    if stamp_after is not None and stamp_after == stamp_before:
+                        changed = False
             elif not read_only:
                 await session.commit()
         if recalled is not None and recalled.is_set():
@@ -911,19 +952,26 @@ class CompanionAuthority:
         persona = event.get_extra("_trace_persona_id")
         if not scope or not persona:
             return
-        native, external = set(), set()
+        # Canonicalize immutable identity strings only inside this domain and
+        # batch. Keep separate mutable dictionaries, exact revision pairs,
+        # duplicate edges, ordering and all other fields in projected payloads.
+        native, external = {}, set()
+        revisions = {}
         for _, _, payload, _ in decoded:
             derived = payload.get("_derivation")
             if not isinstance(derived, dict):
                 continue
             local = derived.get("native")
             if isinstance(local, list):
-                native.update(
-                    item["message_id"]
-                    for item in local
-                    if isinstance(item, dict)
-                    and isinstance(item.get("message_id"), str)
-                )
+                for item in local:
+                    if not isinstance(item, dict):
+                        continue
+                    identifier = item.get("message_id")
+                    revision = item.get("revision")
+                    if isinstance(identifier, str):
+                        item["message_id"] = native.setdefault(identifier, identifier)
+                    if isinstance(revision, str):
+                        item["revision"] = revisions.setdefault(revision, revision)
             refs = derived.get("external")
             if isinstance(refs, list):
                 for item in refs:
@@ -1236,6 +1284,7 @@ class CompanionAuthority:
             )
             scope_for_precheck = self.sources._scope(event)
             prevalidated_native = None
+            native_is_pure = None
             if (
                 checked
                 and native_cache is not None
@@ -1311,6 +1360,7 @@ class CompanionAuthority:
                                 stack.append((pid, prev, False))
                     return pure_memo.get((nid, nrev), False)
 
+                native_is_pure = _is_pure_immutable_native
                 for ref_pair, ref_state in checked.items():
                     if ref_state.get("state") == "available" and _is_pure_immutable_native(
                         ref_pair[0], ref_pair[1]
@@ -1346,8 +1396,14 @@ class CompanionAuthority:
                             prevalidated_native
                             if session.info.get("_delivery_check_epoch", 0)
                             == epoch_before_loop
+                            and self.sources._scope(event) == scope_for_precheck
+                            and self.domain(event) == domain
+                            and native_cache is not None
+                            and self.sources.source_validation_rows(session, "native")
+                            is native_cache
                             else None
                         ),
+                        _native_is_pure=native_is_pure,
                         _call_memo=call_memo,
                     ):
                         if kind in ("diary", "reflection"):
@@ -1414,7 +1470,9 @@ class CompanionAuthority:
         *additional_payloads,
         for_injection=False,
         _prevalidated_native=None,
+        _native_is_pure=None,
         _call_memo=None,
+        _out_checks=None,
     ):
         """Validate private derivations through the original recursive authorities.
 
@@ -1436,6 +1494,13 @@ class CompanionAuthority:
         bind_call_memo = getattr(self.sources, "_bind_call_memo", None)
         own_memo = False
         active_memo = _call_memo
+        native_epoch = session.info.get("_delivery_check_epoch", 0)
+        native_owner = (
+            self.sources.source_validation_rows(session, "native")
+            if _prevalidated_native is not None
+            else None
+        )
+        native_domain = self.domain(event) if native_owner is not None else None
         pending = []
         for root, current_payload in enumerate((payload, *additional_payloads)):
             retained = current_payload.get("_retained_thought")
@@ -1815,6 +1880,15 @@ class CompanionAuthority:
         active_memo, own_memo = memo_cm.__enter__()
         try:
             if native:
+                if (
+                    native_owner is None
+                    or self.sources.source_validation_rows(session, "native")
+                    is not native_owner
+                    or domain != native_domain
+                    or self.domain(event) != native_domain
+                    or session.info.get("_delivery_check_epoch", 0) != native_epoch
+                ):
+                    _prevalidated_native = None
                 to_check = (
                     tuple(ref for ref in native if ref not in _prevalidated_native)
                     if _prevalidated_native is not None
@@ -1844,9 +1918,23 @@ class CompanionAuthority:
                             session, event, to_check, _checks=checks, states_only=True
                         )
                     if any(
-                        value.get("state") != "available" for value in states.values()
+                        states.get(ref, {}).get("state") != "available"
+                        for ref in to_check
                     ):
                         return False
+                    # Extend only the caller's pinned batch. Mixed graphs still
+                    # recheck delivery restrictions and external policies.
+                    if (
+                        _prevalidated_native is not None
+                        and _native_is_pure is not None
+                        and self.sources.source_validation_rows(session, "native")
+                        is native_owner
+                        and self.domain(event) == domain
+                        and session.info.get("_delivery_check_epoch", 0) == native_epoch
+                    ):
+                        _prevalidated_native.update(
+                            ref for ref in to_check if _native_is_pure(*ref)
+                        )
             if timeline_messages:
                 scope = self.sources._scope(event)
                 if scope is None:
@@ -1987,7 +2075,7 @@ class CompanionAuthority:
                     return False
                 if kind == "companion_dossier" and not self.dossier._policy(False)[0]:
                     return False
-            return (
+            authorized = (
                 self.domain(event) == domain
                 and (
                     not needs_references
@@ -1995,6 +2083,9 @@ class CompanionAuthority:
                 )
                 and self.sources._authority_current(event, checks)
             )
+            if authorized and _out_checks is not None and checks:
+                self.sources._append_unique_checks(_out_checks, checks)
+            return authorized
         finally:
             try:
                 if (

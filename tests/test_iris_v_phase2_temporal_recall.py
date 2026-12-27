@@ -276,6 +276,16 @@ async def test_t03_empty_time_window_does_not_leak_other_days_into_answer_eviden
             source_rev=rev_dec12,
             created_at=dec12_pm,
         )
+        from astrbot.core.companion.memory import MemoryService
+
+        calls = []
+        read_temporal = MemoryService._temporal_records
+
+        async def trace_candidates(service, session, *args, **kwargs):
+            calls.append((session, kwargs.get("entry_ids")))
+            return await read_temporal(service, session, *args, **kwargs)
+
+        monkeypatch.setattr(MemoryService, "_temporal_records", trace_candidates)
         res_hit = await r3._run_real_turn(
             db=db,
             ctx=ctx,
@@ -287,6 +297,11 @@ async def test_t03_empty_time_window_does_not_leak_other_days_into_answer_eviden
             prior_contexts=[],
         )
         assert "MEM-DEC12-PM" in res_hit["initial_memory_ids"]
+        assert calls[0][1] is None
+        assert any(
+            session is not calls[0][0] and ids == {"MEM-DEC12-PM"}
+            for session, ids in calls[1:]
+        )
         assert "胡桃木书立" in res_hit["initial_evidence"]
         assert "樱桃木书立" not in res_hit["initial_evidence"]
     finally:

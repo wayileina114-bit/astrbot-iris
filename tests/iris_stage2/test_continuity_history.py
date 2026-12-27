@@ -159,7 +159,22 @@ async def test_original_question_clock_symbols_and_frozen_request_are_stable(cha
         import hashlib
         # Captured by executing the same synthetic persona through 233fb2e.
         assert req.prompt == text and req.system_prompt.startswith(prompt)
-        assert hashlib.sha256(req.system_prompt.encode()).hexdigest()=="496d91ff787d99a752fa6354ed853144d7662c2d725b270e501837138a007db8"
+        # f2354a7 added one presence instruction. Pin both the actual wire
+        # text and the original baseline with exactly that edit undone.
+        assert hashlib.sha256(req.system_prompt.encode()).hexdigest() == (
+            "c1a13a0241f46e25f78981248a152f6c39cff422851a564813c8c8f90f13ee05"
+        )
+        original = req.system_prompt.replace(
+            "next_intent (tentative), and in owner private chat presence_mode "
+            "(solo|with_owner|awaiting_owner: set with_owner or awaiting_owner "
+            "when staying together or waiting for the owner's next step, and "
+            "solo when going solo or wrapping up). ",
+            "next_intent (tentative). ",
+            1,
+        )
+        assert hashlib.sha256(original.encode()).hexdigest() == (
+            "496d91ff787d99a752fa6354ed853144d7662c2d725b270e501837138a007db8"
+        )
         spec=event.get_extra("_companion_last_recall_intent")
         assert spec.active and spec.display_start=="2026-12-14"
 

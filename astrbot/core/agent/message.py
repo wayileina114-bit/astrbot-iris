@@ -1,7 +1,7 @@
 # Inspired by MoonshotAI/kosong, credits to MoonshotAI/kosong authors for the original implementation.
 # License: Apache License 2.0
 
-import copy
+import bisect
 import hashlib
 import json
 import re
@@ -728,6 +728,100 @@ _NO_BINDING_SENTINEL = object()
 _BIND_PREFIX_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
 _BIND_PREFIX_CACHE_MAX = 8
 _BIND_PREFIX_CACHE_LOCK = threading.Lock()
+_BINDING_ALLOWED_KEYS = frozenset(
+    {
+        "version",
+        "scope",
+        "persona_id",
+        "source_refs",
+        "complete",
+        "base",
+        "base_digest",
+        "external_refs",
+    }
+)
+_EXT_REF_KEYS = frozenset(
+    {"scope", "persona_id", "namespace", "source_id", "revision"}
+)
+
+
+def _raw_binding_fingerprint(binding: Any) -> bytes | None:
+    """Return a strict-typed 256-bit digest for a persisted raw binding dict.
+
+    Returns ``None`` on any type or key anomaly so callers fall back to full
+    validation and preserve exact error semantics.
+    """
+    if type(binding) is not dict:
+        return None
+    if not _BINDING_ALLOWED_KEYS.issuperset(binding):
+        return None
+    version = binding.get("version")
+    scope = binding.get("scope")
+    persona_id = binding.get("persona_id")
+    source_refs = binding.get("source_refs")
+    complete = binding.get("complete")
+    if (
+        type(version) is not int
+        or type(scope) is not str
+        or type(persona_id) is not str
+        or type(source_refs) is not list
+        or type(complete) is not bool
+    ):
+        return None
+    has_base = "base" in binding
+    base_val = binding.get("base")
+    if has_base and type(base_val) is not int:
+        return None
+    has_digest = "base_digest" in binding
+    digest_val = binding.get("base_digest")
+    if has_digest and type(digest_val) is not str:
+        return None
+    has_ext = "external_refs" in binding
+    ext_val = binding.get("external_refs")
+    if has_ext and type(ext_val) is not list:
+        return None
+    for ref in source_refs:
+        if (
+            type(ref) is not list
+            or len(ref) != 2
+            or type(ref[0]) is not str
+            or type(ref[1]) is not str
+        ):
+            return None
+    ext_canonical = None
+    if has_ext:
+        ext_canonical = []
+        for eref in ext_val:
+            if type(eref) is not dict or len(eref) != 5 or not _EXT_REF_KEYS.issuperset(eref):
+                return None
+            vals = (
+                eref.get("scope"),
+                eref.get("persona_id"),
+                eref.get("namespace"),
+                eref.get("source_id"),
+                eref.get("revision"),
+            )
+            if any(type(v) is not str for v in vals):
+                return None
+            ext_canonical.append(vals)
+    payload = json.dumps(
+        [
+            version,
+            scope,
+            persona_id,
+            source_refs,
+            complete,
+            base_val if has_base else None,
+            digest_val if has_digest else None,
+            ext_canonical,
+            has_base,
+            has_digest,
+            has_ext,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.blake2b(payload.encode("utf-8"), digest_size=32).digest()
 
 
 def _binding_cache_key(history: list[dict]) -> tuple | None:
@@ -763,6 +857,13 @@ def bind_checkpoint_messages(history: list[dict]) -> list[Message]:
     binding_roles: dict[int, str] = {}
     native_maps: dict[int, dict[str, str]] = {}
     ext_maps: dict[int, dict[tuple[str, str], str]] = {}
+    # Incremental sorted key/json-fragment lists aligned with native_maps/ext_maps
+    # so base_digest verification stays bit-identical to _binding_digest without
+    # re-sorting and re-serializing all ancestors on every message.
+    sorted_n_keys: dict[int, list[tuple[str, str]]] = {}
+    sorted_n_json: dict[int, list[str]] = {}
+    sorted_e_keys: dict[int, list[tuple[str, str, str]]] = {}
+    sorted_e_json: dict[int, list[str]] = {}
     digest_cache: dict[int, str] = {}
     native_pool = {}
     external_pool = {}
@@ -778,6 +879,23 @@ def bind_checkpoint_messages(history: list[dict]) -> list[Message]:
     prefix_matching = cached_prefix is not None
     new_prefix_entries: list[tuple] | None = [] if cache_key is not None else None
 
+    # Count forward base references once so linear chains transfer ancestor maps
+    # in place and release dead ancestor dicts immediately instead of O(N^2) copies.
+    base_ref_counts: dict[int, int] = {}
+    for idx, item in enumerate(history):
+        if isinstance(item, dict) and "_source_binding" in item:
+            raw_b = item["_source_binding"]
+            if type(raw_b) is dict:
+                b_idx = raw_b.get("base")
+                if type(b_idx) is int and 0 <= b_idx < idx:
+                    base_ref_counts[b_idx] = base_ref_counts.get(b_idx, 0) + 1
+
+    def _encode_native_frag(sid: str, rev: str) -> str:
+        return json.dumps([sid, rev], ensure_ascii=False, separators=(",", ":"))
+
+    def _encode_ext_frag(ns: str, sid: str, rev: str) -> str:
+        return json.dumps([ns, sid, rev], ensure_ascii=False, separators=(",", ":"))
+
     def _ensure_ancestor_maps(idx: int, node: HistorySourceBinding):
         nmap = native_maps.get(idx)
         if nmap is not None:
@@ -786,6 +904,12 @@ def bind_checkpoint_messages(history: list[dict]) -> list[Message]:
         emap = {(ref.namespace, ref.source_id): ref.revision for ref in node.external_refs}
         native_maps[idx] = nmap
         ext_maps[idx] = emap
+        n_keys = sorted(nmap.items())
+        sorted_n_keys[idx] = n_keys
+        sorted_n_json[idx] = [_encode_native_frag(sid, rev) for sid, rev in n_keys]
+        e_keys = sorted((ns, sid, rev) for (ns, sid), rev in emap.items())
+        sorted_e_keys[idx] = e_keys
+        sorted_e_json[idx] = [_encode_ext_frag(ns, sid, rev) for ns, sid, rev in e_keys]
         return nmap, emap
 
     def native_pair(raw):
@@ -810,7 +934,7 @@ def bind_checkpoint_messages(history: list[dict]) -> list[Message]:
         is_cp = is_checkpoint_message(item)
         if prefix_matching:
             if index < len(cached_prefix):
-                c_is_cp, c_role, c_raw_b, c_bound = cached_prefix[index]
+                c_is_cp, c_role, c_fp, c_bound = cached_prefix[index]
                 if is_cp:
                     if c_is_cp:
                         checkpoint = _get_checkpoint_data(item)
@@ -823,21 +947,14 @@ def bind_checkpoint_messages(history: list[dict]) -> list[Message]:
                 elif not c_is_cp:
                     role_str = str(item.get("role") or "")
                     has_b = "_source_binding" in item
-                    raw_b = item["_source_binding"] if has_b else _NO_BINDING_SENTINEL
-                    if role_str == c_role and (
-                        (not has_b and c_raw_b is _NO_BINDING_SENTINEL)
-                        or (
-                            has_b
-                            and c_raw_b is not _NO_BINDING_SENTINEL
-                            and type(raw_b) is dict
-                            and type(raw_b.get("version")) is int
-                            and type(raw_b.get("complete")) is bool
-                            and (
-                                "base" not in raw_b or type(raw_b.get("base")) is int
-                            )
-                            and raw_b == c_raw_b
-                        )
-                    ):
+                    matched_binding = False
+                    if role_str == c_role:
+                        if not has_b and c_fp is _NO_BINDING_SENTINEL:
+                            matched_binding = True
+                        elif has_b and c_fp is not _NO_BINDING_SENTINEL:
+                            fp = _raw_binding_fingerprint(item["_source_binding"])
+                            matched_binding = fp is not None and fp == c_fp
+                    if matched_binding:
                         message = Message.model_validate(item)
                         if item.get("_no_save"):
                             message._no_save = True
@@ -916,15 +1033,35 @@ def bind_checkpoint_messages(history: list[dict]) -> list[Message]:
                     raise ValueError("Invalid prior history source binding")
                 expected_digest = digest_cache.get(base_index)
                 if expected_digest is None:
-                    base_nmap, base_emap = ancestor_maps
-                    expected_digest = _binding_digest(
-                        base.scope,
-                        base.persona_id,
-                        base.complete,
-                        base_nmap.items(),
-                        ((ns, sid, rev) for (ns, sid), rev in base_emap.items()),
-                        role=binding_roles.get(base_index, ""),
-                    )
+                    n_frags = sorted_n_json.get(base_index)
+                    e_frags = sorted_e_json.get(base_index)
+                    if n_frags is not None and e_frags is not None:
+                        header = json.dumps(
+                            [
+                                base.scope,
+                                base.persona_id,
+                                bool(base.complete),
+                                str(binding_roles.get(base_index, "") or ""),
+                            ],
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        payload = (
+                            f"{header[:-1]},[{','.join(n_frags)}],[{','.join(e_frags)}]]"
+                        )
+                        expected_digest = hashlib.sha256(
+                            payload.encode("utf-8")
+                        ).hexdigest()[:16]
+                    else:
+                        base_nmap, base_emap = ancestor_maps
+                        expected_digest = _binding_digest(
+                            base.scope,
+                            base.persona_id,
+                            base.complete,
+                            base_nmap.items(),
+                            ((ns, sid, rev) for (ns, sid), rev in base_emap.items()),
+                            role=binding_roles.get(base_index, ""),
+                        )
                     digest_cache[base_index] = expected_digest
                 if base_digest != expected_digest:
                     raise ValueError("Invalid prior history source binding")
@@ -942,22 +1079,74 @@ def bind_checkpoint_messages(history: list[dict]) -> list[Message]:
             )
             bindings[index] = message._source_binding
             binding_roles[index] = role_str
-            if ancestor_maps is not None:
-                cur_nmap = dict(ancestor_maps[0])
-                cur_emap = dict(ancestor_maps[1])
-            else:
-                cur_nmap = {}
-                cur_emap = {}
-            for sid, rev in refs:
-                cur_nmap[sid] = rev
-            for eref in ext_refs:
-                cur_emap[(eref.namespace, eref.source_id)] = eref.revision
-            native_maps[index] = cur_nmap
-            ext_maps[index] = cur_emap
+
+            # Maintain ancestor maps only for nodes that still have future children.
+            need_own_maps = base_ref_counts.get(index, 0) > 0
+            can_transfer_base = False
+            if base_index is not None:
+                rem = base_ref_counts.get(base_index, 0) - 1
+                if rem <= 0:
+                    base_ref_counts.pop(base_index, None)
+                    can_transfer_base = True
+                else:
+                    base_ref_counts[base_index] = rem
+
+            if need_own_maps:
+                if base_index is not None and can_transfer_base:
+                    cur_nmap = native_maps.pop(base_index)
+                    cur_emap = ext_maps.pop(base_index)
+                    cur_nk = sorted_n_keys.pop(base_index)
+                    cur_nj = sorted_n_json.pop(base_index)
+                    cur_ek = sorted_e_keys.pop(base_index)
+                    cur_ej = sorted_e_json.pop(base_index)
+                elif ancestor_maps is not None:
+                    cur_nmap = dict(ancestor_maps[0])
+                    cur_emap = dict(ancestor_maps[1])
+                    cur_nk = list(sorted_n_keys[base_index])
+                    cur_nj = list(sorted_n_json[base_index])
+                    cur_ek = list(sorted_e_keys[base_index])
+                    cur_ej = list(sorted_e_json[base_index])
+                else:
+                    cur_nmap = {}
+                    cur_emap = {}
+                    cur_nk, cur_nj, cur_ek, cur_ej = [], [], [], []
+                for sid, rev in refs:
+                    if sid not in cur_nmap:
+                        cur_nmap[sid] = rev
+                        key_pair = (sid, rev)
+                        pos = bisect.bisect_left(cur_nk, key_pair)
+                        cur_nk.insert(pos, key_pair)
+                        cur_nj.insert(pos, _encode_native_frag(sid, rev))
+                for eref in ext_refs:
+                    ekey = (eref.namespace, eref.source_id)
+                    if ekey not in cur_emap:
+                        cur_emap[ekey] = eref.revision
+                        etriple = (eref.namespace, eref.source_id, eref.revision)
+                        pos = bisect.bisect_left(cur_ek, etriple)
+                        cur_ek.insert(pos, etriple)
+                        cur_ej.insert(pos, _encode_ext_frag(*etriple))
+                native_maps[index] = cur_nmap
+                ext_maps[index] = cur_emap
+                sorted_n_keys[index] = cur_nk
+                sorted_n_json[index] = cur_nj
+                sorted_e_keys[index] = cur_ek
+                sorted_e_json[index] = cur_ej
+            elif base_index is not None and can_transfer_base:
+                native_maps.pop(base_index, None)
+                ext_maps.pop(base_index, None)
+                sorted_n_keys.pop(base_index, None)
+                sorted_n_json.pop(base_index, None)
+                sorted_e_keys.pop(base_index, None)
+                sorted_e_json.pop(base_index, None)
+
             if new_prefix_entries is not None:
-                new_prefix_entries.append(
-                    (False, role_str, copy.deepcopy(binding), message._source_binding)
-                )
+                fp = _raw_binding_fingerprint(binding)
+                if fp is None:
+                    new_prefix_entries = None
+                else:
+                    new_prefix_entries.append(
+                        (False, role_str, fp, message._source_binding)
+                    )
         elif new_prefix_entries is not None:
             new_prefix_entries.append((False, role_str, _NO_BINDING_SENTINEL, None))
         messages.append(message)
@@ -1295,7 +1484,11 @@ def dump_messages_with_checkpoints(
                 full_native = frozenset(refs)
                 full_ext = frozenset(external)
             bucket_key = (binding.scope, binding.persona_id)
-            if len(refs) + len(external) >= 8:
+            near_depth_cliff = (
+                base_index is not None
+                and base_depths[base_index] >= max_base_chain_depth - 1
+            )
+            if len(refs) + len(external) >= 8 or near_depth_cliff:
                 best_saved = (
                     len(binding_full[base_index][0]) + len(binding_full[base_index][1])
                     if base_index is not None
@@ -1313,7 +1506,11 @@ def dump_messages_with_checkpoints(
                     if must_keep_native and not (cand_native < full_native):
                         continue
                     saved = len(cand_native) + len(cand_ext)
-                    if saved > best_saved:
+                    if saved > best_saved or (
+                        saved == best_saved
+                        and best_idx is not None
+                        and base_depths[cand_idx] < base_depths[best_idx]
+                    ):
                         best_saved = saved
                         best_idx = cand_idx
                 if best_idx != base_index:
@@ -1323,6 +1520,23 @@ def dump_messages_with_checkpoints(
                     external = tuple(
                         r for r in binding.external_refs if r not in cand_ext
                     )
+            if (
+                base_index is not None
+                and base_depths[base_index] >= max_base_chain_depth - 1
+                and (full_native or full_ext)
+            ):
+                has_shallow_equivalent = any(
+                    base_depths[idx] < max_base_chain_depth - 1
+                    and binding_full[idx] == (full_native, full_ext)
+                    for idx in recent_bases.get(bucket_key, ())
+                )
+                if not has_shallow_equivalent:
+                    # Emit a periodic full checkpoint anchor (base=None, depth=0)
+                    # instead of pinning later messages to a depth=63 ancestor
+                    # and re-emitting all cumulative refs on every turn.
+                    base_index = None
+                    refs = binding.source_refs
+                    external = binding.external_refs
             message_data["_source_binding"] = {
                 "version": 1,
                 "scope": binding.scope,

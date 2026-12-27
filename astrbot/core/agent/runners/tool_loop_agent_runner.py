@@ -1078,8 +1078,9 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 chat_completion_timing,
             )
 
-            provider_timing.clear()
-            provider_timing["adapter_started"] = adapter_started
+            # Detached transport callbacks must not update a later attempt.
+            nonlocal provider_timing
+            provider_timing = {"adapter_started": adapter_started}
             from astrbot.core.utils.turn_timing import get_turn_timing
 
             carrier = get_turn_timing(runner_event)
@@ -1117,6 +1118,9 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                         )
                         carrier.record_attempt(
                             kind="model",
+                            ttfb_ms=provider_timing.get("ttfb_ms"),
+                            request_sent_ms=provider_timing.get("request_sent_ms"),
+                            first_text_ms=provider_timing.get("first_text_ms"),
                             mode=carrier.mode,
                             attempt_no=attempt_no,
                             duration_ms=(time.monotonic() - adapter_started) * 1000,

@@ -162,8 +162,26 @@ class _LiveEventBus:
     def __init__(self, max_subscribers: int = 16) -> None:
         self._lock = threading.Lock()
         self._max_subscribers = max_subscribers
+        self._revocations: dict[str, str] = {}
         self._revisions: dict[str, int] = {"desk": 0, "mri": 0, "ambient": 0, "life": 0}
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
+
+    def revocation(self, scope: str, *, advance: bool = False) -> str:
+        """Return an opaque invalidation marker, never an access grant.
+
+        Args:
+            scope: Internal digest for this operator, owner set and persona.
+            advance: Rotate after a confirmed withdrawal or archive.
+
+        Returns:
+            A random marker. Evicted scopes get a fresh marker on reconnect.
+        """
+        with self._lock:
+            if advance or scope not in self._revocations:
+                if scope not in self._revocations and len(self._revocations) >= 256:
+                    del self._revocations[next(iter(self._revocations))]
+                self._revocations[scope] = secrets.token_hex(16)
+            return self._revocations[scope]
 
     def snapshot(self) -> dict[str, int]:
         with self._lock:
@@ -4348,6 +4366,9 @@ class DeskMriApiMixin:
                     service.archive_capsule, owner_scope, persona_id, value, now_ts=time.time(),
                 )
                 if status == 200:
+                    _LIVE_BUS.revocation(
+                        _ritual_digest(owner_scope, persona_id), advance=True
+                    )
                     _LIVE_BUS.publish("desk")
                 return json_response(archived, status_code=status, headers=PULSE_HEADERS)
             if action == "open":
@@ -5808,6 +5829,10 @@ class DeskMriApiMixin:
             if item is None and removed_item is None:
                 return json_response({"error": "item not found"}, status_code=404, headers=HUB_HEADERS)
             if action == "dismiss":
+                _LIVE_BUS.revocation(
+                    _ritual_digest(owner_scope, persona_id), advance=True
+                )
+                _LIVE_BUS.publish("desk")
                 target_persona = (removed_item.get("persona_id") if isinstance(removed_item, dict) else None) or persona_id
                 for withdrawn_id in withdrawn_ids:
                     await self._maybe_store("delete_desk_object", withdrawn_id, target_persona)
@@ -5835,7 +5860,8 @@ class DeskMriApiMixin:
                                 )
                         except Exception:
                             pass
-        _LIVE_BUS.publish("desk")
+        if action != "dismiss":
+            _LIVE_BUS.publish("desk")
         return json_response(
             {
                 "ok": True,
@@ -6602,6 +6628,11 @@ class DeskMriApiMixin:
         if denied is not None:
             denied.headers.update(PULSE_HEADERS)
             return denied
+        if request.query.get("watch") == "revocations":
+            scope = _ritual_digest(self._desk_owner_scope(), self._persona_id())
+            return json_response(
+                {"revocation": _LIVE_BUS.revocation(scope)}, headers=PULSE_HEADERS
+            )
         _, telemetry, _ = self._hub_paths()
         revisions = _LIVE_BUS.snapshot()
         revisions["telemetry"] = int(_number(getattr(telemetry, "sequence", 0), 0))
@@ -6612,6 +6643,11 @@ class DeskMriApiMixin:
         if denied is not None:
             denied.headers.update(PULSE_HEADERS)
             return denied
+        scope = (
+            _ritual_digest(self._desk_owner_scope(), self._persona_id())
+            if request.query.get("watch") == "revocations"
+            else None
+        )
         entry = _LIVE_BUS.subscribe()
         if entry is None:
             return json_response({"error": "too many live listeners"}, status_code=429, headers=PULSE_HEADERS)
@@ -6620,6 +6656,24 @@ class DeskMriApiMixin:
 
         async def stream():
             try:
+                if scope is not None:
+                    # A full queue may drop individual events. Always compare
+                    # the current marker, including on reconnect and heartbeat.
+                    previous = None
+                    while True:
+                        current = _LIVE_BUS.revocation(scope)
+                        if current != previous:
+                            previous = current
+                            payload = json.dumps({"revocation": current})
+                            yield f"data: {payload}\n\n"
+                        try:
+                            if (
+                                await asyncio.wait_for(queue.get(), timeout=25.0)
+                                is None
+                            ):
+                                return
+                        except TimeoutError:
+                            yield ": heartbeat\n\n"
                 hello = json.dumps({"topic": "hello", "revisions": _LIVE_BUS.snapshot()}, ensure_ascii=False)
                 yield f"event: hello\ndata: {hello}\n\n"
                 while True:

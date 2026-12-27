@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -50,6 +51,35 @@ if TYPE_CHECKING:
     from astrbot.core.knowledge_base.kb_mgr import KnowledgeBaseManager
 
 CMD_CONFIG_FILE_PATH = os.path.join(get_astrbot_data_path(), "cmd_config.json")
+_BACKUP_BYTES_KEY = "__astrbot_bytes__"
+
+
+def _backup_json_default(value: Any) -> str:
+    """Keep historical string conversion, rejecting unregistered binary fields."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raise ValueError("Unsupported binary field in main database backup")
+    return str(value)
+
+
+def _backup_row(table: str, row: dict) -> dict:
+    """Wrap bytes only where the importer can recover the original column.
+
+    Args:
+        table: Main database table being exported.
+        row: Unmodified Python values for this row.
+
+    Returns:
+        The original row or a shallow copy containing the binary envelope.
+    """
+    if table != "companion_vector_jobs":
+        return row
+    value = row.get("values")
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        encoded = base64.b64encode(bytes(value)).decode("ascii")
+        return {**row, "values": {_BACKUP_BYTES_KEY: encoded}}
+    if value is not None and not isinstance(value, str):
+        raise ValueError("Invalid vector field in main database backup")
+    return row
 
 
 class AstrBotExporter:
@@ -307,7 +337,7 @@ class AstrBotExporter:
         name = "databases/main_db.json"
         checksum = hashlib.sha256()
         encode = json.JSONEncoder(
-            ensure_ascii=False, separators=(",", ":"), default=str
+            ensure_ascii=False, separators=(",", ":"), default=_backup_json_default
         ).encode
         with archive.open(name, "w", force_zip64=True) as member:
 
@@ -324,7 +354,7 @@ class AstrBotExporter:
                 for position, row in enumerate(rows):
                     if position:
                         write(",")
-                    write(encode(row))
+                    write(encode(_backup_row(table, row)))
                 write("]")
             write("}")
         self._checksums[name] = "sha256:" + checksum.hexdigest()
@@ -346,7 +376,7 @@ class AstrBotExporter:
         name = "databases/main_db.json"
         checksum = hashlib.sha256()
         encode = json.JSONEncoder(
-            ensure_ascii=False, separators=(",", ":"), default=str
+            ensure_ascii=False, separators=(",", ":"), default=_backup_json_default
         ).encode
         table_counts: dict[str, int] = {}
         attachments: list[dict] = []
@@ -398,7 +428,8 @@ class AstrBotExporter:
                                 row = self._model_to_dict(record)
                                 if count:
                                     buffer.extend(b",")
-                                buffer.extend(encode(row).encode("utf-8"))
+                                payload = _backup_row(table_name, row)
+                                buffer.extend(encode(payload).encode("utf-8"))
                                 count += 1
                                 if table_name == "attachments":
                                     attachments.append(row)

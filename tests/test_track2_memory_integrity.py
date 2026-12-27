@@ -373,11 +373,19 @@ def test_live_group_issue_marks_actor_payload_for_replay():
                 return_value={"state": "available", "revision": "1"}
             ),
         )
-        issued = await references.issue(
-            event,
-            [{"memory_id": "memory-id", "revision": 2}],
-            kind="reflection",
+        engine, factory = await _replay_database(_source())
+        references.sources.database = SimpleNamespace(get_db=factory)
+        references.sources.share_source_validation_rows = (
+            SourceManager.share_source_validation_rows
         )
+        try:
+            issued = await references.issue(
+                event,
+                [{"memory_id": "memory-id", "revision": 2}],
+                kind="reflection",
+            )
+        finally:
+            await engine.dispose()
         assert len(issued) == 1
         payload = references.sources.observe_external_source.await_args.args[3]
         assert payload["replay_mode"] == "group"
@@ -637,6 +645,12 @@ def test_remember_derivation_does_not_copy_ambient_injection_set():
                 external_refs=(),
             ),
         )
+        # A successful state for a different source must not validate "old".
+        with pytest.raises(ValueError, match="Consumed native source"):
+            await service._consumed_dependencies(None, event, None, "memory-id", None)
+        authority.sources.read_many_in_session.return_value = {
+            _ref("old", 1): {"state": "available"}
+        }
         refs, dependencies = await service._consumed_dependencies(
             None, event, None, "memory-id", None
         )

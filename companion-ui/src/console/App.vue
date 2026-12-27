@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { watchDeskRevocations } from './deskRevocations';
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch, type AsyncComponentLoader } from 'vue';
 import {
   AlertTriangle,
@@ -126,7 +127,10 @@ const initErrorKind = ref<'unauthorized' | 'error'>('error');
 let isDisposed = false;
 const statusData = ref<StatusPayload | null>(null);
 const deskPreviews = new Map<string, string>();
-const deskDrafts = new Map<string, { text: string; link: string; receipt?: string }>();
+const deskDrafts = new Map<string, {
+  text: string; link: string; receipt?: string;
+  reply?: { id: string; version: string; experienceKey?: string };
+}>();
 const deskData = ref<DeskState | null>(null);
 const lifeSnippet = ref<LifeOverview | null>(null);
 const refreshing = ref(false);
@@ -312,6 +316,16 @@ function parseHash() {
 // then hand each promise to the entering view exactly once.
 let generation = 0;
 const scopeGeneration = ref(0);
+let stopRevocations: (() => void) | undefined;
+function startRevocations() {
+  stopRevocations?.();
+  if (!bridge.value || !bridgeReady.value || isDisposed) return;
+  stopRevocations = watchDeskRevocations(bridge.value, () => {
+    document.dispatchEvent(new CustomEvent('iris:source-revoked', {
+      detail: { reason: 'desk_scope_withdrawn' },
+    }));
+  });
+}
 const invalidations = ['iris:auth-changed', 'iris:session-reset', 'iris:source-revoked'];
 function invalidateScope(event: Event) {
   generation += 1;
@@ -319,7 +333,17 @@ function invalidateScope(event: Event) {
   dialStale.value = false;
   lastMood = -Infinity;
   scopeGeneration.value += 1;
-  deskDrafts.clear();
+  const detail = (event as CustomEvent).detail;
+  const reason = detail?.reason;
+  const identifiedWithdrawal = reason === 'source_revoked' &&
+    typeof detail?.itemId === 'string' && detail.itemId.length > 0;
+  if (event.type === 'iris:source-revoked' && (identifiedWithdrawal ||
+      ['desk_item_dismissed', 'capsule_archived', 'desk_scope_withdrawn'].includes(reason))) {
+    // A parent may invalidate any reply. Only plain drafts have no lineage.
+    for (const [key, draft] of deskDrafts) if (draft.reply) deskDrafts.delete(key);
+  } else {
+    deskDrafts.clear();
+  }
   deskPreviews.clear();
   snapshots.clear();
   entering.clear();
@@ -329,8 +353,8 @@ function invalidateScope(event: Event) {
   lifeSnippet.value = null;
   toast.value = null;
   paletteOpen.value = false;
-  const reason = (event as CustomEvent).detail?.reason;
   if (event.type === 'iris:session-reset' || reason === 'bridge_http_401' || reason === 'http_401') {
+    stopRevocations?.();
     bridgeReady.value = false;
     initError.value = '登录状态已失效';
     initErrorKind.value = 'unauthorized';
@@ -346,6 +370,7 @@ function invalidateScope(event: Event) {
     bridgeReady.value = true;
     initError.value = '';
   }
+  if (event.type === 'iris:auth-changed') startRevocations();
   if (bridgeReady.value) void updatePage(false);
 }
 let disposeContext: (() => void) | undefined;
@@ -430,7 +455,24 @@ function navigationBridge(raw: PluginBridge): PluginBridge {
       snapshots.clear();
       const scope = scopeGeneration.value;
       const start = generation;
-      return raw.apiPost<T>(path, body).finally(() => {
+      return raw.apiPost<T>(path, body).then(result => {
+        // The originating view may already be gone. Deliver only within
+        // the original session and only after a confirmed mutation.
+        if (!isDisposed && scope === scopeGeneration.value) {
+          const response = result as Record<string, unknown> | undefined;
+          const dismissed = path === 'page/desk/item_action' && body?.action === 'dismiss' &&
+            response?.ok === true && response.action === 'dismiss';
+          const archived = path === 'page/desk/capsule/archive' &&
+            response?.state === 'archived' && response.capsule_id === body?.capsule_id;
+          if (dismissed || archived) {
+            document.dispatchEvent(new CustomEvent('iris:source-revoked', { detail: {
+              reason: dismissed ? 'desk_item_dismissed' : 'capsule_archived',
+              itemId: dismissed ? body?.id : body?.capsule_id,
+            } }));
+          }
+        }
+        return result;
+      }).finally(() => {
         if (scope !== scopeGeneration.value) return;
         snapshots.clear();
         for (const read of snapshotPaths) entering.delete(readKey(read));
@@ -739,6 +781,7 @@ onMounted(async () => {
       pushHeaderSlot();
     }
     bridgeReady.value = true;
+    startRevocations();
     await updatePage(false);
     if (isDisposed) return;
     pushPresence();
@@ -752,6 +795,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   isDisposed = true;
+  stopRevocations?.();
   generation += 1;
   snapshots.clear();
   entering.clear();

@@ -797,6 +797,7 @@ class TurnTiming:
     merged_inputs: list[dict[str, Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
     sql_ops: dict[str, dict[str, Any]] = field(default_factory=dict)
+    preparation_ms: dict[str, float] = field(default_factory=dict)
     counters: dict[str, int] = field(default_factory=dict)
     lag_samples_ms: list[float] = field(default_factory=list)
 
@@ -1781,6 +1782,8 @@ class TurnTiming:
         tool_loop_step: int | None = None,
         ttft_ms: float | None = None,
         ttfb_ms: float | None = None,
+        request_sent_ms: float | None = None,
+        first_text_ms: float | None = None,
         connect_ms: float | None = None,
         hit_path: str | None = None,
         wait_reason: str | None = None,
@@ -1795,7 +1798,9 @@ class TurnTiming:
                 self.retry_count += 1
             if tool_loop_step is not None:
                 self.tool_loop_steps = max(self.tool_loop_steps, int(tool_loop_step))
-            if kind == "model":
+            if kind == "model" and status == "ok":
+                # Failed headers belong only to that attempt. Keep the first
+                # successful transport separate from later tool continuations.
                 self.record_transport(
                     connect_ms=connect_ms, ttfb_ms=ttfb_ms, ttft_ms=ttft_ms
                 )
@@ -1817,6 +1822,10 @@ class TurnTiming:
                 entry["duration_ms"] = round(max(0.0, float(duration_ms)), 3)
             if ttft_ms is not None:
                 entry["ttft_ms"] = round(max(0.0, float(ttft_ms)), 3)
+            if request_sent_ms is not None:
+                entry["request_sent_ms"] = round(max(0.0, float(request_sent_ms)), 3)
+            if first_text_ms is not None:
+                entry["first_text_ms"] = round(max(0.0, float(first_text_ms)), 3)
             if ttfb_ms is not None:
                 entry["ttfb_ms"] = round(max(0.0, float(ttfb_ms)), 3)
             if connect_ms is not None:
@@ -2058,6 +2067,8 @@ class TurnTiming:
         if self._unknown_tags:
             out["unknown"] = list(self._unknown_tags)
         if include_details or slow or failed:
+            if self.preparation_ms:
+                out["preparation_ms"] = dict(self.preparation_ms)
             if self._history_replay_calls:
                 out["history_replay_calls"] = list(self._history_replay_calls)
             parallel_groups = sorted(
@@ -2182,6 +2193,50 @@ def get_turn_timing(event: Any = None) -> TurnTiming | None:
         return current_turn_timing.get()
     except Exception:
         return None
+
+
+_PREPARATION_PHASES = frozenset(
+    {
+        "followup_source",
+        "followup_ticket",
+        "provider",
+        "collect",
+        "images",
+        "file_extract",
+        "quote",
+        "decorate",
+        "bound_media",
+        "knowledge",
+        "final_images",
+    }
+)
+
+
+@contextmanager
+def measure_preparation(phase: str) -> Iterator[None]:
+    """Measure nested preparation work separately from critical-path spans.
+
+    Args:
+        phase: Static operation name. Never accept event or provider data.
+
+    Yields:
+        Control to the original operation without changing cancellation.
+    """
+    timing = current_turn_timing.get()
+    if timing is None or not timing.enabled or phase not in _PREPARATION_PHASES:
+        yield
+        return
+    started = time.monotonic_ns()
+    try:
+        yield
+    finally:
+        try:
+            elapsed = (time.monotonic_ns() - started) / 1e6
+            timing.preparation_ms[phase] = round(
+                timing.preparation_ms.get(phase, 0.0) + elapsed, 3
+            )
+        except Exception:
+            pass
 
 
 def begin_turn_timing(

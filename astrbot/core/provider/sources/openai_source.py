@@ -110,12 +110,16 @@ def _attach_httpx_timing_hooks(client: Any, *, has_proxy: bool) -> Any:
     resp_hooks = list(hooks.get("response") or ())
 
     async def _on_request(request: httpx.Request) -> None:
-        if chat_completion_timing.get() is None:
+        attempt = chat_completion_timing.get()
+        if attempt is None:
             return
         obs_timing = current_turn_timing.get()
         if obs_timing is None or not obs_timing.enabled:
             return
         try:
+            # HTTP retries within this adapter call supersede earlier headers.
+            attempt.pop("ttfb_ms", None)
+            attempt.pop("request_sent_ms", None)
             obs_timing.record_transport_meta(has_proxy=bool(has_proxy))
             pool_begin_ns = obs_timing.mark_if_absent("t_pool_begin")
             if pool_begin_ns is None:
@@ -189,6 +193,10 @@ def _attach_httpx_timing_hooks(client: Any, *, has_proxy: bool) -> Any:
                     ):
                         state["req_sent_ns"] = now_ns
                         obs_timing.mark_if_absent("t_request_sent", at_ns=now_ns)
+                        if (started := attempt.get("transport_started")) is not None:
+                            attempt["request_sent_ms"] = (
+                                time.monotonic() - started
+                            ) * 1000
                         if state["req_send_begin_perf_ns"] is not None:
                             obs_timing.record_transport_meta(
                                 request_send_ms=(
@@ -214,11 +222,8 @@ def _attach_httpx_timing_hooks(client: Any, *, has_proxy: bool) -> Any:
                                 headers_wait_ms=(perf_ns - state["headers_wait_perf_ns"])
                                 / 1e6
                             )
-                        wire_ns = obs_timing.get_milestone_ns("t_wire")
-                        if wire_ns is not None:
-                            obs_timing.record_transport(
-                                ttfb_ms=(now_ns - wire_ns) / 1e6
-                            )
+                        if (started := attempt.get("transport_started")) is not None:
+                            attempt["ttfb_ms"] = (time.monotonic() - started) * 1000
                 except Exception:
                     pass
                 if callable(existing_trace):
@@ -229,7 +234,8 @@ def _attach_httpx_timing_hooks(client: Any, *, has_proxy: bool) -> Any:
             pass
 
     async def _on_response(response: httpx.Response) -> None:
-        if chat_completion_timing.get() is None:
+        attempt = chat_completion_timing.get()
+        if attempt is None:
             return
         obs_timing = current_turn_timing.get()
         if obs_timing is None or not obs_timing.enabled:
@@ -237,9 +243,8 @@ def _attach_httpx_timing_hooks(client: Any, *, has_proxy: bool) -> Any:
         try:
             now_ns = obs_timing.now_ns()
             obs_timing.mark_if_absent("t_headers", at_ns=now_ns)
-            wire_ns = obs_timing.get_milestone_ns("t_wire")
-            if wire_ns is not None:
-                obs_timing.record_transport(ttfb_ms=(now_ns - wire_ns) / 1e6)
+            if (started := attempt.get("transport_started")) is not None:
+                attempt.setdefault("ttfb_ms", (time.monotonic() - started) * 1000)
             if (
                 obs_timing.get_milestone_ns("t_first_byte") is None
                 and isinstance(response.stream, httpx.AsyncByteStream)
@@ -1426,6 +1431,10 @@ class ProviderOpenAIOfficial(Provider):
                         if has_text_delta and not first_text_recorded:
                             first_text_recorded = True
                             obs_timing.mark_if_absent("t_first_text")
+                            if timing is not None and "transport_started" in timing:
+                                timing["first_text_ms"] = (
+                                    time.monotonic() - timing["transport_started"]
+                                ) * 1000
                     _y = False
                     llm_response.id = chunk.id
                     llm_response.reasoning_content = None

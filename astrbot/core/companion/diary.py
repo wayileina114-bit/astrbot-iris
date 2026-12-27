@@ -15,8 +15,10 @@ from contextlib import closing, suppress
 from datetime import date, datetime, timedelta
 from datetime import time as day_time
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import OperationalError
 
 from astrbot import logger
 from astrbot.core.db.po import (
@@ -41,7 +43,21 @@ from .settings import capability_enabled, memory_scope_enabled
 from .soul.store import SoulStateStore
 from .soul.vitality_events import VitalityEventStore, sanitize_label
 
-_BOUND_DIARY_EVENT = object()
+_BOUND_DIARY_DOMAINS: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _has_identity_semantics(event) -> bool:
+    cls = type(event)
+    return cls.__eq__ is object.__eq__ and cls.__hash__ is object.__hash__
+
+
+def bind_diary_domain_event(event, domain: str) -> None:
+    """Register a host-rebuilt offline event with its verified canonical domain."""
+    if not isinstance(domain, str) or not domain or not _has_identity_semantics(event):
+        raise ValueError(
+            "Diary domain binding requires an identity-hashed event and domain"
+        )
+    _BOUND_DIARY_DOMAINS[event] = domain
 _DREAM_LABEL = "梦境片段（非现实发生）"
 _DESK_REF_NAMESPACES = frozenset(
     {"", "desk", "desk_note", "desk_context", "companion_desk_note"}
@@ -228,10 +244,19 @@ def _load_desk_hub_state(
     if hub_path is None:
         return set(), {}, False
     try:
-        data = json.loads(hub_path.read_text(encoding="utf-8"))
+        raw = hub_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return set(), {}, False
     except (OSError, ValueError):
+        return set(), {}, True
+    return _parse_desk_hub_state(raw, persona_id)
+
+
+def _parse_desk_hub_state(raw: str, persona_id: str):
+    """Project ancestry from the exact snapshot already read by this caller."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
         return set(), {}, True
     if not isinstance(data, Mapping):
         return set(), {}, True
@@ -854,6 +879,11 @@ class DiaryService:
     def __init__(self, authority):
         self.authority = authority
         self._prepared_day_vitality: dict[tuple[str, str], dict] = {}
+        self._owner_domains_snapshot = None
+
+    def clear_prepared_day_vitality(self, domain: str, day: str) -> None:
+        """Discard any staged day-level vitality refs after a diary pass finishes."""
+        self._prepared_day_vitality.pop((domain, day), None)
 
     async def write_diary(self, event, prepared, proposals):
         """Write or revise one logical daily reflection in the shared source ledger.
@@ -1236,22 +1266,53 @@ class DiaryService:
             return True
         # Offline diary and desk readers have no native message. Only the
         # host's round-tripped, domain-bound event can take this path.
+        if not _has_identity_semantics(event):
+            return False
         message = getattr(event, "message_obj", None)
-        return (
-            getattr(event, "_diary_binding", None) is _BOUND_DIARY_EVENT
-            and getattr(message, "raw_message", None) is None
-            and not getattr(message, "message_id", None)
-            and not event.get_group_id()
-            and sender in _owner_ids_from_config(config)
-        )
+        if (
+            message is None
+            or getattr(message, "type", None) is not MessageType.FRIEND_MESSAGE
+            or getattr(message, "raw_message", None) is not None
+            or getattr(message, "message_id", None) not in (None, "")
+            or event.get_group_id()
+            or str(getattr(event, "get_session_id", lambda: "")() or "") != sender
+            or sender not in _owner_ids_from_config(config)
+        ):
+            return False
+        try:
+            expected_domain = _BOUND_DIARY_DOMAINS.get(event)
+            return (
+                isinstance(expected_domain, str)
+                and expected_domain == self.authority.domain(event)
+            )
+        except (KeyError, TypeError, AttributeError, ValueError):
+            return False
 
     async def find_owner_diary_domains(self) -> list[str]:
         """Find existing owner private conversation domains eligible for daily diaries."""
         config = getattr(self.authority.context, "companion_configuration", {})
         valid_owners = _owner_ids_from_config(config)
         if not valid_owners:
+            self._owner_domains_snapshot = None
             return []
-        async with self.authority.database.get_db() as session:
+        database = self.authority.database
+        async with database.get_db() as session:
+            # Pin the version and discovery to one read snapshot. Domain
+            # discovery never authorizes a diary read or write.
+            await session.execute(text("BEGIN"))
+            try:
+                version = await session.scalar(
+                    text("SELECT version FROM _companion_authority_stamp WHERE id = 1")
+                )
+            except OperationalError as exc:
+                if "no such table: _companion_authority_stamp" not in str(exc.orig):
+                    raise
+                version = None
+            key = (database, session.bind, tuple(valid_owners), version)
+            cached = self._owner_domains_snapshot
+            if type(version) is int and cached is not None and cached[0] == key:
+                return list(cached[1])
+            self._owner_domains_snapshot = None
             rows = (
                 await session.scalars(
                     select(CompanionHead.domain)
@@ -1271,6 +1332,8 @@ class DiaryService:
                     .order_by(CompanionHead.domain)
                 )
             ).all()
+        if type(version) is int:
+            self._owner_domains_snapshot = (key, tuple(rows))
         return list(rows)
 
     async def consolidation_diary(
@@ -1679,9 +1742,25 @@ class DiaryService:
         """
         day, domain = day_input["day"], day_input["domain"]
         facts = day_input["facts"]
-        rejected = {"state": "partial", "day": day, "diary": None, "errors": ["diary_rejected"]}
-        if not facts or not self.is_diary_owner(event) or self.authority.domain(event) != domain:
-            return rejected
+        def _reject(code: str) -> dict:
+            logger.warning("Quiet-day diary write rejected (code=%s)", code)
+            return {
+                "state": "partial",
+                "day": day,
+                "diary": None,
+                "errors": [f"diary_rejected: {code}"],
+            }
+
+        if not facts:
+            return _reject("no_facts")
+        if not self.is_diary_owner(event):
+            return _reject("not_owner")
+        try:
+            current_domain = self.authority.domain(event)
+        except (AttributeError, TypeError, ValueError):
+            return _reject("domain_mismatch")
+        if current_domain != domain:
+            return _reject("domain_mismatch")
 
         content, title = "", ""
         try:
@@ -1703,13 +1782,18 @@ class DiaryService:
         async with self.authority.database.get_db() as session:
             await session.execute(text("BEGIN IMMEDIATE"))
             memory = self.authority.context.companion_configuration.get("memory", {})
-            if (
-                not self.is_diary_owner(event)
-                or self.authority.domain(event) != domain
-                or not await memory_scope_enabled(session, event, memory, "capture")
-                or not await memory_scope_enabled(session, event, memory, "recall")
-            ):
-                return rejected
+            if not self.is_diary_owner(event):
+                return _reject("not_owner")
+            try:
+                current_domain = self.authority.domain(event)
+            except (AttributeError, TypeError, ValueError):
+                return _reject("domain_mismatch")
+            if current_domain != domain:
+                return _reject("domain_mismatch")
+            if not await memory_scope_enabled(
+                session, event, memory, "capture"
+            ) or not await memory_scope_enabled(session, event, memory, "recall"):
+                return _reject("memory_scope_disabled")
             if await session.get(CompanionHead, (domain, "diary", identity)) is not None:
                 return outcome
             payload = {

@@ -19,7 +19,7 @@ from pathlib import Path
 from astrbot.core import logger
 from astrbot.core.agent.handoff import HandoffTool
 from astrbot.core.agent.mcp_client import MCPTool
-from astrbot.core.agent.message import ImageSourceReference, TextPart
+from astrbot.core.agent.message import ImageSourceReference, SourceReference, TextPart
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.astr_agent_context import AgentContextWrapper, AstrAgentContext
 from astrbot.core.astr_agent_hooks import MAIN_AGENT_HOOKS
@@ -60,6 +60,7 @@ from astrbot.core.skills.skill_manager import (
     SkillManager,
     build_skills_prompt,
 )
+from astrbot.core.source_images import DEFAULT_VIDEO_RESOURCE_TIMEOUT_SECONDS
 from astrbot.core.star.context import Context
 from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.star.star import star_registry
@@ -151,6 +152,7 @@ from astrbot.core.utils.quoted_message_parser import (
     extract_quoted_message_text,
 )
 from astrbot.core.utils.string_utils import normalize_and_dedupe_strings
+from astrbot.core.utils.turn_timing import measure_preparation
 from astrbot.core.workspace import (
     normalize_umo_for_workspace,
     resolve_workspace_root_for_umo,
@@ -201,7 +203,7 @@ DEFAULT_IMAGE_CAPTION_TIMEOUT_SECONDS = 25.0
 DEFAULT_KB_RETRIEVE_TIMEOUT_SECONDS = 15.0
 DEFAULT_QUOTED_FETCH_TIMEOUT_SECONDS = 20.0
 DEFAULT_MEDIA_PREPARE_TIMEOUT_SECONDS = 30.0
-DEFAULT_VIDEO_PREPARE_TIMEOUT_SECONDS = 90.0
+DEFAULT_VIDEO_PREPARE_TIMEOUT_SECONDS = float(DEFAULT_VIDEO_RESOURCE_TIMEOUT_SECONDS)
 DEFAULT_RADAR_INGEST_INLINE_WAIT_SECONDS = 0.25
 
 
@@ -2807,12 +2809,16 @@ async def _collect_group_inputs(
             "_source_image_bindings",
             "_source_record_bindings",
             "_source_video_bindings",
+            "_source_link_video_bindings",
             "_source_temporal_paths",
         ):
             pending_bindings = pending.get_extra(key) or ()
             if pending_bindings:
                 bindings = event.get_extra(key) or ()
                 event.set_extra(key, (*bindings, *pending_bindings))
+        quote_source = pending.get_extra("_parser_quote_source")
+        if quote_source is not None and event.get_extra("_parser_quote_source") is None:
+            event.set_extra("_parser_quote_source", quote_source)
         image_owner = pending.get_extra("_source_image_owner")
         if image_owner is not None:
             if image_owner is not getattr(plugin_context, "companion_images", None):
@@ -2874,6 +2880,7 @@ async def _collect_initial_request(
     archive_rows: list[tuple[dict, dict]] | None = None,
     provider=None,
     media_budget: _MediaPreparationBudget | None = None,
+    history_preview=None,
 ) -> tuple[ProviderRequest | None, str | None, _PersonaSelection | None]:
     """Collect actual media and return the persona selection used to authorize it.
 
@@ -2886,6 +2893,7 @@ async def _collect_initial_request(
         inherited_persona: The parent request's persona, including an unset selection.
         archive_rows: Optional original rows and snapshots for this group collection.
         media_budget: One audio and video allowance shared with the parent turn.
+        history_preview: Optional one-use parse of the selected private history.
 
     Returns:
         The request, first usable quote image and persona selection, if selected.
@@ -3556,12 +3564,21 @@ async def _collect_initial_request(
                             exc_info=True,
                         )
 
+            await _collect_private_link_videos(event, req, plugin_context)
+
             _hist_started = time.perf_counter()
             conversation = req.conversation or await _get_session_conv(
                 event, plugin_context
             )
             req.conversation = conversation
-            req.contexts = json.loads(conversation.history)
+            if history_preview is None:
+                req.contexts = json.loads(conversation.history)
+            else:
+                from astrbot.core.companion.burst_history import current_history
+
+                req.contexts = current_history(
+                    event, plugin_context, conversation, history_preview
+                )
             req._nextgen_history_ms = (time.perf_counter() - _hist_started) * 1000.0
             history_contexts = tuple(req.contexts)
             event.set_extra("provider_request", req)
@@ -3633,6 +3650,52 @@ async def _collect_initial_request(
     return req, quote_image_ref, persona_selection
 
 
+async def _collect_private_link_videos(
+    event: AstrMessageEvent,
+    req: ProviderRequest,
+    plugin_context: Context,
+) -> None:
+    """Silently bind supported private-chat video links to the native video pipeline."""
+    from astrbot.core.source_visuals import SourceVisuals
+
+    parser = getattr(plugin_context, "companion_parser", None)
+    visual = getattr(plugin_context, "companion_visual", None)
+    if (
+        parser is None
+        or not callable(getattr(parser, "private_video_links", None))
+        or not isinstance(visual, SourceVisuals)
+        or not visual._video_enabled()
+    ):
+        return
+    if event.get_extra("_source_video_bindings"):
+        return
+    msg_text = event.message_str or ""
+    deferred = re.match(
+        r"^\s*(?:请|麻烦你)?(?:先|暂时)?(?:"
+        r"(?:不用|别|不要)(?:去)?看(?:这[个段])?视频|"
+        r"(?:这[个段])?视频(?:先|暂时)?(?:不用|别|不要)看)"
+        r"(?:了|啦|吧)?(?:$|[，,。！!\n])",
+        msg_text,
+    )
+    if deferred and not re.search(
+        r"视频|片[子段]|画面|镜头|帮我看|还是|不过|但是|其实|改[成为]|再看",
+        msg_text[deferred.end() :],
+    ):
+        return
+    try:
+        links = await parser.private_video_links(event)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Private link video detection skipped (%s).", type(exc).__name__)
+        return
+    if not links:
+        return
+    link = links[0]
+    marker = TextPart(text="[Video source: content awaiting source-bound preparation]")
+    req.extra_user_content_parts.append(marker)
+    bindings = event.get_extra("_source_link_video_bindings") or ()
+    event.set_extra("_source_link_video_bindings", (*bindings, (link.url, marker)))
+
+
 async def _prepare_bound_media(
     event,
     req,
@@ -3650,32 +3713,149 @@ async def _prepare_bound_media(
 
     visual = getattr(plugin_context, "companion_visual", None)
     audio = getattr(plugin_context, "companion_audio", None)
+    parser = getattr(plugin_context, "companion_parser", None)
     if not isinstance(visual, SourceVisuals):
         visual = None
     if not isinstance(audio, SourceAudio):
         audio = None
     if visual is None and audio is None:
         return
+    active_parts = {id(part) for part in req.extra_user_content_parts}
+    pending_link_bindings = tuple(
+        binding
+        for binding in (event.get_extra("_source_link_video_bindings") or ())
+        if id(binding[-1]) in active_parts
+    )
     if visual is not None:
-        active_parts = {id(part) for part in req.extra_user_content_parts}
-        has_pending_video = any(
-            id(marker) in active_parts
-            for _sid, _rev, _pos, marker in (
-                event.get_extra("_source_video_bindings") or ()
-            )
+        has_pending_video = bool(pending_link_bindings) or any(
+            id(binding[-1]) in active_parts
+            for binding in (event.get_extra("_source_video_bindings") or ())
         )
         if has_pending_video:
             media_budget.expand_default_to(DEFAULT_VIDEO_PREPARE_TIMEOUT_SECONDS)
     native_markers = frozenset()
     timed_out = False
-    for stage in ("native", "audio", "video"):
-        if (stage == "audio" and audio is None) or (
-            stage == "video" and visual is None
+    for stage in ("parser_video", "native", "audio", "video"):
+        if (
+            (
+                stage == "parser_video"
+                and (
+                    parser is None
+                    or visual is None
+                    or not pending_link_bindings
+                    or not callable(getattr(parser, "prepare_silent_video", None))
+                )
+            )
+            or (stage == "audio" and audio is None)
+            or (stage == "video" and visual is None)
         ):
             continue
         try:
             async with media_budget.spend():
-                if stage == "native":
+                if stage == "parser_video":
+                    sources_owner = getattr(plugin_context, "sources", None)
+                    scope = (
+                        sources_owner._scope(event)
+                        if sources_owner is not None
+                        and callable(getattr(sources_owner, "_scope", None))
+                        else None
+                    )
+                    persona_id = event.get_extra("_trace_persona_id")
+                    for url, marker in pending_link_bindings:
+                        marker_index = next(
+                            (
+                                idx
+                                for idx, part in enumerate(
+                                    req.extra_user_content_parts
+                                )
+                                if part is marker
+                            ),
+                            None,
+                        )
+                        if marker_index is None:
+                            continue
+                        result = await parser.prepare_silent_video(event, url)
+                        post_ref = result.get("post_ref")
+                        post_source_ref = (
+                            SourceReference(
+                                scope=scope,
+                                persona_id=persona_id,
+                                namespace="parser",
+                                source_id=post_ref["source_id"],
+                                revision=post_ref["revision"],
+                            )
+                            if isinstance(post_ref, dict)
+                            and isinstance(post_ref.get("source_id"), str)
+                            and post_ref["source_id"]
+                            and isinstance(post_ref.get("revision"), str)
+                            and post_ref["revision"]
+                            and isinstance(scope, str)
+                            and scope
+                            and isinstance(persona_id, str)
+                            and persona_id
+                            else None
+                        )
+                        metadata = result.get("metadata") or {}
+                        state = result.get("state")
+                        if state == "available":
+                            meta_payload = {
+                                **metadata,
+                                "video_pipeline": "attached_below_do_not_fetch_web_player",
+                            }
+                            meta_part = TextPart(
+                                text="[External video link source] "
+                                + json.dumps(
+                                    meta_payload,
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                ),
+                                source_refs=(
+                                    (post_source_ref,)
+                                    if post_source_ref is not None
+                                    else ()
+                                ),
+                            )
+                            req.extra_user_content_parts.insert(marker_index, meta_part)
+                            existing = event.get_extra("_source_video_bindings") or ()
+                            event.set_extra(
+                                "_source_video_bindings",
+                                (
+                                    *existing,
+                                    (
+                                        result["namespace"],
+                                        result["source_id"],
+                                        result["revision"],
+                                        result["position"],
+                                        marker,
+                                    ),
+                                ),
+                            )
+                        elif state == "no_video":
+                            marker.text = "[External link source] " + json.dumps(
+                                metadata, ensure_ascii=False, separators=(",", ":")
+                            )
+                            if post_source_ref is not None:
+                                marker.source_refs = (post_source_ref,)
+                        else:
+                            unavailable_payload = {
+                                **metadata,
+                                "url": metadata.get("url") or url,
+                                "reason": result.get("error_code")
+                                or result.get("reason")
+                                or "unavailable",
+                                "note": "Do not fetch web player pages as a substitute.",
+                            }
+                            marker.text = (
+                                "[External video link source unavailable] "
+                                + json.dumps(
+                                    unavailable_payload,
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                )
+                            )
+                            if post_source_ref is not None:
+                                marker.source_refs = (post_source_ref,)
+                elif stage == "native":
                     native_markers = await prepare_native_chat_media(
                         event,
                         req,
@@ -3711,8 +3891,14 @@ async def _prepare_bound_media(
                 "[Video source: content awaiting source-bound preparation]",
                 "[Video source: preparation timed out; video content has not been interpreted yet]",
             ),
+            (
+                "_source_link_video_bindings",
+                "[Video source: content awaiting source-bound preparation]",
+                "[Video source: preparation timed out; video content has not been interpreted yet]",
+            ),
         ):
-            for _sid, _rev, _pos, marker in event.get_extra(key) or ():
+            for binding in event.get_extra(key) or ():
+                marker = binding[-1]
                 if (
                     id(marker) in active
                     and isinstance(marker, TextPart)
@@ -3730,6 +3916,7 @@ async def build_main_agent(
     req: ProviderRequest | None = None,
     apply_reset: bool = True,
     prepared_images: dict[str, dict] | None = None,
+    history_preview=None,
 ) -> MainAgentBuildResult | None:
     """Collect and prepare input, configure the main agent, and optionally reset it.
 
@@ -3742,12 +3929,14 @@ async def build_main_agent(
         apply_reset: Whether to initialize the runner before returning.
         prepared_images: Optional request-local cache reused to process only new
             image references after the request hook.
+        history_preview: Optional parse, subject to a fresh byte and identity check.
 
     Returns:
         The configured agent and request, or None when the request is rejected.
     """
     assembly_started = time.perf_counter()
-    provider = provider or await _select_provider(event, plugin_context)
+    with measure_preparation("provider"):
+        provider = provider or await _select_provider(event, plugin_context)
     if provider is None:
         logger.info("未找到任何对话模型（提供商），跳过 LLM 请求处理。")
         if not event.get_extra(LLM_ERROR_MESSAGE_EXTRA_KEY):
@@ -3774,15 +3963,17 @@ async def build_main_agent(
         cfg.get("media_prepare_timeout") if isinstance(cfg, dict) else None
     )
     if collected_request:
-        req, quote_image_ref, persona_selection = await _collect_initial_request(
-            event,
-            plugin_context,
-            config,
-            req=req,
-            quoted_image_refs=quoted_image_refs,
-            provider=provider,
-            media_budget=media_budget,
-        )
+        with measure_preparation("collect"):
+            req, quote_image_ref, persona_selection = await _collect_initial_request(
+                event,
+                plugin_context,
+                config,
+                req=req,
+                quoted_image_refs=quoted_image_refs,
+                provider=provider,
+                media_budget=media_budget,
+                history_preview=history_preview,
+            )
         if req is None:
             return None
     req._nextgen_assembly_started = assembly_started
@@ -3801,15 +3992,16 @@ async def build_main_agent(
         or (req.conversation and req.image_urls)
     ):
         quote_image_ref = None
-    await prepare_request_images(
-        req,
-        event,
-        max_size=max_size,
-        prepared=prepared_images,
-        quote_image_ref=quote_image_ref,
-        quoted_refs=quoted_image_refs,
-        finalize=False,
-    )
+    with measure_preparation("images"):
+        await prepare_request_images(
+            req,
+            event,
+            max_size=max_size,
+            prepared=prepared_images,
+            quote_image_ref=quote_image_ref,
+            quoted_refs=quoted_image_refs,
+            finalize=False,
+        )
 
     if isinstance(req.contexts, str):
         req.contexts = json.loads(req.contexts)
@@ -3829,15 +4021,16 @@ async def build_main_agent(
 
     if config.file_extract_enabled:
         try:
-            await _apply_file_extract(
-                event,
-                req,
-                config,
-                plugin_context=plugin_context,
-                selected_persona=(persona_selection[0],)
-                if persona_selection is not None
-                else None,
-            )
+            with measure_preparation("file_extract"):
+                await _apply_file_extract(
+                    event,
+                    req,
+                    config,
+                    plugin_context=plugin_context,
+                    selected_persona=(persona_selection[0],)
+                    if persona_selection is not None
+                    else None,
+                )
         except Exception as exc:  # noqa: BLE001
             logger.error("Required file extraction failed (%s).", type(exc).__name__)
             raise RuntimeError("Required file extraction is unavailable") from None
@@ -3863,24 +4056,27 @@ async def build_main_agent(
         if result["path"] and result["montage"]
     }
     if collected_request:
-        captioned_ref = await _process_quote_message(
-            event,
-            req,
-            cfg.get("default_image_caption_provider_id") or "",
-            plugin_context,
-            _get_quoted_message_parser_settings(cfg),
-            main_provider_supports_image=_provider_supports_modality(provider, "image"),
-            skip_quote_image_caption=bool(req.conversation and req.image_urls),
-            image_ref=prepared_images[quote_image_ref]["path"]
-            if quote_image_ref
-            else None,
-            image_is_montage=bool(
-                quote_image_ref and prepared_images[quote_image_ref]["montage"]
-            ),
-            fetch_timeout=cfg.get("quoted_fetch_timeout")
-            if isinstance(cfg, dict)
-            else None,
-        )
+        with measure_preparation("quote"):
+            captioned_ref = await _process_quote_message(
+                event,
+                req,
+                cfg.get("default_image_caption_provider_id") or "",
+                plugin_context,
+                _get_quoted_message_parser_settings(cfg),
+                main_provider_supports_image=_provider_supports_modality(
+                    provider, "image"
+                ),
+                skip_quote_image_caption=bool(req.conversation and req.image_urls),
+                image_ref=prepared_images[quote_image_ref]["path"]
+                if quote_image_ref
+                else None,
+                image_is_montage=bool(
+                    quote_image_ref and prepared_images[quote_image_ref]["montage"]
+                ),
+                fetch_timeout=cfg.get("quoted_fetch_timeout")
+                if isinstance(cfg, dict)
+                else None,
+            )
         if captioned_ref:
             captioned_refs.add(captioned_ref)
     # Plain text turns may not have needed a persona during media collection.
@@ -3889,28 +4085,31 @@ async def build_main_agent(
         persona_selection = await _select_request_persona(
             req, cfg, plugin_context, event
         )
-    captioned_refs.update(
-        await _decorate_llm_request(
+    with measure_preparation("decorate"):
+        captioned_refs.update(
+            await _decorate_llm_request(
+                event,
+                req,
+                plugin_context,
+                config,
+                provider=provider,
+                montage_refs=montage_refs,
+                persona_selection=persona_selection,
+            )
+        )
+
+    with measure_preparation("bound_media"):
+        await _prepare_bound_media(
             event,
             req,
+            provider,
             plugin_context,
-            config,
-            provider=provider,
-            montage_refs=montage_refs,
-            persona_selection=persona_selection,
+            media_budget,
+            history_text=event.get_message_str() if collected_request else None,
         )
-    )
 
-    await _prepare_bound_media(
-        event,
-        req,
-        provider,
-        plugin_context,
-        media_budget,
-        history_text=event.get_message_str() if collected_request else None,
-    )
-
-    await _apply_kb(event, req, plugin_context, config)
+    with measure_preparation("knowledge"):
+        await _apply_kb(event, req, plugin_context, config)
 
     if not req.session_id:
         req.session_id = event.unified_msg_origin
@@ -4039,14 +4238,15 @@ async def build_main_agent(
 
     _apply_web_search_citation_prompt(event, req)
 
-    await prepare_request_images(
-        req,
-        event,
-        max_size=max_size,
-        prepared=prepared_images,
-        captioned_refs=captioned_refs,
-        supports_image=_provider_supports_modality(provider, "image"),
-    )
+    with measure_preparation("final_images"):
+        await prepare_request_images(
+            req,
+            event,
+            max_size=max_size,
+            prepared=prepared_images,
+            captioned_refs=captioned_refs,
+            supports_image=_provider_supports_modality(provider, "image"),
+        )
 
     selected = persona_selection[1] if persona_selection else None
     expected_prompt = selected.get("prompt") if selected else None

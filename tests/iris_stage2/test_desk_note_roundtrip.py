@@ -91,22 +91,30 @@ async def test_browser_retries_the_same_note_then_links_a_new_one(
     await host.expose_function("handleDeskWrite", drop)
     await host.evaluate("() => {writeProbe = 'page/desk/drop'}")
     frame = await open_console(host, "shared-desk", {"page/desk/state": state})
-    quote = frame.locator(".desk-selection-cite")
+    assert await frame.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    quote = frame.locator(f'[data-item-id="{root_id}"] .dk-reply-chip')
     await quote.click()
-    field = frame.get_by_role("textbox", name="桌上便签")
+    field = frame.get_by_role("textbox", name="留给猫猫的话")
+    await field.wait_for()
     assert await field.evaluate("el => document.activeElement === el")
+    assert await frame.locator(".dk-side-backdrop").is_visible()
     cancel = frame.get_by_role("button", name="取消引用")
     await cancel.click()
-    assert not await frame.locator(".desk-reference").is_visible()
+    assert await cancel.count() == 0
+    # Close the stationery drawer and backdrop before re-selecting the card at 360/960px.
+    await frame.locator("#dk-stationery-drawer").get_by_role("button", name="收起信笺夹").click()
+    await frame.locator("#dk-stationery-drawer").wait_for(state="detached")
+    await frame.locator(".dk-side-backdrop").wait_for(state="detached")
     await quote.click()
+    await field.wait_for()
     text = "还是第二张好，柔和一些"
     await field.fill(text)
-    submit = frame.get_by_role("button", name="留下便签", exact=True)
+    submit = frame.get_by_role("button", name="放到书桌", exact=True)
     await submit.click()
-    await frame.locator(".drop-status").filter(has_text="重试").wait_for()
+    await frame.locator(".nso-toast").filter(has_text="重试").wait_for()
     assert await field.input_value() == text
     await submit.click()
-    await frame.wait_for_function("!document.querySelector('.desk-note-input').value")
+    await frame.wait_for_function("!document.querySelector('.dk-stationery-input').value")
     assert len(requests) == 2 and requests[0] == requests[1]
     assert requests[0]["client_receipt_id"]
     assert requests[0]["experience_key"] == "flower"
@@ -142,13 +150,24 @@ async def test_browser_retries_the_same_note_then_links_a_new_one(
     await asyncio.wait_for(received.wait(), timeout=6)
     await field.fill("这段是另一个草稿")
     release.set()
-    await frame.locator(".drop-status").filter(has_text="已放到").wait_for()
+    await frame.locator(".nso-toast").filter(has_text="已放到").wait_for()
     assert await field.input_value() == "这段是另一个草稿"
     assert len(responses) == 3 and responses[2][0] == 201
     assert requests[2]["client_receipt_id"] != requests[0]["client_receipt_id"]
     assert "source_refs" not in requests[2]
+    assert "experience_key" not in requests[2]
+    assert await frame.evaluate("document.documentElement.scrollWidth <= innerWidth")
     second_id = responses[2][1]["item"]["id"]
     assert second_id != original["item"]["id"]
+    # Verify non-owner / unauthenticated access is rejected by the desk guard.
+    denied_state, denied_body = await call_real_page(
+        c.page.page_desk_state, username=None
+    )
+    assert denied_state == 401 and denied_body["state"] == "unauthenticated"
+    denied_drop, _ = await call_real_page(
+        c.page.page_desk_drop, body={"kind": "note", "text": "nope"}, username=None
+    )
+    assert denied_drop == 401
     code, _ = await call_real_page(
         c.page.page_desk_item_action, body={"id": root_id, "action": "dismiss"}
     )

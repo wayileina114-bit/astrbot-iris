@@ -207,6 +207,7 @@ class MemoryReferences:
         if len(references) < 2 or not self.current(event):
             return
         ext_rows = self.sources.source_validation_rows(session, "external")
+        ext_decoded = self.sources.source_validation_rows(session, "external_decoded")
         mem_cache = self.sources.source_validation_rows(session, "memory")
         replay_cache = self.sources.source_validation_rows(session, "replay_memory_heads")
         if ext_rows is None or mem_cache is None:
@@ -220,10 +221,18 @@ class MemoryReferences:
             row = ext_rows.get((scope, ref.namespace, ref.source_id))
             if row is None or row[0] != ref.revision:
                 continue
-            try:
-                payload = json.loads(row[1])
-            except (ValueError, TypeError):
-                continue
+            payload = None
+            if ext_decoded is not None:
+                parsed_ext = ext_decoded.get(
+                    (scope, ref.namespace, ref.source_id, ref.revision)
+                )
+                if parsed_ext is not None:
+                    payload = parsed_ext[0]
+            if payload is None:
+                try:
+                    payload = json.loads(row[1])
+                except (ValueError, TypeError):
+                    continue
             if not isinstance(payload, dict) or payload.get("source_kind") != "memory_interpretation":
                 continue
             if payload.get("memory_kind") == CONTINUITY_KIND:
@@ -340,38 +349,41 @@ class MemoryReferences:
                         continue
                     if kind == "core_memory" and parsed_payload.get("target_id") != target_tail:
                         continue
-                    projected_payload = json.dumps(
-                        {
-                            "_derivation": parsed_payload.get("_derivation"),
-                            "_legacy_import": self._sqlite_json_type(
-                                parsed_payload, "_legacy_import"
-                            ),
-                            "valid_from": parsed_payload.get("valid_from"),
-                            "valid_to": parsed_payload.get("valid_to"),
-                            "message_id": parsed_payload.get("message_id"),
-                            "timeline_message_id": parsed_payload.get(
-                                "timeline_message_id"
-                            ),
-                        },
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
+                    projected_payload = {
+                        "_derivation": parsed_payload.get("_derivation"),
+                        "_legacy_import": self._sqlite_json_type(
+                            parsed_payload, "_legacy_import"
+                        ),
+                        "valid_from": parsed_payload.get("valid_from"),
+                        "valid_to": parsed_payload.get("valid_to"),
+                        "message_id": parsed_payload.get("message_id"),
+                        "timeline_message_id": parsed_payload.get(
+                            "timeline_message_id"
+                        ),
+                    }
+                    parsed_origins = ()
+                    try:
+                        raw_origins = json.loads(encoded_refs)
+                        if isinstance(raw_origins, list):
+                            origin_pairs = []
+                            for origin in raw_origins:
+                                if (
+                                    isinstance(origin, dict)
+                                    and isinstance(origin.get("message_id"), str)
+                                    and isinstance(origin.get("revision"), str)
+                                ):
+                                    pair = (origin["message_id"], origin["revision"])
+                                    origin_pairs.append(pair)
+                                    all_origins.append(pair)
+                            parsed_origins = tuple(origin_pairs)
+                    except (ValueError, TypeError):
+                        parsed_origins = encoded_refs
                     mem_cache[(*prefix, entry_id)] = (
                         entry_id,
                         revision,
-                        encoded_refs,
+                        parsed_origins,
                         projected_payload,
                     )
-                    try:
-                        for origin in json.loads(encoded_refs):
-                            if (
-                                isinstance(origin, dict)
-                                and isinstance(origin.get("message_id"), str)
-                                and isinstance(origin.get("revision"), str)
-                            ):
-                                all_origins.append((origin["message_id"], origin["revision"]))
-                    except (ValueError, TypeError):
-                        pass
         # Prefetch bytes only. Each actual use still walks its own dependencies.
         native_ids.update(identity for identity, _ in all_origins)
         await self.sources.prime_native_rows(session, scope, native_ids)
@@ -534,9 +546,15 @@ class MemoryReferences:
                     source_pairs.append((sid, srev))
                 if not source_pairs:
                     return False
-                checked = await self.sources.read_many_in_session(
-                    session, event, tuple(dict.fromkeys(source_pairs))
-                )
+                unique_source_pairs = tuple(dict.fromkeys(source_pairs))
+                try:
+                    checked = await self.sources.read_many_in_session(
+                        session, event, unique_source_pairs, _copy_payload=False
+                    )
+                except TypeError:
+                    checked = await self.sources.read_many_in_session(
+                        session, event, unique_source_pairs
+                    )
                 self_id = str(event.get_self_id() or "")
                 persona = event.get_extra("_trace_persona_id")
                 origin_pairs = []
@@ -723,13 +741,14 @@ class MemoryReferences:
                 (identity, revision) for identity, revision, _refs, _derived in rows
             } != set(pairs):
                 return False
-            origins = tuple(
-                dict.fromkeys(
-                    (ref["message_id"], ref["revision"])
-                    for _identity, _revision, encoded, _derived in rows
-                    for ref in json.loads(encoded)
-                )
-            )
+            origins_list = []
+            for _identity, _revision, encoded, _derived in rows:
+                if isinstance(encoded, tuple):
+                    origins_list.extend(encoded)
+                else:
+                    for ref in json.loads(encoded):
+                        origins_list.append((ref["message_id"], ref["revision"]))
+            origins = tuple(dict.fromkeys(origins_list))
             states = await self.sources.read_many_in_session(
                 session,
                 event,
@@ -758,9 +777,13 @@ class MemoryReferences:
             ):
                 return False
             timeline_messages = set()
-            derived_memories = []
-            for _identity, _revision, _encoded, encoded_payload in rows:
-                memory = json.loads(encoded_payload)
+            derived_items = []
+            for identity, revision, _encoded, encoded_payload in rows:
+                memory = (
+                    encoded_payload
+                    if isinstance(encoded_payload, dict)
+                    else json.loads(encoded_payload)
+                )
                 if not self.authority._legacy_memory_available(memory):
                     return False
                 if kind in {"retained_timeline", "retained_relationship"}:
@@ -769,14 +792,82 @@ class MemoryReferences:
                         if isinstance(msg_id, str) and msg_id:
                             timeline_messages.add(msg_id)
                 if memory.get("_derivation") is not None:
-                    derived_memories.append(memory)
-            if (
-                derived_memories
-                and not await self.authority._interpretation_dependencies_available(
-                    session, event, *derived_memories
+                    derived_items.append((identity, revision, memory))
+            if derived_items:
+                deriv_memo = self.sources.source_validation_rows(
+                    session, "verified_memory_derivations"
                 )
-            ):
-                return False
+                preval_cache = self.sources.source_validation_rows(
+                    session, "prevalidated_deriv_native"
+                )
+                delivery_epoch = session.info.get("_delivery_check_epoch", 0)
+                scope_now = self.sources._scope(event)
+                persona_now = event.get_extra("_trace_persona_id")
+                ctx_key = (
+                    payload["memory_domain"],
+                    scope_now,
+                    persona_now,
+                    bool(event.get_extra("_companion_history_replay")),
+                    bool(event.get_extra("_companion_group_replay")),
+                    not bool(event.get_group_id()),
+                )
+                unchecked_derived = []
+                if deriv_memo is not None:
+                    for identity, revision, memory in derived_items:
+                        cached_deriv = deriv_memo.get(
+                            (ctx_key, kind, identity, revision)
+                        )
+                        if cached_deriv is not None and cached_deriv[0] == delivery_epoch:
+                            if cached_deriv[1] and not self.sources._authority_current(
+                                event, cached_deriv[1]
+                            ):
+                                return False
+                            continue
+                        unchecked_derived.append((identity, revision, memory))
+                else:
+                    unchecked_derived = derived_items
+                if unchecked_derived:
+                    from astrbot.core.source_manager import _UniqueChecksList
+
+                    out_checks = _UniqueChecksList()
+                    preval_set = None
+                    if preval_cache is not None:
+                        p_entry = preval_cache.get(ctx_key)
+                        if p_entry is None or p_entry[0] != delivery_epoch:
+                            p_entry = (delivery_epoch, set())
+                            preval_cache[ctx_key] = p_entry
+                        preval_set = p_entry[1]
+                    try:
+                        deriv_ok = await self.authority._interpretation_dependencies_available(
+                            session,
+                            event,
+                            *(m for _, _, m in unchecked_derived),
+                            _prevalidated_native=preval_set,
+                            _out_checks=out_checks,
+                        )
+                    except TypeError:
+                        deriv_ok = await self.authority._interpretation_dependencies_available(
+                            session,
+                            event,
+                            *(m for _, _, m in unchecked_derived),
+                        )
+                        out_checks = None
+                    if not deriv_ok:
+                        return False
+                    if (
+                        deriv_memo is not None
+                        and out_checks is not None
+                        and session.info.get("_delivery_check_epoch", 0) == delivery_epoch
+                        and self.sources._scope(event) == scope_now
+                        and event.get_extra("_trace_persona_id") == persona_now
+                    ):
+                        saved_checks = tuple(out_checks)
+                        if not saved_checks or len(unchecked_derived) == 1:
+                            for identity, revision, _ in unchecked_derived:
+                                deriv_memo[(ctx_key, kind, identity, revision)] = (
+                                    delivery_epoch,
+                                    saved_checks,
+                                )
             if timeline_messages:
                 scope = self.sources._scope(event)
                 if scope is None:
@@ -886,59 +977,114 @@ class MemoryReferences:
             else:
                 additive_pairs.append((identity, revision))
         if additive_pairs:
-            privacy_rows = (
-                await session.execute(
-                    select(
-                        CompanionRevision.entry_id,
-                        CompanionRevision.revision,
-                        CompanionRevision.payload,
-                    ).where(
-                        CompanionRevision.domain == domain,
-                        CompanionRevision.kind == kind,
-                        or_(
-                            *(
-                                and_(
-                                    CompanionRevision.entry_id == identity,
-                                    CompanionRevision.revision >= revision,
-                                )
-                                for identity, revision in additive_pairs
-                            )
-                        ),
-                    )
-                )
-            ).all()
-            privacy_by_identity = {}
-            for identity, row_revision, payload in privacy_rows:
-                privacy_by_identity.setdefault(identity, []).append(
-                    (row_revision, payload)
-                )
+            additive_cache = (
+                source_validation_rows(session, "replay_additive_revisions")
+                if callable(source_validation_rows)
+                else None
+            )
+            inv_cache = (
+                source_validation_rows(session, "derivation_invalidation")
+                if callable(source_validation_rows)
+                else None
+            )
+            # Group needed minimum revision per identity so one pinned transaction
+            # fetches additive revisions at most once per identity instead of twice
+            # per historical pointer.
+            min_needed: dict[str, object] = {}
             for identity, revision in additive_pairs:
+                prev = min_needed.get(identity)
+                if prev is None or (
+                    type(prev) is type(revision) and revision < prev
+                ):
+                    min_needed[identity] = revision
+            revs_by_id: dict[str, list[tuple[object, str, str]]] = {}
+            to_fetch: list[tuple[str, object]] = []
+            for identity, need_rev in sorted(min_needed.items()):
+                cached_revs = (
+                    additive_cache.get((domain, kind, identity))
+                    if additive_cache is not None
+                    else None
+                )
+                if (
+                    cached_revs is not None
+                    and type(cached_revs[0]) is type(need_rev)
+                    and cached_revs[0] <= need_rev
+                ):
+                    revs_by_id[identity] = cached_revs[1]
+                else:
+                    to_fetch.append((identity, need_rev))
+            if to_fetch:
+                fetched_rows = (
+                    await session.execute(
+                        select(
+                            CompanionRevision.entry_id,
+                            CompanionRevision.revision,
+                            CompanionRevision.payload,
+                            CompanionRevision.source_refs,
+                        ).where(
+                            CompanionRevision.domain == domain,
+                            CompanionRevision.kind == kind,
+                            or_(
+                                *(
+                                    and_(
+                                        CompanionRevision.entry_id == identity,
+                                        CompanionRevision.revision >= need_rev,
+                                    )
+                                    for identity, need_rev in to_fetch
+                                )
+                            ),
+                        )
+                    )
+                ).all()
+                fetched_by_id: dict[str, list[tuple[object, str, str]]] = {
+                    identity: [] for identity, _ in to_fetch
+                }
+                for identity, row_revision, row_payload, row_source_refs in fetched_rows:
+                    fetched_by_id.setdefault(identity, []).append(
+                        (row_revision, row_payload, row_source_refs)
+                    )
+                for identity, need_rev in to_fetch:
+                    entry_rows = fetched_by_id.get(identity, [])
+                    revs_by_id[identity] = entry_rows
+                    if additive_cache is not None:
+                        additive_cache[(domain, kind, identity)] = (
+                            need_rev,
+                            entry_rows,
+                        )
+            seen_exact: dict[tuple[str, object], str] = {}
+            for identity, revision in additive_pairs:
+                entry_rows = revs_by_id.get(identity, ())
                 # A later additive revision need not copy an earlier privacy floor.
                 # Inspect the retained lineage itself so that floor cannot be lost.
-                if any(
-                    row_revision >= revision
-                    and revision_invalidates(
-                        payload, marker_revision=row_revision, ref_revision=revision
-                    )
-                    for row_revision, payload in privacy_by_identity.get(identity, ())
-                ):
+                found_source_refs = None
+                for row_revision, row_payload, row_source_refs in entry_rows:
+                    if row_revision == revision:
+                        found_source_refs = row_source_refs
+                    if type(row_revision) is type(revision) and row_revision >= revision:
+                        if inv_cache is not None:
+                            ikey = (domain, kind, identity, row_revision, revision)
+                            invalidated = inv_cache.get(ikey)
+                            if invalidated is None:
+                                invalidated = revision_invalidates(
+                                    row_payload,
+                                    marker_revision=row_revision,
+                                    ref_revision=revision,
+                                )
+                                inv_cache[ikey] = invalidated
+                        else:
+                            invalidated = revision_invalidates(
+                                row_payload,
+                                marker_revision=row_revision,
+                                ref_revision=revision,
+                            )
+                        if invalidated:
+                            return False
+                # The exact cited revision must still exist; an additive head bump
+                # keeps it, a redaction or revocation removes or replaces it.
+                if found_source_refs is None:
                     return False
-            additive_encoded = (
-                await session.execute(
-                    select(CompanionRevision.source_refs).where(
-                        CompanionRevision.domain == domain,
-                        CompanionRevision.kind == kind,
-                        tuple_(
-                            CompanionRevision.entry_id, CompanionRevision.revision
-                        ).in_(sorted(set(additive_pairs))),
-                    )
-                )
-            ).scalars().all()
-            # The exact cited revision must still exist; an additive head bump
-            # keeps it, a redaction or revocation removes or replaces it.
-            if len(additive_encoded) != len(set(additive_pairs)):
-                return False
-            encoded_rows.extend(additive_encoded)
+                seen_exact[(identity, revision)] = found_source_refs
+            encoded_rows.extend(seen_exact.values())
         # Every native source cited by the referenced revisions must still be
         # an allowed head (one keyed lookup, never a table scan).
         scope = self.sources._scope(event)

@@ -10,7 +10,9 @@ from contextlib import asynccontextmanager
 class SharedReads:
     """Cache validated immutable success and share failures only in an active batch."""
 
-    def __init__(self, *, ttl=300, max_entries=128, clock=time.monotonic):
+    def __init__(
+        self, *, ttl=300, max_entries=128, clock=time.monotonic, observer=None
+    ):
         if (
             not math.isfinite(ttl)
             or ttl <= 0
@@ -19,6 +21,7 @@ class SharedReads:
         ):
             raise ValueError("Shared read limits must be finite and positive")
         self.ttl, self.max_entries, self.clock = ttl, max_entries, clock
+        self._observer = observer
         self._cache, self._pending, self._scopes = OrderedDict(), {}, {}
         self._closed, self._closing = False, None
 
@@ -51,7 +54,14 @@ class SharedReads:
                     if key[0] == owner and task.done():
                         self._pending.pop(key, None)
 
-    async def read(self, owner, identity, generate):
+    def _observe(self, identity, outcome):
+        if self._observer is not None:
+            try:
+                self._observer(identity, outcome)
+            except Exception:
+                pass  # Diagnostics cannot affect submission or cancellation.
+
+    async def read(self, owner, identity, generate, *, register_task=None):
         """Share a producer while each caller independently retains its authority.
 
         Args:
@@ -59,6 +69,8 @@ class SharedReads:
             identity: Hashable provider instance/configuration and exact input key.
             generate: Async producer returning only complete immutable success;
                 invalid, empty or incomplete results must raise in that producer.
+            register_task: Optional synchronous observer of the exact producer
+                this waiter joins. A cache hit does not join a task.
 
         Returns:
             The producer's immutable result; no permission or action is cached.
@@ -73,6 +85,7 @@ class SharedReads:
         cached = self._cache.get(key)
         if cached is not None and cached[0] > self.clock():
             self._cache.move_to_end(key)
+            self._observe(identity, "hit")
             return cached[1]
         task = self._pending.get(key)
         if task is None:
@@ -95,6 +108,11 @@ class SharedReads:
                         self._pending.pop(key, None)
 
             task.add_done_callback(finished)
+            self._observe(identity, "miss")
+        else:
+            self._observe(identity, "join")
+        if register_task is not None:
+            register_task(task)
         return await asyncio.shield(task)
 
     def invalidate(self, owner, identity=None, *, expected):

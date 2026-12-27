@@ -1872,7 +1872,7 @@ class MemoryService:
         # Ambient prompt injection is not evidence that this update consumed
         # every memory. Keep only lineage inherited from the corrected revision;
         # current model-selected evidence is added separately.
-        native = []
+        native = set()
         prior_derivation = (
             json.loads(previous.payload).get("_derivation", {})
             if previous is not None
@@ -1887,7 +1887,7 @@ class MemoryService:
         if isinstance(binding, HistorySourceBinding):
             if binding.scope != scope or binding.persona_id != persona:
                 raise ValueError("Memory history belongs to another consumer")
-            native.extend(binding.source_refs)
+            native.update(binding.source_refs)
             # Keep native conversation lineage: a redaction must still revoke
             # derived memories. Do NOT copy binding.external_refs, since those
             # describe the whole ambient injection set rather than evidence
@@ -1902,7 +1902,7 @@ class MemoryService:
             ):
                 raise ValueError("Consumed memory source belongs to another domain")
             if ref.namespace == "platform":
-                native.append((ref.source_id, ref.revision))
+                native.add((ref.source_id, ref.revision))
                 continue
             source = await sources._read_external_in_session(
                 session, event, ref.namespace, ref.source_id
@@ -1946,11 +1946,11 @@ class MemoryService:
                     inherited = json.loads(previous.payload).get("_derivation", {})
                     memory.extend(inherited.get("memory", []))
                     other.extend(inherited.get("external", []))
-                    native.extend(
+                    native.update(
                         (ref["message_id"], ref["revision"])
                         for ref in inherited.get("native", [])
                     )
-                    native.extend(
+                    native.update(
                         (ref["message_id"], ref["revision"])
                         for ref in json.loads(previous.source_refs)
                     )
@@ -1962,12 +1962,14 @@ class MemoryService:
                             "revision": item["revision"],
                         }
                     )
-        citations = tuple(sorted(set(native)))
+        citations = tuple(sorted(native))
         if citations:
             states = await sources.read_many_in_session(
                 session, event, citations, states_only=True
             )
-            if any(value.get("state") != "available" for value in states.values()):
+            if any(
+                states.get(key, {}).get("state") != "available" for key in citations
+            ):
                 raise ValueError("Consumed native source is no longer available")
         dependencies = {
             "memory": sorted(
@@ -3590,6 +3592,9 @@ class MemoryService:
                 else None
             )
             if shared_derived is not None:
+                decoded_rows = self.authority.sources.source_validation_rows(
+                    session, "derived_memory_decoded"
+                )
                 frontier = {str(eid) for eid in entry_ids if isinstance(eid, str)}
                 seen_ids: set[str] = set()
                 native_ids: set[str] = set()
@@ -3632,20 +3637,31 @@ class MemoryService:
                                 record.source_refs,
                                 record.payload,
                             )
-                            try:
-                                refs_obj = json.loads(record.source_refs)
-                                if isinstance(refs_obj, list):
-                                    for r in refs_obj:
-                                        if isinstance(r, Mapping) and isinstance(
-                                            r.get("message_id"), str
-                                        ):
-                                            native_ids.add(r["message_id"])
-                            except (TypeError, ValueError):
-                                pass
-                            try:
-                                payload_obj = json.loads(record.payload)
-                            except (TypeError, ValueError):
-                                continue
+                            # Reuse revision-bound bytes within this snapshot.
+                            # The authority reader still runs every policy check.
+                            key = (domain, "memory", head.entry_id, record.revision)
+                            parsed = (
+                                decoded_rows.get(key)
+                                if decoded_rows is not None
+                                else None
+                            )
+                            if parsed is None:
+                                try:
+                                    parsed = (
+                                        json.loads(record.payload),
+                                        json.loads(record.source_refs),
+                                    )
+                                except (TypeError, ValueError):
+                                    continue
+                                if decoded_rows is not None:
+                                    decoded_rows[key] = parsed
+                            payload_obj, refs_obj = parsed
+                            if isinstance(refs_obj, list):
+                                for r in refs_obj:
+                                    if isinstance(r, Mapping) and isinstance(
+                                        r.get("message_id"), str
+                                    ):
+                                        native_ids.add(r["message_id"])
                             if not isinstance(payload_obj, Mapping):
                                 continue
                             derived = payload_obj.get("_derivation")
@@ -4285,7 +4301,10 @@ class MemoryService:
 
         async def _run_semantic(*, capture_records=None):
             nonlocal semantic_attempted, semantic_outcome, vector, semantic_scores
+            from .vector_reads import EmbeddingAttempt, recall_embedding_attempt
+
             budget_limited = False
+            attempt = EmbeddingAttempt()
             cooldown_key = self.authority.domain(event)
             try:
                 adv_cfg = self.authority.context.companion_configuration.get(
@@ -4333,10 +4352,13 @@ class MemoryService:
                         )
                         available = _optional_ranking_timeout(embed_timeout)
                         budget_limited = available < embed_timeout
-                        vector, semantic_scores = await asyncio.wait_for(
-                            semantic_call,
-                            timeout=available,
-                        )
+                        token = recall_embedding_attempt.set(attempt)
+                        try:
+                            vector, semantic_scores = await asyncio.wait_for(
+                                semantic_call, timeout=available
+                            )
+                        finally:
+                            recall_embedding_attempt.reset(token)
                     else:
                         vector, semantic_scores = await semantic_call
                     semantic_outcome = "ok" if semantic_scores else "empty"
@@ -4344,40 +4366,24 @@ class MemoryService:
                 semantic_outcome = "cancelled"
                 raise
             except Exception as exc:
+                # A shielded producer may settle during the consumer recheck.
+                provider_expired = attempt.provider_timeout()
                 if consumer_authorize is not None and not await consumer_authorize():
                     semantic_outcome = "error"
                     raise ValueError(
                         "Memory consumer changed during retrieval"
                     ) from exc
-                if budget_limited and isinstance(exc, TimeoutError):
-                    semantic_outcome = "timeout_budget"
-                    logger.debug("Recall budget reserved for local evidence checks")
-                elif for_injection and isinstance(exc, TimeoutError):
-                    semantic_outcome = "timeout_provider"
-                    # Distinguish timeout during local available() before HTTP vs remote HTTP.
-                    if track_timing:
-                        try:
-                            spans = getattr(timing, "spans", None)
-                            counters = getattr(timing, "counters", None)
-                            embed_submitted = (
-                                counters.get("recall_embedding_submitted")
-                                if isinstance(counters, Mapping)
-                                else None
-                            )
-                            if isinstance(spans, (list, tuple)) and not embed_submitted:
-                                saw_avail_1 = any(
-                                    getattr(sp, "name", None) == "recall_available_1"
-                                    for sp in spans
-                                )
-                                if saw_avail_1:
-                                    semantic_outcome = "timeout_local"
-                        except Exception:
-                            pass
-                    if semantic_outcome == "timeout_provider":
+                if for_injection and isinstance(exc, TimeoutError):
+                    if provider_expired:
+                        semantic_outcome = "timeout_provider"
                         self._semantic_injection_cooldown[cooldown_key] = (
                             time.monotonic() + 20
                         )
-                    logger.debug("Automatic semantic memory recall timed out")
+                    elif budget_limited:
+                        semantic_outcome = "timeout_budget"
+                    else:
+                        semantic_outcome = "timeout_local"
+                    logger.debug("Semantic recall timed out (%s)", semantic_outcome)
                 else:
                     semantic_outcome = "error"
                     logger.warning(
@@ -5634,8 +5640,29 @@ class MemoryService:
                 )
                 if not policy.enabled:
                     return []
+                # Recheck native candidates in a fresh transaction. Preserve
+                # full projection semantics for as-of and cross-window rows.
+                candidates = {
+                    (item[2]["memory_id"], item[2]["revision"]) for item in found
+                }
+                local_only = (
+                    as_of_ts is None
+                    and candidates
+                    and all(
+                        ident in time_candidates
+                        and getattr(time_candidates[ident][0][0], "domain", None)
+                        == temporal_domain
+                        and getattr(time_candidates[ident][0][0], "kind", None)
+                        == "memory"
+                        for ident in candidates
+                    )
+                )
                 current = await self._temporal_records(
-                    session, event, intent, tz=event_tz
+                    session,
+                    event,
+                    intent,
+                    tz=event_tz,
+                    entry_ids={eid for eid, _ in candidates} if local_only else None,
                 )
             kept_temporal = []
             for item in found:

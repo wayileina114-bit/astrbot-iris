@@ -76,6 +76,17 @@ SITE_NAMES = {
     "douyin": "抖音",
     "xiaoheihe": "小黑盒",
 }
+SILENT_VIDEO_MAX_BYTES = 128 * 1024 * 1024
+
+
+def _is_private_chat(event) -> bool:
+    check = getattr(event, "is_private_chat", None)
+    if callable(check):
+        return bool(check())
+    get_group_id = getattr(event, "get_group_id", None)
+    if callable(get_group_id):
+        return not bool(get_group_id())
+    return False
 
 
 class HostParser:
@@ -584,6 +595,12 @@ class HostParser:
             and re.search(r"下载(?:这|它|原|视频|一下|吧|给|发|[\s。！!,.，]|$)", text)
             and not re.search(r"(?:不要|不用|别|不必)\s*下载", text)
         )
+        if (
+            _is_private_chat(event)
+            and not explicit
+            and settings.get("enable_private_auto_parse", False) is not True
+        ):
+            return False
         addressed = addresses_cat(text)
         quoted_authors = {str(item.sender_id) for item in replies if item.sender_id}
         if (
@@ -733,6 +750,213 @@ class HostParser:
         waiter.add_done_callback(observe_waiter)
         event.set_extra("parser_auto_job", {"link": url, "task": waiter})
         return True
+
+    async def private_video_links(self, event):
+        """Return enabled external links in a private chat for silent video recognition."""
+        if not _is_private_chat(event):
+            return []
+        settings = self._settings(event)
+        if settings is None or settings.get("enable_private_auto_parse", False) is True:
+            return []
+        text = event.message_str or ""
+        stripped = text.strip()
+        if re.match(r"^/?下载链接(?:\s|$)", stripped):
+            return []
+        if (
+            re.search(r"下载(?:这|它|原|视频|一下|吧|给|发|[\s。！!,.，]|$)", stripped)
+            and not re.search(r"(?:不要|不用|别|不必)\s*下载", stripped)
+            and not re.search(r"看|讲|说|内容|总结|啥|什么|评价|分析", stripped)
+        ):
+            return []
+        components = event.get_messages()
+        links = parser_links(text) or self.embedded_links(components)
+        if not links:
+            links = await self.quoted_links(event)
+        if not links:
+            return []
+        enabled = {
+            item.get("__template_key")
+            for item in settings.get("parsers_template", [])
+            if isinstance(item, Mapping) and item.get("enable", True) is True
+        }
+        return [
+            item
+            for item in links
+            if item.site in SITE_PROTOCOLS
+            and item.site in enabled
+            and item.mode != "audio"
+        ]
+
+    async def prepare_silent_video(self, event, url):
+        """Silently prepare an external link's video for native vision/audio without sending QQ cards.
+
+        Args:
+            event: Actual prepared private-chat event.
+            url: Supported external post/video URL extracted from the message or card.
+
+        Returns:
+            Dict with state ``available`` (carrying parser namespace/source_id/revision/position
+            and safe post metadata), ``no_video`` (non-video post metadata), or ``unavailable``.
+        """
+        settings = self._settings(event)
+        if settings is None:
+            return {"state": "unavailable", "reason": "permission_denied"}
+        prepared = await self._authorized(event)
+        if (
+            prepared is None
+            and event.get_extra("_companion_hook_owner") is None
+            and event.get_extra("_companion_prepared") is None
+            and callable(getattr(self.hooks, "prepare_action", None))
+        ):
+            try:
+                await self.hooks.prepare_action(event)
+            except ValueError:
+                return {"state": "unavailable", "reason": "permission_denied"}
+            prepared = await self._authorized(event)
+        if prepared is None:
+            return {"state": "unavailable", "reason": "permission_denied"}
+        view = await self.read(event, url)
+        if view.get("state") != "available":
+            return {
+                "state": "unavailable",
+                "reason": view.get("reason", "site_read_failed"),
+                "error_code": view.get("error_code"),
+            }
+        references = view.get("sources") or []
+        if not references:
+            return {"state": "unavailable", "reason": "site_read_failed"}
+        ref = references[0]
+        record = await self.sources.read_external_source(
+            event, "parser", ref["source_id"]
+        )
+        if (
+            record.get("state") != "available"
+            or record["revision"] != ref["revision"]
+        ):
+            return {"state": "unavailable", "reason": "permission_denied"}
+        post = record["payload"]
+        site = post.get("site") or ""
+        metadata = {
+            "site": site,
+            "site_name": SITE_NAMES.get(site, site),
+            "title": post.get("title") or "",
+            "author": (post.get("author") or {}).get("name") or "",
+            "text": (post.get("text") or "")[:500],
+            "url": post.get("url") or view.get("url") or url,
+        }
+        is_bilibili_dynamic = (
+            post.get("entity", {}).get("kind") == "dynamic"
+            or "/opus/" in str(post.get("url", ""))
+        )
+        is_bilibili_video = (
+            site == "bilibili"
+            and not is_bilibili_dynamic
+            and view.get("delivery_mode") != "audio"
+        )
+        video_position = None
+        if not is_bilibili_video:
+            for idx, asset in enumerate(post.get("assets") or ()):
+                if str(asset.get("kind", "")).casefold() == "video":
+                    video_position = idx
+                    break
+        if not is_bilibili_video and video_position is None:
+            return {
+                "state": "no_video",
+                "post_ref": ref,
+                "metadata": metadata,
+            }
+        route = await self._route(settings, site)
+        if route is None:
+            return {
+                "state": "unavailable",
+                "reason": "permission_denied",
+                "post_ref": ref,
+                "metadata": metadata,
+            }
+        _options, protocol, transport, headers = route
+        headers = dict(headers)
+        attempts = int(settings.get("download_retry_times", 2)) + 1
+        timeout = settings.get("download_timeout", 280)
+        max_bytes = min(self.media_max_bytes(event, settings), SILENT_VIDEO_MAX_BYTES)
+        try:
+            if is_bilibili_video:
+                _owned, derived = await self.bilibili_media.prepare(
+                    event,
+                    ref,
+                    post,
+                    settings,
+                    route=route,
+                    files=None,
+                    max_bytes=max_bytes,
+                )
+                if derived is None:
+                    raise ValueError("Bilibili media preparation returned no source")
+                target_source_id = derived["source_id"]
+                target_revision = derived["revision"]
+                target_position = 0
+            else:
+                asset = post["assets"][video_position]
+                cookie = protocol.credentials.header(asset["uri"])
+                if cookie:
+                    headers["Cookie"] = cookie
+                owned = await self.images.resource(
+                    event,
+                    ref["source_id"],
+                    ref["revision"],
+                    video_position,
+                    kind="video",
+                    namespace="parser",
+                    timeout=timeout,
+                    max_bytes=max_bytes,
+                    client=transport,
+                    headers=headers,
+                    attempts=attempts,
+                    max_redirects=3,
+                )
+                assembled = await self.hls_media.prepare(
+                    event,
+                    ref,
+                    post,
+                    video_position,
+                    settings,
+                    owned,
+                    files=None,
+                    max_bytes=max_bytes,
+                )
+                if assembled is not None:
+                    _owned, derived = assembled
+                    if derived is None:
+                        raise ValueError("HLS media preparation returned no source")
+                    target_source_id = derived["source_id"]
+                    target_revision = derived["revision"]
+                    target_position = 0
+                else:
+                    target_source_id = ref["source_id"]
+                    target_revision = ref["revision"]
+                    target_position = video_position
+        except (ValueError, OSError, httpx.HTTPError) as error:
+            code = media_error_code(error)
+            logger.warning(
+                "Silent parser video preparation failed (site=%s, code=%s)",
+                site,
+                code,
+            )
+            return {
+                "state": "unavailable",
+                "reason": "media_unavailable",
+                "error_code": code,
+                "post_ref": ref,
+                "metadata": metadata,
+            }
+        return {
+            "state": "available",
+            "namespace": "parser",
+            "source_id": target_source_id,
+            "revision": target_revision,
+            "position": target_position,
+            "post_ref": ref,
+            "metadata": metadata,
+        }
 
     async def _deliver(self, event, url):
         """Prepare full source media and keep each actual protocol outcome distinct.

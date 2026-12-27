@@ -1415,12 +1415,15 @@ async def test_memory_timeout_local_skips_cooldown_while_provider_sets_cooldown(
         await manager.memory.recall(ev, "remember coffee", for_injection=True)
         assert cooldown_key not in manager.memory._semantic_injection_cooldown
 
-        # Case 2: provider timeout (recall_embedding_submitted == 1) -> SETS cooldown.
+        # Case 2: the provider itself timed out after submission -> SETS cooldown.
         timing_prov = TurnTiming(turn_id="t-prov", enabled=True)
         attach_turn_timing(ev, timing_prov)
 
         async def fake_semantic_provider_timeout(*_args, **_kwargs):
+            from astrbot.core.companion.vector_reads import recall_embedding_attempt
+
             timing_prov.record_counter("recall_embedding_submitted", 1)
+            recall_embedding_attempt.get().action.window.timed_out = True
             raise TimeoutError()
 
         monkeypatch.setattr(

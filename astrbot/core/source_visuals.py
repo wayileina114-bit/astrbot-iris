@@ -107,6 +107,15 @@ VIDEO_TOOL_DEFINITIONS = (
 )
 
 
+def _unpack_video_binding(binding):
+    """Accept legacy 4-tuple platform bindings and 5-tuple namespaced bindings."""
+    if len(binding) == 5:
+        namespace, source_id, revision, position, marker = binding
+        return namespace, source_id, revision, position, marker
+    source_id, revision, position, marker = binding
+    return "platform", source_id, revision, position, marker
+
+
 def _retire_history_video_frames(original, projected, index):
     """Remove a historical frame group after its per-frame projection.
 
@@ -1000,9 +1009,10 @@ class SourceVisuals:
         direct_overview = (
             sampled_overview and supports_image and caption_provider is provider
         )
-        for source_id, revision, position, marker in (
-            event.get_extra("_source_video_bindings") or ()
-        ):
+        for binding in event.get_extra("_source_video_bindings") or ():
+            namespace, source_id, revision, position, marker = _unpack_video_binding(
+                binding
+            )
             if id(marker) in skip_markers:
                 continue
             marker_index = next(
@@ -1016,12 +1026,12 @@ class SourceVisuals:
             if marker_index is None:
                 continue
             domain = self.context.companion.domain(event)
-            if await self._source(event, "platform", source_id, revision) is None:
+            if await self._source(event, namespace, source_id, revision) is None:
                 raise ValueError("Video attachment source is unavailable")
             common = SourceReference(
                 scope=self.sources._scope(event),
                 persona_id=event.get_extra("_trace_persona_id"),
-                namespace="platform",
+                namespace=namespace,
                 source_id=source_id,
                 revision=revision,
             )
@@ -1029,10 +1039,16 @@ class SourceVisuals:
                 marker.text = "[Video source: understanding disabled; video content has not been interpreted]"
                 marker.source_refs = (common,)
                 continue
+            ns_kwargs = {"namespace": namespace} if namespace != "platform" else {}
             try:
                 probed = (
                     await self.images.probe(
-                        event, source_id, revision, position, kind="video"
+                        event,
+                        source_id,
+                        revision,
+                        position,
+                        kind="video",
+                        **ns_kwargs,
                     )
                     if direct_overview or dedicated_video_provider is not None
                     else {}
@@ -1046,14 +1062,19 @@ class SourceVisuals:
                         else VideoSelection(sample_count=9)
                     )
                     video = await self.images.video_frames(
-                        event, source_id, revision, position, **selection.model_dump()
+                        event,
+                        source_id,
+                        revision,
+                        position,
+                        **ns_kwargs,
+                        **selection.model_dump(),
                     )
             except NativeInputRecalled:
                 raise
             except (OSError, ValueError):
                 if (
                     not self._video_enabled()
-                    or await self._source(event, "platform", source_id, revision)
+                    or await self._source(event, namespace, source_id, revision)
                     is None
                     or self.context.companion.domain(event) != domain
                 ):
@@ -1070,14 +1091,14 @@ class SourceVisuals:
                 ref = ImageSourceReference(
                     scope=self.sources._scope(event),
                     persona_id=event.get_extra("_trace_persona_id"),
-                    namespace="platform",
+                    namespace=namespace,
                     source_id=source_id,
                     revision=revision,
                     positions=(position,),
                     video=selection,
                 )
                 metadata = {
-                    "namespace": "platform",
+                    "namespace": namespace,
                     "source_id": source_id,
                     "revision": revision,
                     "position": position,
@@ -1090,7 +1111,7 @@ class SourceVisuals:
                 )
                 caption = self.describe(
                     event,
-                    "platform",
+                    namespace,
                     source_id,
                     revision,
                     video=selection,
@@ -1104,7 +1125,7 @@ class SourceVisuals:
                     # existing owners to settle before projecting either result.
                     speech, observation = await asyncio.gather(
                         audio.for_video(
-                            event, "platform", source_id, revision, position, selection
+                            event, namespace, source_id, revision, position, selection
                         ),
                         caption,
                         return_exceptions=True,
@@ -1121,7 +1142,7 @@ class SourceVisuals:
                 if observation.get("outcome") == "video_frames_unavailable":
                     if (
                         not self._video_enabled()
-                        or await self._source(event, "platform", source_id, revision)
+                        or await self._source(event, namespace, source_id, revision)
                         is None
                         or self.context.companion.domain(event) != domain
                     ):
@@ -1139,7 +1160,7 @@ class SourceVisuals:
                     observation, common=common, source_id=source_id, revision=revision
                 )
                 caption_refs = (common, reused_ref) if reused_ref is not None else (common,)
-                if reused_ref is not None:
+                if reused_ref is not None and reused_ref.namespace == "platform":
                     request.context_source_ids = tuple(
                         dict.fromkeys(
                             (
@@ -1169,7 +1190,7 @@ class SourceVisuals:
                 ]
                 if (
                     not self._video_enabled()
-                    or await self._source(event, "platform", source_id, revision)
+                    or await self._source(event, namespace, source_id, revision)
                     is None
                     or self.context.companion.domain(event) != domain
                 ):
@@ -1186,7 +1207,7 @@ class SourceVisuals:
             ref = ImageSourceReference(
                 scope=self.sources._scope(event),
                 persona_id=event.get_extra("_trace_persona_id"),
-                namespace="platform",
+                namespace=namespace,
                 source_id=source_id,
                 revision=revision,
                 positions=(position,),
@@ -1195,7 +1216,7 @@ class SourceVisuals:
             if not self._video_enabled():
                 raise ValueError("Video capability was disabled during preparation")
             metadata = {
-                "namespace": "platform",
+                "namespace": namespace,
                 "source_id": source_id,
                 "revision": revision,
                 **video.timeline(position=position),
@@ -1205,7 +1226,7 @@ class SourceVisuals:
             audio = getattr(self.context, "companion_audio", None)
             if isinstance(audio, SourceAudio) and video.has_audio:
                 speech = await audio.for_video(
-                    event, "platform", source_id, revision, position, selection
+                    event, namespace, source_id, revision, position, selection
                 )
                 metadata["audio"] = speech
                 if speech.get("state") == "available":
@@ -1238,7 +1259,7 @@ class SourceVisuals:
             else:
                 observation = await self.describe(
                     event,
-                    "platform",
+                    namespace,
                     source_id,
                     revision,
                     video=selection,
@@ -1253,7 +1274,7 @@ class SourceVisuals:
                     observation, common=common, source_id=source_id, revision=revision
                 )
                 caption_refs = (reused_ref,) if reused_ref is not None else ()
-                if reused_ref is not None:
+                if reused_ref is not None and reused_ref.namespace == "platform":
                     request.context_source_ids = tuple(
                         dict.fromkeys(
                             (
@@ -1275,7 +1296,7 @@ class SourceVisuals:
                 )
             if (
                 not self._video_enabled()
-                or await self._source(event, "platform", source_id, revision) is None
+                or await self._source(event, namespace, source_id, revision) is None
                 or self.context.companion.domain(event) != domain
             ):
                 raise ValueError("Video attachment source changed during preparation")
@@ -1547,11 +1568,11 @@ class SourceVisuals:
 
         if current_text is not None and not isinstance(event, CronMessageEvent):
             from astrbot.core.provider.modalities import (
+                _HISTORY_IMAGE,
                 HISTORY_MEDIA_OWN_SELECTION,
                 HISTORY_MEDIA_OWN_UNAVAILABLE,
                 HISTORY_MEDIA_QUOTE_PRIORITY,
                 HISTORY_MEDIA_QUOTE_UNAVAILABLE,
-                _HISTORY_IMAGE,
                 history_media_matches,
                 history_visual_attachments,
                 requested_history_media,
@@ -1688,7 +1709,7 @@ class SourceVisuals:
                             isinstance(attachment, dict)
                             and ref.scope == scope
                             and ref.persona_id == persona
-                            and ref.namespace == "platform"
+                            and ref.namespace in {"platform", "parser"}
                             and attachment.get("source_id") == ref.source_id
                             and attachment.get("revision") == ref.revision
                             and type(position := attachment.get("position")) is int

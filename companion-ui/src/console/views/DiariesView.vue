@@ -113,6 +113,40 @@ const pending = ref<DiarySummary | null>(null);
 let disposed = false;
 let queued: number | undefined;
 const inflight = new Map<string, Promise<any>>();
+let listVersion = 0;
+
+function invalidateDiary(entry?: DiarySummary) {
+  // A list issued before a denial must not reintroduce a withdrawn title.
+  listVersion++;
+  loadingList.value = false;
+  inflight.clear();
+  const matches = (item: DiarySummary | null) => !entry ||
+    (item?.entry_id === entry.entry_id && item.revision === entry.revision);
+  diaries.value = diaries.value.filter(item => !matches(item));
+  if (matches(selected.value)) {
+    selected.value = null;
+    detailText.value = '';
+    detailKind.value = '';
+  }
+  if (matches(pending.value)) {
+    detailRequest++;
+    cancelAnimationFrame(queued ?? 0);
+    pending.value = null;
+    loadingDetail.value = false;
+  }
+  if (!diaries.value.length) listError.value = true;
+}
+
+function handleDenial(error: unknown, entry?: DiarySummary) {
+  const response = error as { status?: number; data?: { state?: string; revoked?: boolean } };
+  if (response?.status === 401 || response?.status === 403) {
+    invalidateDiary();
+  } else if (response?.status === 404 || response?.status === 409 ||
+             response?.data?.state === 'unavailable' || response?.data?.revoked) {
+    invalidateDiary(entry);
+  }
+}
+
 function requestDetail(entry: DiarySummary) {
   const key = JSON.stringify([entry.entry_id, entry.revision]);
   const running = inflight.get(key);
@@ -143,20 +177,21 @@ async function showEntry(entry: DiarySummary, request: number) {
     if (request !== detailRequest) return;
     const current = diaries.value.find(d => d.entry_id === entry.entry_id);
     if (!current || current.revision !== entry.revision) return;
-    if (res?.state === 'available' && typeof res.text === 'string') {
+    if (res?.state === 'available' && typeof res.text === 'string' &&
+        (res.entry_id === undefined || res.entry_id === entry.entry_id) &&
+        (res.revision === undefined || res.revision === entry.revision)) {
       selected.value = current;
       detailText.value = res.text;
       detailKind.value = res.kind || entry.kind || '';
     } else {
-      if (selected.value?.entry_id === entry.entry_id) {
-        selected.value = null;
-        detailText.value = '';
-        detailKind.value = '';
-      }
+      invalidateDiary(entry);
       emit('toast', 'warn', '日记版本已变化，请刷新列表重试');
     }
-  } catch {
-    if (request === detailRequest) emit('toast', 'warn', '暂时无法读取该篇日记');
+  } catch (error) {
+    if (disposed) return;
+    const current = request === detailRequest;
+    handleDenial(error, entry);
+    if (current) emit('toast', 'warn', '暂时无法读取该篇日记');
   } finally {
     if (request === detailRequest) {
       loadingDetail.value = false;
@@ -165,7 +200,6 @@ async function showEntry(entry: DiarySummary, request: number) {
   }
 }
 
-let listVersion = 0;
 async function loadList(autoOpen = false) {
   if (!props.bridge || !props.bridgeReady || disposed) return;
   const version = ++listVersion;
@@ -199,9 +233,10 @@ async function loadList(autoOpen = false) {
         await openEntry(diaries.value[0]);
       }
       hasLoaded.value = true;
-    } else listError.value = true;
-  } catch {
+    } else invalidateDiary();
+  } catch (error) {
     if (disposed || version !== listVersion) return;
+    handleDenial(error);
     listError.value = true;
     emit('toast', 'warn', '无法读取日记列表');
   } finally {
@@ -210,14 +245,15 @@ async function loadList(autoOpen = false) {
 }
 
 async function authorTitle() {
-  if (!props.bridge || !selected.value || naming.value) return;
+  if (!props.bridge || !selected.value || naming.value || disposed) return;
   naming.value = true;
+  const target = selected.value;
   try {
-    const target = selected.value;
     const res = await props.bridge.apiPost<any>('page/memory/diaries/title', {
       entry_id: target.entry_id,
       expected_revision: Number(target.revision),
     });
+    if (disposed) return;
     if (res?.state === 'completed' && res.title) {
       if (!diaries.value.some(d => d.entry_id === target.entry_id && d.revision === target.revision)) return;
       const updated = { ...target, title: res.title, revision: res.revision };
@@ -225,9 +261,12 @@ async function authorTitle() {
       if (selected.value?.entry_id === target.entry_id) selected.value = updated;
       emit('toast', 'ok', `已起标题：《${res.title}》`);
     } else {
+      if (res?.state === 'unavailable') invalidateDiary(target);
       emit('toast', 'warn', '暂时没能起出新标题');
     }
-  } catch {
+  } catch (error) {
+    if (disposed) return;
+    handleDenial(error, target);
     emit('toast', 'err', '生成标题失败');
   } finally {
     naming.value = false;
@@ -256,7 +295,6 @@ onMounted(() => {
         <Search :size="13" />
         <input v-model="query" type="text" placeholder="搜索日期或标题…" />
       </div>
-      <Transition name="motion-settle">
       <div v-if="(loadingList || !hasLoaded) && !listError && !diaries.length" key="loading" class="dy-list" />
       <button v-else-if="listError && !diaries.length" key="err" type="button" class="od-btn" @click="loadList(true)">日记读取失败，重试</button>
       <div v-else key="list" class="dy-list">
@@ -276,7 +314,6 @@ onMounted(() => {
         </button>
         <p v-if="!filtered.length" class="dy-empty">没有找到日记</p>
       </div>
-</Transition>
     </PanelCard>
 
     <PanelCard :title="selected ? cleanTitle(selected) : '日记阅读'" :subtitle="selected?.date" class="dy-reader" :aria-busy="loadingDetail">
@@ -296,16 +333,14 @@ onMounted(() => {
       </template>
       <div class="dy-reader-stage">
         <div v-if="showReaderProgress" class="iris-load-bar" role="progressbar" aria-busy="true" aria-label="正在读取日记内容" />
-        <Transition name="motion-settle">
-          <article v-if="selected" :key="selected.entry_id" class="dy-article">
-            <span v-if="detailKind" class="od-pill">{{ mapLabel(DIARY_KIND_LABELS, detailKind, detailKind) }}</span>
-            <p class="dy-body">{{ detailText }}</p>
-          </article>
-          <div v-else-if="(loadingList || loadingDetail || !hasLoaded) && !listError" key="reader-loading" class="dy-article" />
-          <EmptyState v-else key="empty" title="选择一篇日记阅读" description="左侧按日期收录了猫猫保留的所有原版日记。">
-            <template #icon><BookOpen :size="28" /></template>
-          </EmptyState>
-        </Transition>
+        <article v-if="selected" :key="selected.entry_id" class="dy-article">
+          <span v-if="detailKind" class="od-pill">{{ mapLabel(DIARY_KIND_LABELS, detailKind, detailKind) }}</span>
+          <p class="dy-body">{{ detailText }}</p>
+        </article>
+        <div v-else-if="(loadingList || loadingDetail || !hasLoaded) && !listError" key="reader-loading" class="dy-article" />
+        <EmptyState v-else key="empty" title="选择一篇日记阅读" description="左侧按日期收录了猫猫保留的所有原版日记。">
+          <template #icon><BookOpen :size="28" /></template>
+        </EmptyState>
       </div>
     </PanelCard>
   </div>
@@ -333,6 +368,16 @@ onMounted(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+.dy-reader :deep(.od-panel-head),
+.dy-reader :deep(.od-panel-actions) {
+  flex-wrap: wrap;
+}
+.dy-reader :deep(.od-panel-actions) {
+  max-width: 100%;
+}
+.dy-reader :deep(.od-panel-title-wrap) {
+  overflow-wrap: anywhere;
 }
 .dy-reader :deep(.od-panel-body) {
   flex: 1;

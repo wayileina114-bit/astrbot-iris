@@ -48,6 +48,7 @@ class BilibiliMedia:
         route=None,
         audio_only=False,
         files=None,
+        max_bytes=None,
     ):
         """Return complete source-bound media, reusing retained completed output.
 
@@ -81,6 +82,8 @@ class BilibiliMedia:
             str(codec).upper() for codec in options.get("video_codec_list") or ["AVC"]
         ]
         maximum = self.parser.media_max_bytes(event, settings)
+        if max_bytes is not None:
+            maximum = min(maximum, max(1, int(max_bytes)))
         duration = int(settings.get("source_max_minute", 60)) * 60
         if audio_only and post["duration"] > duration:
             raise BilibiliError("bilibili_duration_exceeds_allowance")

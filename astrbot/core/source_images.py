@@ -5,6 +5,7 @@ import base64
 import copy
 import hashlib
 import io
+import json
 import os
 import re
 import tempfile
@@ -14,17 +15,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 from uuid import uuid4
 
 import httpx
 from aiocqhttp.exceptions import Error as OneBotError
 from PIL import Image, ImageOps
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 
 from astrbot import logger
 from astrbot.core.agent.message import ImageSourceReference
-from astrbot.core.db.po import ExternalSourceMedia, SourceHead
+from astrbot.core.db.po import ExternalSourceMedia, SourceHead, SourceRevision
 from astrbot.core.exceptions import SourceAttachmentUnavailable
 from astrbot.core.utils.active_event_registry import active_event_registry
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
@@ -54,6 +55,67 @@ _REDIRECT_STATUSES = frozenset((301, 302, 303, 307, 308))
 _SENSITIVE_REDIRECT_HEADERS = frozenset(
     ("cookie", "authorization", "proxy-authorization")
 )
+DEFAULT_RESOURCE_TIMEOUT_SECONDS = 35
+DEFAULT_VIDEO_RESOURCE_TIMEOUT_SECONDS = 120
+_DIRECT_MEDIA_HOST_SUFFIXES = (
+    "nt.qq.com.cn",
+    "nt.qq.com",
+    "qq.com.cn",
+    "qpic.cn",
+    "qlogo.cn",
+    "ftn.qq.com",
+    "store.qq.com",
+    "gtimg.cn",
+)
+
+
+def default_resource_timeout(kind: str) -> float:
+    """Align default video downloads with the host video preparation budget."""
+    return (
+        DEFAULT_VIDEO_RESOURCE_TIMEOUT_SECONDS
+        if kind == "video"
+        else DEFAULT_RESOURCE_TIMEOUT_SECONDS
+    )
+
+
+def _should_bypass_env_proxy(url: str) -> bool:
+    """Bypass ambient system proxies for domestic QQ media CDN hosts."""
+    if not isinstance(url, str) or not url:
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"https", "http"}:
+        return False
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        return False
+    return any(
+        host == suffix or host.endswith("." + suffix)
+        for suffix in _DIRECT_MEDIA_HOST_SUFFIXES
+    )
+
+
+def _same_source_media_key(url: str) -> tuple | None:
+    """Build a scope-local deduplication key for immutable remote media URLs."""
+    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        return None
+    if host in {"multimedia.nt.qq.com.cn", "multimedia.nt.qq.com"}:
+        query = parse_qs(parsed.query, keep_blank_values=False)
+        fileid = query.get("fileid", ())
+        if len(fileid) == 1 and fileid[0]:
+            appid = query.get("appid", ("",))[0]
+            spec = query.get("spec", ("",))[0]
+            return ("qq_nt", host, parsed.path, appid, fileid[0], spec)
+    return ("url", url)
 
 
 def _resolve_safe_redirect(current_url: str, location) -> str | None:
@@ -166,10 +228,113 @@ class SourceImages:
             trust_env=True,
             cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
         )
+        self._direct_client = (
+            httpx.AsyncClient(
+                transport=None,
+                follow_redirects=False,
+                trust_env=False,
+                cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+            )
+            if transport is None
+            else self.client
+        )
         self._closed = False
         self._borrowed_transfers = {}
         self._released_clients = weakref.WeakSet()
         self._temporary_tasks = {}
+
+    def _client_for_url(self, url: str) -> httpx.AsyncClient:
+        """Select direct transport for domestic QQ CDNs when no site client is borrowed."""
+        if _should_bypass_env_proxy(url):
+            return self._direct_client
+        return self.client
+
+    async def _platform_local_candidates(
+        self, event, source_id, revision, position, *, kind
+    ) -> tuple[str, ...]:
+        """Return frozen local filesystem candidates recorded with a platform source."""
+        resolver = getattr(self.sources, "asset_local_candidates", None)
+        if not callable(resolver):
+            return ()
+        try:
+            candidates = await resolver(
+                event, source_id, revision, position, kind=kind
+            )
+        except (ValueError, SourceAttachmentUnavailable):
+            return ()
+        return tuple(
+            item for item in (candidates or ()) if isinstance(item, str) and item
+        )
+
+    async def _reuse_same_scope_media(
+        self, scope: str, namespace: str, kind: str, reference: str, max_bytes
+    ) -> OwnedResource | None:
+        """Reuse an already-verified owned file for an identical URL/QQ fileid in the same scope."""
+        if namespace != "platform":
+            return None
+        media_key = _same_source_media_key(reference)
+        if media_key is None:
+            return None
+        async with self.database.get_db() as session:
+            if not hasattr(session, "execute"):
+                return None
+            rows = (
+                await session.execute(
+                    select(
+                        ExternalSourceMedia.position,
+                        ExternalSourceMedia.sha256,
+                        ExternalSourceMedia.owned_path,
+                        SourceRevision.content,
+                    )
+                    .join(
+                        SourceHead,
+                        (SourceHead.scope == ExternalSourceMedia.scope)
+                        & (SourceHead.source_id == ExternalSourceMedia.source_id)
+                        & (SourceHead.revision == ExternalSourceMedia.revision),
+                    )
+                    .join(
+                        SourceRevision,
+                        (SourceRevision.scope == ExternalSourceMedia.scope)
+                        & (SourceRevision.source_id == ExternalSourceMedia.source_id)
+                        & (SourceRevision.revision == ExternalSourceMedia.revision),
+                    )
+                    .where(
+                        ExternalSourceMedia.scope == scope,
+                        ExternalSourceMedia.namespace == "platform",
+                        SourceHead.allowed.is_(True),
+                        SourceHead.conflicted.is_(False),
+                    )
+                    .order_by(text("external_source_media.rowid DESC"))
+                    .limit(128)
+                )
+            ).all()
+        root_resolved = self.root.resolve()
+        for position, sha256, owned_path, raw_content in rows:
+            try:
+                payload = json.loads(raw_content)
+            except (TypeError, ValueError):
+                continue
+            matched = False
+            for asset in payload.get("assets") or ():
+                if (
+                    asset.get("position") == position
+                    and str(asset.get("kind", "")).casefold() == kind
+                    and _same_source_media_key(asset.get("reference", "")) == media_key
+                ):
+                    matched = True
+                    break
+            if not matched:
+                continue
+            try:
+                path = Path(owned_path)
+                if not path.resolve().is_relative_to(root_resolved):
+                    continue
+                return await self._disk(self._resource_info, path, sha256, max_bytes)
+            except ResourceSizeError:
+                raise
+            except (MediaUnavailableError, MediaIntegrityError, OSError, ValueError):
+                continue
+        return None
 
     @staticmethod
     async def _disk(operation, *args):
@@ -597,7 +762,7 @@ class SourceImages:
                 while chunk := source.read(1024 * 1024):
                     size += len(chunk)
                     if max_bytes is not None and size > max_bytes:
-                        raise ValueError(
+                        raise ResourceSizeError(
                             "Original resource exceeds its input allowance"
                         )
                     if output.write(chunk) != len(chunk):
@@ -623,7 +788,7 @@ class SourceImages:
         *,
         kind,
         namespace="platform",
-        timeout=35,
+        timeout=None,
         max_bytes=None,
         client=None,
         headers=None,
@@ -662,6 +827,8 @@ class SourceImages:
             raise RuntimeError("Original source resource owner is closed")
         if kind not in {"image", "video", "record", "file"}:
             raise ValueError("Unsupported original source resource kind")
+        if timeout is None:
+            timeout = default_resource_timeout(kind)
         if max_bytes is None and kind == "image":
             max_bytes = 64 * 1024 * 1024
         if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
@@ -836,12 +1003,30 @@ class SourceImages:
                                 kind == "file"
                                 and not url.startswith(("https://", "http://"))
                             )
+                            or (
+                                not url.startswith(("https://", "http://"))
+                                and Path(url).is_absolute()
+                            )
                         ):
                             # The local path is from this exact frozen platform source.
                             local = Path(
                                 file_uri_to_path(url) if is_file_uri(url) else url
                             )
                         elif not url.startswith(("https://", "http://")):
+                            if namespace == "platform" and _temporary is None:
+                                for candidate in await self._platform_local_candidates(
+                                    event, source_id, revision, position, kind=kind
+                                ):
+                                    try:
+                                        return await self._disk(
+                                            self._copy_resource,
+                                            Path(candidate),
+                                            max_bytes,
+                                        )
+                                    except ResourceSizeError:
+                                        raise
+                                    except (FileNotFoundError, OSError, ValueError):
+                                        continue
                             call = getattr(
                                 getattr(event, "bot", None), "call_action", None
                             )
@@ -904,6 +1089,32 @@ class SourceImages:
                                     "Original local resource file is unavailable"
                                 ) from None
                         elif not (inline or owned):
+                            reused_result = None
+                            if (
+                                namespace == "platform"
+                                and _temporary is None
+                                and url.startswith(("https://", "http://"))
+                            ):
+                                for candidate in await self._platform_local_candidates(
+                                    event, source_id, revision, position, kind=kind
+                                ):
+                                    try:
+                                        reused_result = await self._disk(
+                                            self._copy_resource,
+                                            Path(candidate),
+                                            max_bytes,
+                                        )
+                                        break
+                                    except ResourceSizeError:
+                                        raise
+                                    except (FileNotFoundError, OSError, ValueError):
+                                        continue
+                                if reused_result is None:
+                                    reused_result = await self._reuse_same_scope_media(
+                                        scope, namespace, kind, url, max_bytes
+                                    )
+                            if reused_result is not None:
+                                return reused_result
                             self.root.mkdir(parents=True, exist_ok=True)
 
                             class _FallbackEquivalent(Exception):
@@ -952,7 +1163,10 @@ class SourceImages:
                                                 write=min(remaining, 30.0),
                                                 pool=min(remaining, 15.0),
                                             )
-                                            active_client = client or self.client
+                                            active_client = (
+                                                client
+                                                or self._client_for_url(current_url)
+                                            )
                                             async with asyncio.timeout_at(deadline):
                                                 await _ensure_public_http_target(
                                                     current_url, active_client
@@ -1183,7 +1397,7 @@ class SourceImages:
                         revision,
                         kind,
                         equivalents,
-                        id(client or self.client),
+                        id(client or self._client_for_url(reference)),
                         str(timeout),
                         max_bytes,
                         attempts,
@@ -1534,8 +1748,9 @@ class SourceImages:
                             try:
                                 await self._disk(output.seek, 0)
                                 await self._disk(output.truncate, 0)
-                                await _ensure_public_http_target(value, self.client)
-                                async with self.client.stream(
+                                artifact_client = self._client_for_url(value)
+                                await _ensure_public_http_target(value, artifact_client)
+                                async with artifact_client.stream(
                                     "GET", value, timeout=35, follow_redirects=False
                                 ) as response:
                                     if response.status_code != 200:
@@ -1721,7 +1936,7 @@ class SourceImages:
         *,
         kind,
         namespace="platform",
-        timeout=35,
+        timeout=None,
         native_formats=(),
     ):
         """Prepare complete audio through the same original resource lifecycle.
@@ -1747,6 +1962,8 @@ class SourceImages:
 
         if kind not in {"record", "video"}:
             raise ValueError("Audio representation requires a record/video source")
+        if timeout is None:
+            timeout = default_resource_timeout(kind)
         resource = await self.resource(
             event,
             source_id,
@@ -1839,7 +2056,7 @@ class SourceImages:
         end_ms=None,
         sample_count=None,
         namespace="platform",
-        timeout=35,
+        timeout=None,
         max_bytes=256 * 1024 * 1024,
     ):
         """Read exact complete video frames under the existing resource lifecycle.
@@ -1863,6 +2080,9 @@ class SourceImages:
             ValueError: Source, interval, frame decode or current access is invalid.
         """
         from astrbot.core.utils.source_video import prepare_video, video_index
+
+        if timeout is None:
+            timeout = DEFAULT_VIDEO_RESOURCE_TIMEOUT_SECONDS
 
         resource = await self.resource(
             event,
@@ -1935,7 +2155,7 @@ class SourceImages:
         *,
         kind,
         namespace="platform",
-        timeout=35,
+        timeout=None,
     ):
         """Share mechanical audio/video metadata while rechecking source authority.
 
@@ -1958,6 +2178,8 @@ class SourceImages:
 
         if kind not in {"video", "record"}:
             raise ValueError("Media metadata requires an audio/video source")
+        if timeout is None:
+            timeout = default_resource_timeout(kind)
         resource = await self.resource(
             event,
             source_id,
@@ -2082,7 +2304,11 @@ class SourceImages:
             pending.result()
             await self.reads.close()
         finally:
-            await self.client.aclose()
+            try:
+                await self.client.aclose()
+            finally:
+                if self._direct_client is not self.client:
+                    await self._direct_client.aclose()
         if cancelled:
             raise asyncio.CancelledError
 

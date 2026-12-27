@@ -2198,6 +2198,12 @@
         "type": "bool",
         "default": false
       },
+      "enable_private_auto_parse": {
+        "description": "私聊自动发送解析结果",
+        "hint": "默认关闭：私聊里的视频链接会静默交给猫猫的视频识别链路，不再自动往私聊里发解析卡片和视频；需要下载回传时请发 /下载链接 或直接让猫猫下载。群聊自动解析不受此项影响。",
+        "type": "bool",
+        "default": false
+      },
       "debounce_interval": {
         "description": "防抖秒数",
         "hint": "防抖机制：同一个会话下，防抖时间内不解析那些已经解析过的链接。设为 0 表示不启用防抖机制",

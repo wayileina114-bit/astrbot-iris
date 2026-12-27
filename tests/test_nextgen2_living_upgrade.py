@@ -356,19 +356,31 @@ async def test_living_brief_reaches_only_owner_dm(
             get_config=lambda _: {"timezone": "UTC"},
         )
     )
+    # _prepare may yield after scheduling. Hold only the background loader
+    # so a cold turn must finish independently of the private refresh.
+    cache = hooks.owner_living_cache
+    release = asyncio.Event()
+    refresh_scope = cache._refresh
+
+    async def refresh_after_turn(scope, state):
+        await release.wait()
+        await refresh_scope(scope, state)
+
+    if inject:
+        monkeypatch.setattr(cache, "_refresh", refresh_after_turn)
     request = ProviderRequest(
         prompt=event.get_message_str(),
         conversation=SimpleNamespace(history=[], persona_id=PERSONA),
     )
-    await hooks._prepare(event, request, asyncio.Event(), ())
+    await asyncio.wait_for(hooks._prepare(event, request, asyncio.Event(), ()), 5)
 
     marker = "[主人私聊近况（参考资料）]"
     parts = [part for part in request.extra_user_content_parts if marker in part.text]
     if inject:
         assert not parts
         brief.assert_not_awaited()
-        cache = hooks.owner_living_cache
         (refresh,) = cache._tasks
+        release.set()
         await refresh
 
         event = ChatEvent(sender, group_id)

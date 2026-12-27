@@ -446,7 +446,7 @@ class CompanionVectorJob(SQLModel, table=True):
     configuration_hash: str
     text_hash: str
     state: str
-    values: str | None = Field(default=None, sa_type=Text)
+    values: str | bytes | None = Field(default=None, sa_type=Text)
     created_at: float
     updated_at: float
 

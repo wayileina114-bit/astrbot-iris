@@ -17,6 +17,7 @@ from pathlib import Path
 from time import perf_counter as _perf_counter
 from typing import TypeVar
 
+from astrbot.core.companion.desk_io import desk_read
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 T = TypeVar("T")
@@ -358,9 +359,10 @@ class SoulStateStore:
                     maxima[key] = max(maxima.get(key, 0.0), duration)
                     totals[key] = totals.get(key, 0.0) + duration
 
-    async def _submit_io(self, fn, op):
+    async def _submit_io(self, fn, op, *, offload=None):
         try:
-            return await asyncio.to_thread(self._io_worker, fn, op, _perf_counter())
+            submit = offload or asyncio.to_thread
+            return await submit(self._io_worker, fn, op, _perf_counter())
         except asyncio.CancelledError:
             with self._io_lock:
                 self._io_counters[op]["cancelled"] += 1
@@ -809,7 +811,12 @@ class SoulStateStore:
         return row
 
     async def list_desk_inbox(self, persona_id: str, *, limit: int = 50) -> list[dict]:
-        rows = await self._get(_INBOX_ROWS, (persona_id, time.time(), max(1, min(int(limit), 100))), scope="owner_private")
+        params = (persona_id, time.time(), max(1, min(int(limit), 100)))
+        rows = await self._submit_io(
+            lambda conn: self._select_rows(conn, _INBOX_ROWS, params, "owner_private"),
+            "read",
+            offload=desk_read,
+        )
         return self._decode(rows)
 
     async def read_owner_private_living_rows(self, persona_id: str, now: float, *, domain_hash=None) -> tuple[list[dict], list[dict]]:

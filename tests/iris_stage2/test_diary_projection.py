@@ -120,9 +120,9 @@ async def test_current_views(host, width, tmp_path):  # noqa: F811
     await f.locator('.nso-nav button[title^="手札典籍"]').click()
     await host.wait_for_function("pending.length===1")
     await host.evaluate(
-        "answer(pending.shift().requestId,{state:'available',text:'aaa'})"
+        "answer(pending.shift().requestId,{state:'available',text:'aaa_SECRET_A'})"
     )
-    await f.locator(".dy-body").get_by_text("aaa").wait_for()
+    await f.locator(".dy-body").get_by_text("aaa_SECRET_A").wait_for()
     await host.emulate_media(reduced_motion="no-preference")
     items = f.locator(".dy-item")
     await items.nth(1).evaluate("b=>{b.click();b.click()}")
@@ -131,16 +131,118 @@ async def test_current_views(host, width, tmp_path):  # noqa: F811
     await items.nth(2).click()
     await host.wait_for_function("pending.length===2")
     await host.evaluate(
-        "answer(pending.pop().requestId,{state:'available',text:'ccc'});answer(pending.pop().requestId,{state:'available',text:'bbb'})"
+        "answer(pending.pop().requestId,{state:'available',text:'ccc_NEW_C'});answer(pending.pop().requestId,{state:'available',text:'bbb_SECRET_B'})"
     )
-    await f.locator(".dy-body").get_by_text("ccc").wait_for()
-    assert await f.locator(".dy-body").inner_text() == "ccc"
-    assert await f.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    await f.locator(".dy-body").wait_for(state="attached")
+    # Immediately after entry switch (no animation wait), strictly one .dy-body exists
+    # and the previous diary body must not linger in DOM text or accessibility tree.
+    switch_state = await f.evaluate(
+        """() => ({
+            count: document.querySelectorAll('.dy-body').length,
+            text: document.body.textContent || '',
+            dyText: document.querySelector('.dy-body')?.textContent || '',
+            overflow: document.documentElement.scrollWidth <= innerWidth,
+        })"""
+    )
+    assert switch_state["count"] == 1, switch_state
+    assert switch_state["dyText"] == "ccc_NEW_C"
+    assert "aaa_SECRET_A" not in switch_state["text"]
+    assert "bbb_SECRET_B" not in switch_state["text"]
+    assert switch_state["overflow"]
+    assert "aaa_SECRET_A" not in await f.locator(".dy-reader").aria_snapshot()
     await host.screenshot(path=tmp_path / f"diary{width}.png")
+
+    # Returning unavailable must unmount .dy-body immediately without waiting 220ms.
     await items.nth(2).click()
     await host.wait_for_function("pending.length===1")
     await host.evaluate("answer(pending.pop().requestId,{state:'unavailable'})")
-    await f.locator(".dy-body").wait_for(state="detached")
+    await f.evaluate(
+        "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    )
+    revoked_state = await f.evaluate(
+        """() => ({
+            count: document.querySelectorAll('.dy-body').length,
+            text: document.body.textContent || '',
+        })"""
+    )
+    assert revoked_state["count"] == 0, revoked_state
+    assert "ccc_NEW_C" not in revoked_state["text"]
+    assert "ccc_NEW_C" not in await f.locator(".dy-reader").aria_snapshot()
+
+    # Role/account change via iris:auth-changed must clear the active diary immediately,
+    # and a non-owner unavailable response must leave zero diary bodies rendered.
+    await items.nth(0).click()
+    await host.wait_for_function("pending.length===1")
+    await host.evaluate(
+        "answer(pending.pop().requestId,{state:'available',text:'ddd_ROLE_SECRET'})"
+    )
+    await f.locator(".dy-body").get_by_text("ddd_ROLE_SECRET").wait_for()
+    await host.evaluate(
+        """() => {
+            replies['page/memory/diaries'] = {state: 'unavailable', diaries: []};
+            send({kind: 'auth_changed', reason: 'role_switched'});
+        }"""
+    )
+    await f.evaluate(
+        "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    )
+    role_state = await f.evaluate(
+        """() => ({
+            count: document.querySelectorAll('.dy-body').length,
+            text: document.body.textContent || '',
+        })"""
+    )
+    assert role_state["count"] == 0, role_state
+    assert "ddd_ROLE_SECRET" not in role_state["text"]
+    assert "ddd_ROLE_SECRET" not in await f.locator(".nso-stage").aria_snapshot()
+
+
+@pytest.mark.asyncio
+async def test_diary_rejects_unauthenticated_and_non_owner_bridge_401(
+    host, tmp_path, monkeypatch  # noqa: F811
+):
+    """Verify explicit 401 guard on diary title mutation and bridge 401 fail-closed UI."""
+    from tests.iris_stage2.test_detail_contract import (
+        call_real_page,
+        make_real_page_api,
+    )
+
+    api, soul = make_real_page_api(tmp_path, monkeypatch)
+    try:
+        code, body = await call_real_page(
+            api.memory_diary_title,
+            body={"entry_id": "a" * 64, "expected_revision": 1},
+            username=None,
+        )
+        assert code == 401 and body["state"] == "unauthenticated"
+    finally:
+        await soul.close()
+
+    await host.route(
+        "**/api/plugin/page/bridge-sdk.js",
+        lambda route: route.fulfill(path="astrbot/dashboard/plugin_page_bridge.js"),
+    )
+    await host.evaluate(
+        """() => {
+            hold.push('page/memory/diaries', 'page/memory/diaries/detail');
+            const f = document.createElement('iframe');
+            f.src = '/companion/index.html#diaries';
+            document.body.appendChild(f);
+        }"""
+    )
+    await host.wait_for_function(
+        "pending.some(p => p.endpoint === 'page/memory/diaries')"
+    )
+    await host.evaluate(
+        """() => {
+            const req = pending.splice(pending.findIndex(p => p.endpoint === 'page/memory/diaries'), 1)[0];
+            send({kind: 'response', requestId: req.requestId, ok: false, status: 401, error: 'Unauthorized'});
+        }"""
+    )
+    f = host.frames[1]
+    await f.locator('.nso-banner[data-error-kind="unauthorized"]').wait_for()
+    assert await f.locator(".dy-body").count() == 0
+    assert await f.locator(".dy-item").count() == 0
 
 
 @pytest.mark.asyncio

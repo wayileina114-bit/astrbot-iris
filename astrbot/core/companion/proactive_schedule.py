@@ -15,7 +15,8 @@ from datetime import UTC, datetime, timedelta
 from datetime import time as local_time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.exc import OperationalError
 
 from astrbot import logger
 from astrbot.core.db.po import (
@@ -273,6 +274,7 @@ class HostProactiveSchedule:
         self._task = None
         self._closed = False
         self._history_pending = False
+        self._owner_activity_snapshot = None
         self._policy = self._config
 
     def _config(self):
@@ -626,6 +628,41 @@ class HostProactiveSchedule:
             else set()
         )
 
+    async def _last_owner_inbound(self, now_ts, owner_ids):
+        """Reuse a clock only while both source stamps and its time window hold."""
+        async with self.database.get_db() as session:
+            await session.execute(text("BEGIN"))
+            try:
+                stamps = (
+                    await session.execute(
+                        text(
+                            "SELECT (SELECT version FROM _companion_authority_stamp WHERE id = 1), "
+                            "(SELECT version FROM _companion_scope_stamp WHERE scope = '__all__')"
+                        )
+                    )
+                ).one()
+            except OperationalError as exc:
+                if "no such table: _companion_" not in str(exc.orig):
+                    raise
+                stamps = (None, None)
+            stable = all(type(value) is int for value in stamps)
+            key = (self.database, session.bind, frozenset(owner_ids), tuple(stamps))
+            cached = self._owner_activity_snapshot
+            if stable and cached is not None and cached[0] == key:
+                _, start, stop, latest = cached
+                if start <= now_ts and (stop is None or now_ts < stop):
+                    return latest
+            self._owner_activity_snapshot = None
+            inbox = _inbound_activity_query(now_ts, clock_bounds=True).where(
+                func.json_extract(SourceHead.scope, "$[3]")
+                == MessageType.FRIEND_MESSAGE.value,
+                func.json_extract(SourceHead.scope, "$[4]").in_(tuple(owner_ids)),
+            )
+            latest, future = (await session.execute(inbox)).one()
+            if stable:
+                self._owner_activity_snapshot = (key, now_ts, future, latest)
+            return latest
+
     async def _active_chat_defer_until(self, now, config):
         """Return a deferral timestamp when an active conversation is still warm."""
         window = config["active_chat_defer_seconds"]
@@ -659,16 +696,7 @@ class HostProactiveSchedule:
         owner_ids = self._owner_ids()
         if owner_ids:
             try:
-                async with self.database.get_db() as session:
-                    inbox = _inbound_activity_query(now_ts).where(
-                        func.json_extract(SourceHead.scope, "$[3]")
-                        == MessageType.FRIEND_MESSAGE.value,
-                        func.json_extract(SourceHead.scope, "$[4]").in_(
-                            tuple(owner_ids)
-                        ),
-                    )
-                    for stamp in await session.scalars(inbox):
-                        consider(stamp)
+                consider(await self._last_owner_inbound(now_ts, owner_ids))
             except Exception as exc:
                 logger.debug(
                     "Active-chat owner source check unavailable (%s)",
