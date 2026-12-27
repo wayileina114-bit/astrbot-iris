@@ -1,4 +1,6 @@
+import base64
 import re
+from array import array
 from urllib.parse import urlparse
 
 import httpx
@@ -50,23 +52,41 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
 
     async def get_embedding(self, text: str) -> list[float]:
         """获取文本的嵌入"""
-        kwargs = self._embedding_kwargs()
-        embedding = await self.client.embeddings.create(
-            input=text,
-            model=self.model,
-            **kwargs,
-        )
-        return embedding.data[0].embedding
+        return (await self._request_embeddings(text))[0]
 
     async def get_embeddings(self, text: list[str]) -> list[list[float]]:
-        """批量获取文本的嵌入"""
-        kwargs = self._embedding_kwargs()
-        embeddings = await self.client.embeddings.create(
+        """Return the provider's batch in response order."""
+        return await self._request_embeddings(text)
+
+    async def _request_embeddings(self, text: str | list[str]) -> list[list[float]]:
+        """Decode the SDK's default wire format without importing NumPy.
+
+        Args:
+            text: Original single input or batch, unchanged.
+
+        Returns:
+            Native float32 values expanded to Python floats, or the original
+            numeric arrays for compatible servers that return JSON.
+
+        Raises:
+            ValueError: The response is empty or a binary vector is malformed.
+        """
+        response = await self.client.embeddings.create(
             input=text,
             model=self.model,
-            **kwargs,
+            encoding_format="base64",
+            **self._embedding_kwargs(),
         )
-        return [item.embedding for item in embeddings.data]
+        if not response.data:
+            raise ValueError("No embedding data received")
+        # A specified format bypasses SDK post-processing. Mirror its standard
+        # library branch for strings only, including mixed-format batches.
+        return [
+            array("f", base64.b64decode(item.embedding)).tolist()
+            if isinstance(item.embedding, str)
+            else item.embedding
+            for item in response.data
+        ]
 
     def _embedding_kwargs(self) -> dict:
         """Build optional embedding request parameters."""

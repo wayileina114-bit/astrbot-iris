@@ -29,6 +29,11 @@ class ContentSafetyCheckStage(Stage):
         check_text: str | None = None,
     ) -> AsyncGenerator[None, None]:
         """检查内容安全"""
+        if (
+            type(self.strategy_selector) is StrategySelector
+            and not self.strategy_selector.enabled_strategies
+        ):
+            return
         if check_text is None:
             texts = [event.get_message_str()]
             reply_parser = ReplyChainParser()

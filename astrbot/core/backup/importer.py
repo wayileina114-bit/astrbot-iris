@@ -7,6 +7,8 @@
 - 版本匹配时也需要用户确认
 """
 
+import base64
+import binascii
 import collections
 import hashlib
 import json
@@ -114,6 +116,33 @@ def _load_platform_stats_invalid_count_warn_limit() -> int:
 PLATFORM_STATS_INVALID_COUNT_WARN_LIMIT = (
     _load_platform_stats_invalid_count_warn_limit()
 )
+_BACKUP_BYTES_KEY = "__astrbot_bytes__"
+
+
+def _decode_backup_bytes(value: Any) -> bytes:
+    """Decode a strict binary envelope produced by the backup exporter.
+
+    Args:
+        value: JSON object stored in a binary-capable database field.
+
+    Returns:
+        The original bytes.
+
+    Raises:
+        ValueError: If the envelope is malformed or not valid base64.
+    """
+    if not isinstance(value, dict) or set(value) != {_BACKUP_BYTES_KEY}:
+        raise ValueError("Invalid binary value in backup")
+    encoded = value[_BACKUP_BYTES_KEY]
+    if not isinstance(encoded, str):
+        raise ValueError("Invalid binary encoding in backup")
+    try:
+        decoded = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+        raise ValueError("Invalid base64 binary value in backup") from exc
+    if base64.b64encode(decoded).decode("ascii") != encoded:
+        raise ValueError("Non-canonical base64 binary value in backup")
+    return decoded
 
 
 class _InvalidCountWarnLimiter:
@@ -793,6 +822,18 @@ class AstrBotImporter:
                     table_name,
                     duplicate_count,
                 )
+            return normalized_rows
+        if table_name == "companion_vector_jobs":
+            normalized_rows = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    normalized_rows.append(row)
+                    continue
+                values = row.get("values")
+                if values is not None and not isinstance(values, str):
+                    row = dict(row)
+                    row["values"] = _decode_backup_bytes(values)
+                normalized_rows.append(row)
             return normalized_rows
         return rows
 

@@ -90,6 +90,8 @@ except ImportError:
 
 _TEXT_HASH_CACHE_MAX_ENTRIES = 4096
 _TEXT_HASH_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_SQLITE_HAS_OCTET_LENGTH = sqlite3.sqlite_version_info >= (3, 43, 0)
+_VECTOR_MISS_FETCH_BATCH = 64
 MAX_VECTOR_AUTO_RETRIES = 2
 _VECTOR_RETRY_BACKOFF_SECONDS = (30.0, 120.0)
 
@@ -821,6 +823,7 @@ class MemoryVectorIndex:
                         )
                     )
                 await session.commit()
+                self._evict_cached_job(domain, job_id)
             try:
                 current = self.vectors._route("embedding")
                 if (
@@ -929,6 +932,7 @@ class MemoryVectorIndex:
                     job.values = serialized_values if valid else None
                     job.updated_at = self._clock()
                     await session.commit()
+                    self._evict_cached_job(domain, job_id)
                     if valid:
                         self.reset_retry_state(domain, job_id)
                     return {"state": job.state}
@@ -969,6 +973,17 @@ class MemoryVectorIndex:
                     "Memory embedding outcome unknown (%s)", type(exc).__name__
                 )
                 return {"state": "unknown"}
+
+    def _evict_cached_job(self, domain: str, job_id: str) -> None:
+        """Drop any cached decoded vectors belonging to ``(domain, job_id)``."""
+        cache = self._vector_values_cache
+        stale_keys = [
+            key for key in cache if key[0] == domain and key[1] == job_id
+        ]
+        for key in stale_keys:
+            entry = cache.pop(key, None)
+            if entry is not None:
+                self._vector_cache_bytes -= entry[2]
 
     def _current_values(
         self,
@@ -1135,27 +1150,47 @@ class MemoryVectorIndex:
         effective_max_chars = (
             self._effective_embedding_max_chars() if records else 0
         )
+        use_octet_length = bool(_SQLITE_HAS_OCTET_LENGTH)
         if records:
-            # Filter before transferring large JSON coordinates. Personal notes
-            # may span several domains, so use the authorized revision pairs.
-            statement = select(CompanionVectorJob).where(
+            # Scan lightweight metadata + octet_length(values) first so hot
+            # cache hits never read overflow LOB pages from SQLite (>=3.43.0).
+            # On older SQLite builds fall back to full values projection.
+            values_col = (
+                func.octet_length(CompanionVectorJob.values).label(
+                    "_iris_values_bytes"
+                )
+                if use_octet_length
+                else CompanionVectorJob.values
+            )
+            meta_statement = select(
+                CompanionVectorJob.domain,
+                CompanionVectorJob.identity,
+                CompanionVectorJob.memory_id,
+                CompanionVectorJob.memory_revision,
+                CompanionVectorJob.provider_id,
+                CompanionVectorJob.configuration_hash,
+                CompanionVectorJob.text_hash,
+                CompanionVectorJob.state,
+                values_col,
+                CompanionVectorJob.updated_at,
+            ).where(
                 CompanionVectorJob.domain == domain,
                 CompanionVectorJob.configuration_hash == fingerprint,
                 CompanionVectorJob.state == "complete",
             )
             if native_entry_id is not None:
-                statement = statement.where(
+                meta_statement = meta_statement.where(
                     CompanionVectorJob.memory_id == native_entry_id
                 )
             if len(records) <= 400:
-                statement = statement.where(
+                meta_statement = meta_statement.where(
                     tuple_(
                         CompanionVectorJob.memory_id,
                         CompanionVectorJob.memory_revision,
                     ).in_([(key, item[0]) for key, item in records.items()])
                 )
             elif kind == "memory":
-                statement = statement.join(
+                meta_statement = meta_statement.join(
                     CompanionHead,
                     (CompanionHead.domain == CompanionVectorJob.domain)
                     & (CompanionHead.kind == "memory")
@@ -1173,29 +1208,28 @@ class MemoryVectorIndex:
             scan_evict = native_entry_id is not None or len(records) <= 256
             cache_ref = self._vector_values_cache
 
-            def consume(job):
-                nonlocal cache_hits, cache_misses, raw_value_bytes
-                record = records.get(job.memory_id)
-                if record is None or record[0] != job.memory_revision:
-                    return
+            def _expected_hash_for(meta):
+                record = records.get(meta.memory_id)
+                if record is None or record[0] != meta.memory_revision:
+                    return None
                 # Recreate the authorized projection. A repaired row or a new
                 # feature limit can preserve the same entry ID and revision.
-                hash_key = (job.memory_id, job.memory_revision)
+                hash_key = (meta.memory_id, meta.memory_revision)
                 expected_hash = tx_hashes.get(hash_key)
                 if expected_hash is None:
-                    raw_entry = raw_payloads.get(job.memory_id)
+                    raw_entry = raw_payloads.get(meta.memory_id)
                     raw_payload_str = (
                         raw_entry[1]
                         if raw_entry is not None
-                        and raw_entry[0] == job.memory_revision
+                        and raw_entry[0] == meta.memory_revision
                         and isinstance(raw_entry[1], str)
                         else None
                     )
                     cache_key = (
                         domain,
                         kind,
-                        job.memory_id,
-                        job.memory_revision,
+                        meta.memory_id,
+                        meta.memory_revision,
                         effective_max_chars,
                     )
                     if raw_payload_str is not None:
@@ -1234,69 +1268,153 @@ class MemoryVectorIndex:
                                     )
                                     self._text_hash_cache_bytes -= evicted[2]
                     tx_hashes[hash_key] = expected_hash
-                if expected_hash != job.text_hash:
-                    return
-                raw_bytes = (
-                    job.values.encode("utf-8")
-                    if isinstance(job.values, str)
-                    else bytes(job.values)
-                    if isinstance(job.values, (bytes, bytearray, memoryview))
-                    else None
-                )
-                raw_bytes_len = len(raw_bytes) if raw_bytes is not None else 0
-                raw_digest = (
-                    hashlib.sha256(raw_bytes).digest() if raw_bytes is not None else None
-                )
-                if timing is not None and raw_bytes_len:
-                    raw_value_bytes += raw_bytes_len
+                return expected_hash
+
+            def _make_item(meta, values):
+                return {
+                    "memory_id": meta.memory_id,
+                    "memory_revision": meta.memory_revision,
+                    "provider_id": meta.provider_id,
+                    "configuration_hash": meta.configuration_hash,
+                    "text_hash": meta.text_hash,
+                    "values": values,
+                }
+
+            pending: list[tuple[object, object | None]] = []
+            pending_misses: list[tuple[int, object]] = []
+
+            async def _flush_pending():
+                nonlocal cache_misses, raw_value_bytes
+                if pending_misses:
+                    miss_ids = [meta.identity for _, meta in pending_misses]
+                    fetched_rows = (
+                        (
+                            await session.execute(
+                                select(CompanionVectorJob).where(
+                                    CompanionVectorJob.domain == domain,
+                                    CompanionVectorJob.identity.in_(miss_ids),
+                                    CompanionVectorJob.configuration_hash
+                                    == fingerprint,
+                                    CompanionVectorJob.state == "complete",
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    by_id = {job.identity: job for job in fetched_rows}
+                    for slot_idx, meta in pending_misses:
+                        cache_misses += 1
+                        job = by_id.get(meta.identity)
+                        if job is None:
+                            continue
+                        if timing is not None:
+                            if isinstance(job.values, str):
+                                raw_value_bytes += len(job.values.encode("utf-8"))
+                            elif isinstance(job.values, (bytes, bytearray, memoryview)):
+                                raw_value_bytes += len(job.values)
+                        values = self._current_values(
+                            domain, job, dim, allow_evict=scan_evict
+                        )
+                        if values is not None:
+                            pending[slot_idx] = (job, values)
+                    pending_misses.clear()
+                for meta_or_job, values in pending:
+                    if values is not None:
+                        found.append(_make_item(meta_or_job, values))
+                        if len(found) == maximum:
+                            break
+                pending.clear()
+
+            async for meta in _job_meta_pages_keyset(
+                session,
+                meta_statement,
+                max_items=maximum,
+                include_values=not use_octet_length,
+            ):
+                expected_hash = _expected_hash_for(meta)
+                if expected_hash is None or expected_hash != meta.text_hash:
+                    continue
                 hit_key = (
                     domain,
-                    job.identity,
-                    job.memory_id,
-                    job.memory_revision,
-                    job.text_hash,
-                    job.configuration_hash,
-                    job.updated_at,
+                    meta.identity,
+                    meta.memory_id,
+                    meta.memory_revision,
+                    meta.text_hash,
+                    meta.configuration_hash,
+                    meta.updated_at,
                     dim,
                 )
                 hit_entry = cache_ref.get(hit_key)
-                if (
-                    hit_entry is not None
-                    and raw_digest is not None
-                    and hit_entry[0] == raw_digest
-                    and (len(hit_entry) < 4 or hit_entry[3] == raw_bytes_len)
-                    and getattr(job, "dimension", None) in (None, len(hit_entry[1]))
-                ):
-                    cache_ref.move_to_end(hit_key)
-                    values = hit_entry[1]
-                    cache_hits += 1
-                else:
-                    cache_misses += 1
-                    values = self._current_values(
-                        domain,
-                        job,
-                        dim,
-                        allow_evict=scan_evict,
-                        _raw_digest=raw_digest,
-                        _raw_bytes_len=raw_bytes_len,
+                if not use_octet_length:
+                    if (
+                        not isinstance(meta.values, (str, bytes, bytearray, memoryview))
+                        or not meta.values
+                    ):
+                        continue
+                    meta_raw_bytes = (
+                        meta.values.encode("utf-8")
+                        if isinstance(meta.values, str)
+                        else bytes(meta.values)
                     )
-                if values is None:
-                    return
-                found.append(
-                    {
-                        "memory_id": job.memory_id,
-                        "memory_revision": job.memory_revision,
-                        "provider_id": job.provider_id,
-                        "configuration_hash": job.configuration_hash,
-                        "text_hash": job.text_hash,
-                        "values": values,
-                    }
-                )
-
-            async for job in _job_pages_keyset(session, statement, max_items=maximum):
-                consume(job)
-                if len(found) == maximum:
-                    break
+                    meta_raw_len = len(meta_raw_bytes)
+                    meta_raw_digest = hashlib.sha256(meta_raw_bytes).digest()
+                    if timing is not None:
+                        raw_value_bytes += meta_raw_len
+                    if (
+                        hit_entry is not None
+                        and hit_entry[0] == meta_raw_digest
+                        and (len(hit_entry) < 4 or hit_entry[3] == meta_raw_len)
+                    ):
+                        cache_ref.move_to_end(hit_key)
+                        cache_hits += 1
+                        values = hit_entry[1]
+                    else:
+                        cache_misses += 1
+                        values = self._current_values(
+                            domain,
+                            meta,
+                            dim,
+                            allow_evict=scan_evict,
+                            _raw_digest=meta_raw_digest,
+                            _raw_bytes_len=meta_raw_len,
+                        )
+                    if values is not None:
+                        found.append(_make_item(meta, values))
+                        if len(found) == maximum:
+                            break
+                    continue
+                if meta.values_bytes is None or meta.values_bytes <= 0:
+                    continue
+                cached_byte_len = None
+                if hit_entry is not None:
+                    cached_byte_len = (
+                        hit_entry[3]
+                        if len(hit_entry) >= 4
+                        else len(hit_entry[0].encode("utf-8"))
+                        if isinstance(hit_entry[0], str)
+                        else None
+                    )
+                if hit_entry is not None and cached_byte_len == meta.values_bytes:
+                    cache_ref.move_to_end(hit_key)
+                    cache_hits += 1
+                    pending.append((meta, hit_entry[1]))
+                else:
+                    if hit_entry is not None:
+                        # Byte length changed in place even if updated_at matched.
+                        self._vector_cache_bytes -= hit_entry[2]
+                        del cache_ref[hit_key]
+                    pending_misses.append((len(pending), meta))
+                    pending.append((meta, None))
+                if (
+                    len(pending_misses) >= _VECTOR_MISS_FETCH_BATCH
+                    or len(found) + len(pending) >= maximum
+                ):
+                    await _flush_pending()
+                    if len(found) == maximum:
+                        break
+            if pending and len(found) < maximum:
+                await _flush_pending()
         if kind == "memory":
             indexed = {item["memory_id"] for item in found}
             legacy_unindexed = {
@@ -1875,6 +1993,7 @@ class MemoryVectorIndex:
             invalidated_count = 0
             preserved_unknown_count = 0
             now = time.time()
+            invalidated_jobs: list[tuple[str, str]] = []
             for job in jobs:
                 if job.state in {"unknown", "requested"}:
                     preserved_unknown_count += 1
@@ -1899,8 +2018,11 @@ class MemoryVectorIndex:
                     job.state = "stale"
                     job.values = None
                     job.updated_at = now
+                    invalidated_jobs.append((domain, job.identity))
                     invalidated_count += 1
             await session.commit()
+            for inv_domain, inv_id in invalidated_jobs:
+                self._evict_cached_job(inv_domain, inv_id)
         integrity = await self.verify_scope_integrity(event, kind=kind)
         if trigger_backfill and route is not None:
             self._last_backfill.pop(
@@ -1941,13 +2063,23 @@ class MemoryVectorIndex:
             raise asyncio.CancelledError
 
 
-async def _job_pages_keyset(session, statement, *, max_items=None):
-    """Keyset-paginated O(N) scan preserving (updated_at DESC, rowid ASC) order.
+async def _job_meta_pages_keyset(
+    session, statement, *, max_items=None, include_values: bool = False
+):
+    """Keyset-paginated O(N) metadata scan without loading ``values`` LOBs.
 
     First page is capped at 32 rows so small candidate limits never materialize
-    large result sets. Subsequent pages scale up to 128 rows to minimize
-    aiosqlite round-trips while keeping no cursor open across yields.
+    large result sets; subsequent pages scale up to 128 rows while preserving
+    ``(updated_at DESC, rowid ASC)`` order with no cursor kept open across yields.
+    Note: without a schema hash column, cache freshness relies on metadata
+    columns, explicit in-process eviction on write, and ``octet_length(values)``
+    (or direct ``values`` comparison when ``include_values=True`` on SQLite
+    ``< 3.43.0``); an out-of-band raw SQL update that preserves both
+    ``updated_at`` and exact byte length requires a schema-level content digest
+    or explicit cache clear.
     """
+    from types import SimpleNamespace
+
     rowid_col = literal_column("companion_vector_jobs.rowid")
     base = statement.add_columns(rowid_col.label("_iris_rowid")).order_by(
         CompanionVectorJob.updated_at.desc(),
@@ -1972,14 +2104,39 @@ async def _job_pages_keyset(session, statement, *, max_items=None):
         else:
             query = base.limit(page_size)
         rows = (await session.execute(query)).all()
-        for job, rowid in rows:
+        for row in rows:
+            (
+                domain,
+                identity,
+                memory_id,
+                memory_revision,
+                provider_id,
+                configuration_hash,
+                text_hash,
+                state,
+                values_or_bytes,
+                updated_at,
+                rowid,
+            ) = row
             yielded_count += 1
-            yield job
-            if rowid is None or job.updated_at is None:
+            yield SimpleNamespace(
+                domain=domain,
+                identity=identity,
+                memory_id=memory_id,
+                memory_revision=memory_revision,
+                provider_id=provider_id,
+                configuration_hash=configuration_hash,
+                text_hash=text_hash,
+                state=state,
+                values_bytes=None if include_values else values_or_bytes,
+                values=values_or_bytes if include_values else None,
+                updated_at=updated_at,
+            )
+            if rowid is None or updated_at is None:
                 if offset_fallback is None:
                     offset_fallback = yielded_count
             else:
-                last_ts = job.updated_at
+                last_ts = updated_at
                 last_rowid = rowid
         if len(rows) < page_size:
             return

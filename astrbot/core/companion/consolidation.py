@@ -1,6 +1,7 @@
 """Scoped, low-lineage batch review and dossier consolidation over unreviewed reflections."""
 
 import asyncio
+import copy
 import hashlib
 import json
 import re
@@ -19,7 +20,7 @@ from astrbot.core.db.po import (
     SourceHead,
     SourceRevision,
 )
-from astrbot.core.exceptions import ProviderNotFoundError
+from astrbot.core.exceptions import NativeInputRecalled, ProviderNotFoundError
 from astrbot.core.provider.sources.request_retry import (
     _is_retryable_provider_request_error,
 )
@@ -253,6 +254,67 @@ def _proposal_memory_type(proposal) -> str | None:
     return "observation"
 
 
+class _DiaryRejectionError(ValueError):
+    """Internal ValueError carrying a closed, non-sensitive rejection code."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def _diary_rejection_code(exc: ValueError) -> str:
+    if isinstance(exc, _DiaryRejectionError):
+        return exc.code
+    msg = str(exc)
+    if msg in {
+        "Feedback does not match the prepared input",
+        "Technical execution has no actual owned grant",
+        "Technical execution grant is stale or cancelled",
+        "Technical execution interpretation source changed",
+    }:
+        return "preparation_mismatch"
+    if msg in {
+        "Current generation source is no longer available",
+        "Prepared input source is unavailable",
+        "Technical execution source is no longer available",
+        "Diary source is no longer available",
+    }:
+        return "source_unavailable"
+    if msg in {
+        "Diary correction revision is stale",
+        "Read the current daily entry before revising it",
+    }:
+        return "stale_revision"
+    if msg.startswith("Invalid diary ") or msg in {
+        "Unknown diary feedback fields",
+        "Diary entry_id does not match day",
+    }:
+        return "invalid_command"
+    return "validation_failed"
+
+
+def _scoped_write_event(event, message_id, *, sender_id=None):
+    """Clone an event for scoped writes without mutating the caller's event."""
+    clone = copy.copy(event)
+    raw_extras = getattr(event, "_extras", None)
+    extras = copy.copy(raw_extras) if isinstance(raw_extras, dict) else {}
+    extras["_companion_history_binding"] = None
+    extras["_companion_injection_sources"] = None
+    clone.__dict__["_extras"] = extras
+    message_obj = getattr(event, "message_obj", None)
+    if message_obj is not None:
+        message_copy = copy.copy(message_obj)
+        message_copy.message_id = message_id
+        sender = getattr(message_obj, "sender", None)
+        if sender is not None:
+            sender_copy = copy.copy(sender)
+            if sender_id is not None:
+                sender_copy.user_id = sender_id
+            message_copy.sender = sender_copy
+        clone.message_obj = message_copy
+    return clone
+
+
 def _ground_interpretation(item, sources, owner_id, self_id):
     """Translate optional extraction metadata without granting new source authority."""
     if not isinstance(item, dict) or not {
@@ -334,6 +396,25 @@ def _parse_json_object(raw: str) -> dict:
     return parsed
 
 
+def pending_capture_minimum(configuration) -> int | None:
+    """Resolve the static capture filters shared by the scan and its scheduler.
+
+    Args:
+        configuration: Live companion configuration.
+
+    Returns:
+        The minimum eligible text length, or None when capture is disabled.
+    """
+    memory = configuration.get("memory", {})
+    if (
+        not capability_enabled(configuration, "memory")
+        or not configured_flag(memory, "memory_capture", "enabled")
+        or not configured_flag(memory, "memory_capture", "capture_user_messages")
+    ):
+        return None
+    return automatic_capture_minimum(memory)
+
+
 class CompanionConsolidator:
     """Consolidate unreviewed reflections using bounded inputs so lineage stays minimal."""
 
@@ -343,14 +424,9 @@ class CompanionConsolidator:
     async def pending_summary(self) -> list[dict]:
         """Return per-domain counts of statically eligible unreviewed reflections."""
         configuration = getattr(self.authority.context, "companion_configuration", {})
-        memory = configuration.get("memory", {})
-        if (
-            not capability_enabled(configuration, "memory")
-            or not configured_flag(memory, "memory_capture", "enabled")
-            or not configured_flag(memory, "memory_capture", "capture_user_messages")
-        ):
+        minimum = pending_capture_minimum(configuration)
+        if minimum is None:
             return []
-        minimum = automatic_capture_minimum(memory)
         reviewed = aliased(CompanionHead)
         ref_elem = func.json_each(CompanionRevision.source_refs).table_valued(
             "key", "value"
@@ -1086,102 +1162,128 @@ class CompanionConsolidator:
                 event, day_input, llm_call=llm_call, provider_timeout=provider_timeout
             )
         day = day_input["day"]
-        persona_prompt = await self._load_persona_prompt(event)
-        system_prompt = STANDALONE_DIARY_SYSTEM_PROMPT
-        if persona_prompt:
-            system_prompt = (
-                f"[Persona voice]\n{persona_prompt}\n\n{STANDALONE_DIARY_SYSTEM_PROMPT}"
+        try:
+            persona_prompt = await self._load_persona_prompt(event)
+            system_prompt = STANDALONE_DIARY_SYSTEM_PROMPT
+            if persona_prompt:
+                system_prompt = (
+                    f"[Persona voice]\n{persona_prompt}\n\n{STANDALONE_DIARY_SYSTEM_PROMPT}"
+                )
+            user_payload = {"today": today.isoformat(), "diary": day_input}
+            user_prompt = json.dumps(
+                user_payload, ensure_ascii=False, separators=(",", ":")
             )
-        user_payload = {"today": today.isoformat(), "diary": day_input}
-        user_prompt = json.dumps(
-            user_payload, ensure_ascii=False, separators=(",", ":")
-        )
-        if llm_call is not None:
-            raw_output = await llm_call(system_prompt, user_prompt)
-        else:
-            provider_id = await self._resolve_provider_id(event)
-            if not provider_id:
+            if llm_call is not None:
+                raw_output = await llm_call(system_prompt, user_prompt)
+            else:
+                provider_id = await self._resolve_provider_id(event)
+                if not provider_id:
+                    return {
+                        "state": "provider_unavailable",
+                        "day": day,
+                        "diary": None,
+                        "errors": ["No consolidation provider configured"],
+                    }
+                response = await self.authority.context.llm_generate(
+                    chat_provider_id=provider_id,
+                    umo=event.unified_msg_origin,
+                    contexts=[],
+                    system_prompt=system_prompt,
+                    prompt=user_prompt,
+                    stream=False,
+                    request_max_retries=1,
+                    **(
+                        {"request_timeout": provider_timeout}
+                        if provider_timeout is not None
+                        else {}
+                    ),
+                )
+                raw_output = getattr(response, "completion_text", "") or ""
+            try:
+                decision = _parse_json_object(raw_output)
+            except (TypeError, ValueError) as exc:
                 return {
-                    "state": "provider_unavailable",
+                    "state": "invalid_output",
                     "day": day,
                     "diary": None,
-                    "errors": ["No consolidation provider configured"],
+                    "errors": [f"Invalid diary JSON: {exc}"],
                 }
-            response = await self.authority.context.llm_generate(
-                chat_provider_id=provider_id,
-                umo=event.unified_msg_origin,
-                contexts=[],
-                system_prompt=system_prompt,
-                prompt=user_prompt,
-                stream=False,
-                request_max_retries=1,
-                **(
-                    {"request_timeout": provider_timeout}
-                    if provider_timeout is not None
-                    else {}
-                ),
-            )
-            raw_output = getattr(response, "completion_text", "") or ""
-        try:
-            decision = _parse_json_object(raw_output)
-        except (TypeError, ValueError) as exc:
+            diary = decision.get("diary")
+            if diary is None:
+                return {"state": "skipped", "day": day, "diary": None, "errors": []}
+            errors: list[str] = []
+            diary_outcome = None
+            try:
+                if not isinstance(diary, dict):
+                    raise _DiaryRejectionError("invalid_proposal")
+                if not self.authority.journal.is_diary_owner(event):
+                    raise _DiaryRejectionError("not_owner")
+                if self.authority.domain(event) != diary_prepared.domain:
+                    raise _DiaryRejectionError("domain_mismatch")
+                title = diary.get("title")
+                write_event = _scoped_write_event(event, diary_prepared.current_id)
+                diary_outcome = await self.authority.write_diary(
+                    write_event,
+                    diary_prepared,
+                    [
+                        {
+                            "key": day,
+                            "day": day,
+                            "operation": "write",
+                            "content": diary.get("content"),
+                            "source_ids": diary.get("source_ids"),
+                            **(
+                                {"title": title}
+                                if isinstance(title, str) and title.strip()
+                                else {}
+                            ),
+                        }
+                    ],
+                )
+            except NativeInputRecalled as exc:
+                code = "source_recalled"
+                if not await self.authority.read_diary(event, day=day):
+                    logger.warning(
+                        "Companion diary backfill rejected (code=%s, error=%s)",
+                        code,
+                        type(exc).__name__,
+                    )
+                    errors.append(f"diary_rejected: {code}")
+                else:
+                    logger.info(
+                        "Companion diary backfill skipped; entry already exists (code=%s)",
+                        code,
+                    )
+            except ValueError as exc:
+                code = _diary_rejection_code(exc)
+                already_exists = code not in {"not_owner", "domain_mismatch"} and bool(
+                    await self.authority.read_diary(event, day=day)
+                )
+                if not already_exists:
+                    logger.warning(
+                        "Companion diary backfill rejected (code=%s, error=%s)",
+                        code,
+                        type(exc).__name__,
+                    )
+                    errors.append(f"diary_rejected: {code}")
+                else:
+                    logger.info(
+                        "Companion diary backfill skipped; entry already exists (code=%s)",
+                        code,
+                    )
+            state = "completed" if not errors else "partial"
+            if errors:
+                logger.warning("Companion diary backfill finished with issues: %s", errors)
             return {
-                "state": "invalid_output",
+                "state": state,
                 "day": day,
-                "diary": None,
-                "errors": [f"Invalid diary JSON: {exc}"],
+                "diary": diary_outcome,
+                "errors": errors,
             }
-        diary = decision.get("diary")
-        if diary is None:
-            return {"state": "skipped", "day": day, "diary": None, "errors": []}
-        errors: list[str] = []
-        diary_outcome = None
-        prior_binding = event.get_extra("_companion_history_binding")
-        prior_injection = event.get_extra("_companion_injection_sources")
-        prior_mid = event.message_obj.message_id
-        event.set_extra("_companion_history_binding", None)
-        event.set_extra("_companion_injection_sources", None)
-        event.message_obj.message_id = diary_prepared.current_id
-        try:
-            if not isinstance(diary, dict) or not self.authority.journal.is_diary_owner(
-                event
-            ):
-                raise ValueError("Diary proposal no longer matches its preparation")
-            title = diary.get("title")
-            diary_outcome = await self.authority.write_diary(
-                event,
-                diary_prepared,
-                [
-                    {
-                        "key": day,
-                        "day": day,
-                        "operation": "write",
-                        "content": diary.get("content"),
-                        "source_ids": diary.get("source_ids"),
-                        **(
-                            {"title": title}
-                            if isinstance(title, str) and title.strip()
-                            else {}
-                        ),
-                    }
-                ],
-            )
-        except ValueError:
-            if not await self.authority.read_diary(event, day=day):
-                errors.append("diary_rejected")
         finally:
-            event.message_obj.message_id = prior_mid
-            event.set_extra("_companion_history_binding", prior_binding)
-            event.set_extra("_companion_injection_sources", prior_injection)
-        state = "completed" if not errors else "partial"
-        if errors:
-            logger.warning("Companion diary backfill finished with issues: %s", errors)
-        return {
-            "state": state,
-            "day": day,
-            "diary": diary_outcome,
-            "errors": errors,
-        }
+            self.authority.journal.clear_prepared_day_vitality(
+                diary_prepared.domain, day
+            )
 
     async def consolidate(
         self,
@@ -1228,9 +1330,48 @@ class CompanionConsolidator:
                 quiet_receipt = {"diary": result["diary"], "diary_skipped": False,
                                  "errors": result["errors"]}
             diary_input = None
+        try:
+            return await self._consolidate_prepared(
+                event,
+                prepared=prepared,
+                batch_items=batch_items,
+                today=today,
+                zone=zone,
+                diary_input=diary_input,
+                quiet_receipt=quiet_receipt,
+                quiet_result=result if quiet_receipt else None,
+                dry_run=dry_run,
+                update_dossier=update_dossier,
+                llm_call=llm_call,
+                provider_timeout=provider_timeout,
+                owner_bound=owner_bound,
+            )
+        finally:
+            if diary_input is not None:
+                self.authority.journal.clear_prepared_day_vitality(
+                    diary_input[1].domain, diary_input[0]["day"]
+                )
+
+    async def _consolidate_prepared(
+        self,
+        event,
+        *,
+        prepared,
+        batch_items,
+        today,
+        zone,
+        diary_input,
+        quiet_receipt,
+        quiet_result,
+        dry_run: bool,
+        update_dossier: bool,
+        llm_call,
+        provider_timeout: float | None,
+        owner_bound,
+    ) -> dict:
         if prepared is None or not batch_items:
             return {
-                "state": result["state"] if quiet_receipt else "empty",
+                "state": quiet_result["state"] if quiet_result is not None else "empty",
                 "batch_size": 0,
                 "reviewed_count": 0,
                 "memories": [],
@@ -1517,16 +1658,9 @@ class CompanionConsolidator:
         dossier_outcome = None
         diary_outcome = quiet_receipt.get("diary")
         diary_skipped = False
-        # Isolate lineage strictly to this batch by clearing any outer history/injection bindings.
-        prior_binding = event.get_extra("_companion_history_binding")
-        prior_injection = event.get_extra("_companion_injection_sources")
-        prior_mid = event.message_obj.message_id
-        prior_sender = getattr(event.message_obj, "sender", None)
-        prior_sender_id = getattr(prior_sender, "user_id", None)
-        event.set_extra("_companion_history_binding", None)
-        event.set_extra("_companion_injection_sources", None)
-        if str(prior_mid) != prepared.current_id:
-            event.message_obj.message_id = prepared.current_id
+        # Isolate lineage strictly to this batch using cloned write events so the
+        # caller's event (and any offline diary binding) stays completely unmutated.
+        batch_write_event = _scoped_write_event(event, prepared.current_id)
         try:
             reviewed_tuple = tuple(src for src in prepared.sources if src.sender_id != event.get_self_id()) if confirmed else ()
             if isinstance(proposals, list) and (proposals or reviewed_tuple):
@@ -1575,26 +1709,25 @@ class CompanionConsolidator:
                     item_prepared = PreparedCompanionInput(
                         prepared.domain, src.message_id, (src,), None
                     )
-                    event.message_obj.message_id = src.message_id
-                    if event.get_group_id() and prior_sender is not None:
-                        prior_sender.user_id = src.sender_id
+                    followup_event = _scoped_write_event(
+                        event,
+                        src.message_id,
+                        sender_id=src.sender_id if event.get_group_id() else None,
+                    )
                     try:
                         committed_memories.extend(
                             await self.authority.remember(
-                                event, item_prepared, [item], automatic=True
+                                followup_event, item_prepared, [item], automatic=True
                             )
                         )
                     except ValueError as exc:
                         followup_failed = True
                         errors.append(f"memory_followup_rejected: {exc}")
-                event.message_obj.message_id = prepared.current_id
-                if prior_sender is not None:
-                    prior_sender.user_id = prior_sender_id
                 review_to_commit = reviewed_tuple if not followup_failed else ()
                 if standard_proposals or review_to_commit:
                     try:
                         receipts = await self.authority.remember(
-                            event,
+                            batch_write_event,
                             prepared,
                             standard_proposals,
                             automatic=True,
@@ -1609,7 +1742,10 @@ class CompanionConsolidator:
                                 try:
                                     committed_memories.extend(
                                         await self.authority.remember(
-                                            event, prepared, [item], automatic=True
+                                            batch_write_event,
+                                            prepared,
+                                            [item],
+                                            automatic=True,
                                         )
                                     )
                                 except ValueError:
@@ -1631,7 +1767,7 @@ class CompanionConsolidator:
                 else:
                     normalized_sources = None
                 dossier_outcome = await self.authority.dossier.update(
-                    event,
+                    batch_write_event,
                     prepared,
                     content=content,
                     expected_revision=dossier_revision,
@@ -1660,18 +1796,20 @@ class CompanionConsolidator:
             diary_skipped = diary_input is not None and diary is None
             if diary_input is not None and diary is not None:
                 day_input, diary_prepared = diary_input
-                event.message_obj.message_id = diary_prepared.current_id
+                day = day_input["day"]
                 try:
-                    if not isinstance(
-                        diary, dict
-                    ) or not self.authority.journal.is_diary_owner(event):
-                        raise ValueError(
-                            "Diary proposal no longer matches its preparation"
-                        )
-                    day = day_input["day"]
+                    if not isinstance(diary, dict):
+                        raise _DiaryRejectionError("invalid_proposal")
+                    if not self.authority.journal.is_diary_owner(event):
+                        raise _DiaryRejectionError("not_owner")
+                    if self.authority.domain(event) != diary_prepared.domain:
+                        raise _DiaryRejectionError("domain_mismatch")
                     title = diary.get("title")
+                    diary_write_event = _scoped_write_event(
+                        event, diary_prepared.current_id
+                    )
                     diary_outcome = await self.authority.write_diary(
-                        event,
+                        diary_write_event,
                         diary_prepared,
                         [
                             {
@@ -1688,18 +1826,41 @@ class CompanionConsolidator:
                             }
                         ],
                     )
-                except ValueError:
+                except NativeInputRecalled as exc:
+                    code = "source_recalled"
+                    if not await self.authority.read_diary(event, day=day):
+                        logger.warning(
+                            "Companion consolidation diary rejected (code=%s, error=%s)",
+                            code,
+                            type(exc).__name__,
+                        )
+                        errors.append(f"diary_rejected: {code}")
+                    else:
+                        logger.info(
+                            "Companion consolidation diary skipped; entry already exists (code=%s)",
+                            code,
+                        )
+                except ValueError as exc:
+                    code = _diary_rejection_code(exc)
                     # The ordinary diary writer may have filled the day in parallel.
-                    if not await self.authority.read_diary(event, day=day_input["day"]):
-                        errors.append("diary_rejected")
+                    already_exists = code not in {
+                        "not_owner",
+                        "domain_mismatch",
+                    } and bool(await self.authority.read_diary(event, day=day))
+                    if not already_exists:
+                        logger.warning(
+                            "Companion consolidation diary rejected (code=%s, error=%s)",
+                            code,
+                            type(exc).__name__,
+                        )
+                        errors.append(f"diary_rejected: {code}")
+                    else:
+                        logger.info(
+                            "Companion consolidation diary skipped; entry already exists (code=%s)",
+                            code,
+                        )
         except SQLAlchemyError as exc:
             errors.append(f"storage_error: {type(exc).__name__}")
-        finally:
-            event.message_obj.message_id = prior_mid
-            if prior_sender is not None:
-                prior_sender.user_id = prior_sender_id
-            event.set_extra("_companion_history_binding", prior_binding)
-            event.set_extra("_companion_injection_sources", prior_injection)
         if not confirmed and not errors:
             errors.append("memory_not_reviewed")
         state = "completed" if not errors else "partial"

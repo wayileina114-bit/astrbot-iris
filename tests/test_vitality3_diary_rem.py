@@ -15,8 +15,10 @@ import pytest
 import pytest_asyncio
 
 from astrbot.core.companion import diary
+from astrbot.core.companion.consolidation_schedule import build_domain_event
 from astrbot.core.companion.evidence import PreparedCompanionInput
 from astrbot.core.companion.manager import CompanionManager
+from astrbot.core.source_manager import SourceManager
 from astrbot.core.companion.soul.sleep_memory import (
     SleepMemoryEngine,
     build_dream_context,
@@ -240,23 +242,20 @@ async def quiet_diary(tmp_path, monkeypatch):
     events = VitalityEventStore(path)
     monkeypatch.setattr(diary, "VitalityEventStore", lambda: events)
     monkeypatch.setattr(diary, "SoulStateStore", lambda: SoulStateStore(path))
-    scope = json.dumps(["aiocqhttp", "100", "private", "200"])
-    sources = SimpleNamespace(database=database, _scope=lambda event: scope, read_many_in_session=AsyncMock(return_value={}))
+    sources = SourceManager(database)
     context = SimpleNamespace(
         sources=sources, companion_configuration={"identity": {"owner_ids": [200]}},
         get_config=lambda origin: {"timezone": "UTC"},
     )
     companion = CompanionManager(context)
-    extra = {"_trace_persona_id": PERSONA}
-    event = SimpleNamespace(
-        unified_msg_origin="qq:FriendMessage:200", message_obj=SimpleNamespace(
-            message_id="maintenance",
-            raw_message={"post_type": "message", "message_type": "private", "sub_type": "friend", "user_id": "200", "self_id": "100"},
-        ),
-        get_extra=extra.get, set_extra=extra.__setitem__, get_platform_name=lambda: "aiocqhttp",
-        get_sender_id=lambda: "200", get_self_id=lambda: "100", is_private_chat=lambda: True,
-        get_group_id=lambda: "",
+    context.companion = companion
+    domain = json.dumps(
+        ["aiocqhttp", "default", "100", PERSONA, "FriendMessage", "200"],
+        separators=(",", ":"),
     )
+    event = build_domain_event(context, domain)
+    assert event.message_obj.raw_message is None
+    assert event.message_obj.message_id == ""
     try:
         yield companion, event, events
     finally:

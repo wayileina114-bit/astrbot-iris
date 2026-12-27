@@ -26,6 +26,7 @@ from astrbot.core.db.po import (
 )
 from astrbot.core.provider.modalities import _HISTORY_IMAGE
 
+from ..source_manager import _UniqueChecksList
 from .authority import SourceSnapshotChanged
 from .evidence import PreparedCompanionInput, extends_preparation
 from .read_cache import CompanionReadCache, ScopeKey
@@ -1703,7 +1704,7 @@ class HistorySources:
                                         if group_word_refs
                                         else ()
                                     )
-                                    native_checks = []
+                                    native_checks = _UniqueChecksList()
                                     records = await self.sources.read_many_in_session(
                                         session,
                                         event,
@@ -2121,7 +2122,7 @@ class HistorySources:
             )
             with memo_cm as (call_memo, own_memo):
                 try:
-                    native_checks = []
+                    native_checks = _UniqueChecksList()
                     records = await self.sources.read_many_in_session(
                         session,
                         event,

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -16,6 +17,7 @@ from astrbot.core.agent.message import SourceReference
 from astrbot.core.db import session_transaction_invalid
 from astrbot.core.utils.astrbot_path import get_astrbot_root
 
+from .desk_io import desk_read
 from .desk_lineage import (
     DESK_NAMESPACES as _DESK_REF_NAMESPACES,
 )
@@ -84,6 +86,56 @@ def unique_owner_domain(context, persona):
         ensure_ascii=False,
         separators=(",", ":"),
     )
+
+
+def _delivery_snapshot(path, persona, domain, requested, previous):
+    """Read the hub on every check, reusing only identical local projections.
+
+    Args:
+        path: The current owner's desk file.
+        persona: Exact selected persona.
+        domain: Verified account and conversation domain.
+        requested: Card identifiers needed by the current delivery check.
+        previous: Last transaction-local versions and source pointers.
+
+    Returns:
+        A content-bound index without card bodies or authorization results.
+    """
+    from .diary import _parse_desk_hub_state
+
+    if path is None:
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    key = (path, persona, domain, hashlib.sha256(raw).digest())
+    index = {}
+    if previous is not None and previous[0] == key:
+        if requested.issubset(previous[1]):
+            return previous
+        index = previous[1].copy()
+    try:
+        revoked, cards, _ = _parse_desk_hub_state(raw.decode("utf-8"), persona)
+    except UnicodeError:
+        return None
+    domain_hash = scope_domain_hash(domain)
+    for card_id in requested.difference(index):
+        card = cards.get(card_id)
+        if (
+            not card
+            or card_id in revoked
+            or card.get("visibility") != "owner_private"
+            or card.get("domain_hash") != domain_hash
+        ):
+            continue
+        refs = tuple(
+            {field: ref.get(field) for field in ("namespace", "source_id", "revision")}
+            for ref in card.get("source_refs", ())
+            if isinstance(ref, Mapping)
+        )
+        index[card_id] = (desk_card_version(card), refs)
+    return key, index
 
 
 class DeskSources:
@@ -350,6 +402,7 @@ class DeskSources:
         target=None,
         qq_links=None,
         story_query=None,
+        unseen=None,
     ):
         """Intersect live hub and inbox records, excluding foreign or stale mirrors."""
         store = getattr(getattr(self.context, "companion_soul", None), "store", None)
@@ -415,18 +468,32 @@ class DeskSources:
                 and c.get("domain_hash") == domain_key
             }
 
-        version = await asyncio.to_thread(self._hub_version, path)
+        # Use isolated workers for evidence and its transactional rechecks.
+        # Capture the version before reading, without a second executor queue.
+        submit = (
+            desk_read
+            if story_query is not None or target is not None
+            else asyncio.to_thread
+        )
+        cached = cache.get(slot)
+        cached_version = cached[0] if cached else None
+
+        def read_versioned():
+            current = self._hub_version(path)
+            if current is None or current == cached_version:
+                return current, None
+            return current, snapshot()
+
+        version, cards = await submit(read_versioned)
         if version is None:
             return {}
-        cached = cache.get(slot)
-        if cached and cached[0] == version:
+        if cards is None:
             _, cards, rows = cached
         else:
-            cards = await asyncio.to_thread(snapshot)
             if not cards:
                 return {}
             rows = await store.list_desk_inbox(persona, limit=100)
-            if version != await asyncio.to_thread(self._hub_version, path):
+            if version != await submit(self._hub_version, path):
                 return {}
             cache[slot] = (version, cards, rows)
         if target is not None:
@@ -474,6 +541,7 @@ class DeskSources:
                 and session.info.get("_delivery_check_epoch", 0) == delivery_epoch
             ):
                 cache[linked_key] = messages
+        now = time.time()
         eligible = {}
         for row in rows:
             key = row["item_id"]
@@ -481,11 +549,20 @@ class DeskSources:
             if not card:
                 continue
             body = row.get("content") or {}
+            if "expires_at" in row:
+                expires_at = row["expires_at"]
+                if (
+                    isinstance(expires_at, bool)
+                    or not isinstance(expires_at, (int, float))
+                    or not math.isfinite(expires_at)
+                    or expires_at <= now
+                ):
+                    continue
             if (
                 row["sender_role"] != card.get("sender", "owner")
                 or row["kind"] != card["kind"]
                 or row["status"] not in {"unread", "seen", "acted"}
-                or row["created_at"] > time.time()
+                or row["created_at"] > now
                 or not isinstance(body, dict)
                 or body.get("_desk_audience", audience) != audience
                 or body.get("_desk_domain", domain_key) != domain_key
@@ -661,15 +738,29 @@ class DeskSources:
             return {}
         # Check the actual QQ grant before expanding parents. A new desk card
         # can exist before the first grant, but cannot renew a denied ancestor.
-        query = select(ExternalSourceHead.source_id).where(
+        ids = tuple(cache[slot][1])
+        heads = select(ExternalSourceHead.source_id).where(
             ExternalSourceHead.scope == scope,
             ExternalSourceHead.namespace == NAMESPACE,
-            ExternalSourceHead.source_id.in_(tuple(cache[slot][1])),
-            ExternalSourceHead.allowed.is_(False),
+            ExternalSourceHead.source_id.in_(ids),
         )
+        query = heads.where(ExternalSourceHead.allowed.is_(False))
         if session is None:
             async with sources.database.get_db() as reader:
-                denied = set(await reader.scalars(query))
+                if unseen is None:
+                    denied = set(await reader.scalars(query))
+                else:
+                    # Absence is a lookup hint only. The grant transaction must
+                    # recheck origin, policy, occupancy and the live desk.
+                    existing = dict(
+                        (
+                            await reader.execute(
+                                heads.add_columns(ExternalSourceHead.allowed)
+                            )
+                        ).all()
+                    )
+                    denied = {key for key, allowed in existing.items() if not allowed}
+                    unseen.update(key for key in ids if key not in existing)
         else:
             raw = sources.source_validation_rows(session, "desk_denials")
             if raw is None:
@@ -703,7 +794,7 @@ class DeskSources:
             not self.active
             or path != store.desk_snapshot_path
             or desk_audience(self.context) != audience
-            or version != await asyncio.to_thread(self._hub_version, path)
+            or version != await submit(self._hub_version, path)
         ):
             return {}
         if linked is not None:
@@ -758,37 +849,45 @@ class DeskSources:
         Returns:
             Whether the cards and their ancestors are still visible.
         """
-        from .diary import _domain_scope, _external_refs_valid, _load_desk_hub_state
+        from .diary import _domain_scope, _external_refs_valid
 
         persona = event.get_extra("_trace_persona_id")
         domain = self._read_domain(event, persona)
         if not self.active or not domain:
             return False
         store = self.context.companion_soul.store
-        revoked, cards, loaded = await asyncio.to_thread(
-            _load_desk_hub_state, store.desk_snapshot_path, persona
+        path = store.desk_snapshot_path
+        cache = self._transaction_cache(session)
+        items = tuple(items)
+        snapshot = await desk_read(
+            _delivery_snapshot,
+            path,
+            persona,
+            domain,
+            {key for key, _ in items},
+            cache.get("delivery_snapshot"),
         )
-        if not loaded:
+        cache["delivery_snapshot"] = snapshot
+        if snapshot is None:
             return False
+        scope = _domain_scope(domain)
         for key, version in items:
-            card = cards.get(key)
+            entry = snapshot[1].get(key)
             if (
-                key in revoked
-                or not card
-                or card.get("visibility") != "owner_private"
-                or card.get("domain_hash") != scope_domain_hash(domain)
-                or desk_card_version(card) != version
+                entry is None
+                or entry[0] != version
                 or not await _external_refs_valid(
-                    session,
-                    _domain_scope(domain),
-                    [
-                        {"namespace": "desk", "source_id": key},
-                        *(card.get("source_refs") or ()),
-                    ],
+                    session, scope, [{"namespace": "desk", "source_id": key}, *entry[1]]
                 )
             ):
                 return False
-        return self.active and self._read_domain(event, persona) == domain
+        return (
+            self.active
+            and event.get_extra("_trace_persona_id") == persona
+            and self.context.companion_soul.store is store
+            and store.desk_snapshot_path == path
+            and self._read_domain(event, persona) == domain
+        )
 
     async def in_session(self, session, event, source, grant):
         """Validate the precise live body before permitting any replay or generation."""
@@ -861,6 +960,7 @@ class DeskSources:
         linked = {}
         qq_links = {}
         terms, _ = _extract_lexical_terms(question)
+        unseen = set()
         rows = await self.for_domain(
             domain,
             persona,
@@ -868,6 +968,7 @@ class DeskSources:
             linked=linked,
             qq_links=qq_links,
             story_query=(question, terms),
+            unseen=unseen,
             event=event,
         )
         candidates = []
@@ -947,7 +1048,7 @@ class DeskSources:
                 for identity in ids
                 if identity in rows and identity not in checked
             }
-            if len(group) < 2:
+            if not group or (len(group) == 1 and not unseen.issuperset(group)):
                 return
             scope = sources._scope(event)
             refs_by_id = {
@@ -960,29 +1061,32 @@ class DeskSources:
                 )
                 for identity, stamp in group.items()
             }
-            async with sources.database.get_db() as session:
-                await session.execute(sql_text("BEGIN"))
-                sources.share_source_validation_rows(session)
-                allowed = await sources.external_revision_access_in_session(
-                    session, event, refs_by_id.values()
-                )
-            for identity, ref in refs_by_id.items():
-                if allowed.get(ref):
-                    checked[identity] = ref
+            if not unseen.issuperset(group):
+                async with sources.database.get_db() as session:
+                    await session.execute(sql_text("BEGIN"))
+                    sources.share_source_validation_rows(session)
+                    allowed = await sources.external_revision_access_in_session(
+                        session, event, refs_by_id.values()
+                    )
+                for identity, ref in refs_by_id.items():
+                    if allowed.get(ref):
+                        checked[identity] = ref
             fresh = {
                 identity: stamp
                 for identity, stamp in group.items()
                 if identity not in checked and not stamp.get("dependencies")
             }
-            if len(fresh) < 2:
+            if not fresh or (len(fresh) == 1 and not unseen.issuperset(fresh)):
                 return
             try:
                 created = await sources.observe_new_external_sources(
                     event, NAMESPACE, fresh
                 )
             except ValueError:
-                # Re-evaluate the exact grant in authorize(). A single denied
-                # dependency cannot revive itself or invalidate another note.
+                # A denied singleton is final. Only a failed multi-item batch
+                # needs individual checks to preserve independent siblings.
+                if len(fresh) == 1:
+                    checked[next(iter(fresh))] = None
                 return
             for identity, revision in created.items():
                 if refs_by_id[identity].revision == revision:

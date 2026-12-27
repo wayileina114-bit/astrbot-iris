@@ -3385,6 +3385,9 @@ def _owner_private_event(config, event):
             value = raw.get(field, missing) if isinstance(raw, Mapping) else getattr_static(raw, field, missing)
             if value is missing or not expected or str(value) != str(expected):
                 return False
+        gid = raw.get("group_id", missing) if isinstance(raw, Mapping) else getattr_static(raw, "group_id", missing)
+        if gid is not missing and (isinstance(gid, bool) or gid not in (None, "", 0, "0")):
+            return False
         if getattr(event, "get_group_id", lambda: "")() or sender == str(getattr(event, "get_self_id", lambda: "")()):
             return False
     identity = _mapping(_mapping(config).get("identity"))
@@ -5169,14 +5172,16 @@ def _owner_chat_window(turns: list[dict]) -> list[dict]:
     return recent
 
 
-def _inbound_activity_query(now_ts):
+def _inbound_activity_query(now_ts, *, clock_bounds=False):
     """Select the verified incoming activity per transport window.
 
     Args:
         now_ts: Latest admissible platform time in Unix seconds.
+        clock_bounds: Select only the latest admissible and earliest future
+            times for idle deferral, without exposing transport identities.
 
     Returns:
-        A query for the latest time, scope, count and newest source row.
+        A query for the two time bounds or latest time, scope, count and newest source row.
         The last two fields detect withdrawals and same-second arrivals.
     """
     from astrbot.core.platform.message_type import MessageType
@@ -5184,13 +5189,21 @@ def _inbound_activity_query(now_ts):
     occurred = func.json_extract(SourceRevision.content, "$.occurred_at")
     sender = func.json_extract(SourceRevision.content, "$.sender_id").cast(String)
     kind = func.json_extract(SourceHead.scope, "$[3]")
-    return (
-        select(
+    columns = (
+        (
+            func.max(case((occurred <= now_ts, occurred))),
+            func.min(case((occurred > now_ts, occurred))),
+        )
+        if clock_bounds
+        else (
             func.max(occurred),
             SourceHead.scope,
             func.count(),
             func.max(literal_column("source_revisions.rowid")),
         )
+    )
+    statement = (
+        select(*columns)
         .select_from(SourceHead)
         .join(
             SourceRevision,
@@ -5219,10 +5232,106 @@ def _inbound_activity_query(now_ts):
                 ("integer", "real")
             ),
             occurred > 0,
-            occurred <= now_ts,
         )
-        .group_by(SourceHead.scope)
     )
+    if clock_bounds:
+        return statement
+    return statement.where(occurred <= now_ts).group_by(SourceHead.scope)
+
+
+async def _recent_owner_sources(session, scopes, cutoff, max_ts, limit):
+    """Read the newest eligible revisions in the caller's pinned snapshot.
+
+    Args:
+        session: Owner planning session with an open read transaction.
+        scopes: Exact account and private-window identities.
+        cutoff: Earliest admissible platform time.
+        max_ts: Latest admissible platform time.
+        limit: Row budget after filtering.
+
+    Returns:
+        Verified head/revision pairs in descending insertion order. Legacy
+        receipts still require origin checks in the caller.
+    """
+    live = (
+        SourceHead.scope.in_(scopes),
+        SourceHead.allowed,
+        ~SourceHead.conflicted,
+    )
+    matches = and_(
+        SourceRevision.scope == SourceHead.scope,
+        SourceRevision.source_id == SourceHead.source_id,
+        SourceRevision.revision == SourceHead.revision,
+    )
+    kind = func.json_extract(SourceRevision.content, "$.source_kind")
+    occurred = func.json_extract(SourceRevision.content, "$.occurred_at")
+    delivery = func.coalesce(
+        func.json_extract(SourceRevision.content, "$.delivery_kind"), ""
+    )
+    eligible = and_(
+        or_(
+            occurred.between(cutoff, max_ts),
+            and_(kind == "protocol_accepted", occurred.is_(None)),
+        ),
+        or_(
+            kind == "platform_message",
+            and_(
+                kind == "configured_intention",
+                func.json_extract(SourceRevision.content, "$.configuration.namespace")
+                == "proactive.thinking",
+            ),
+            and_(
+                kind == "protocol_accepted",
+                delivery.in_(("", "text", "voice", "image")),
+            ),
+        ),
+    )
+    rowid = literal_column("source_revisions.rowid")
+    # An index-only probe keeps sparse windows off the reverse scan.
+    if len(scopes) == 1 and await session.scalar(
+        select(literal(1)).select_from(SourceHead).where(*live).offset(1023).limit(1)
+    ):
+        newest = select(func.max(rowid)).select_from(SourceRevision).correlate(None)
+        # Check scope before extracting JSON. Do not let a scope index turn
+        # the bounded rowid walk back into a sort of the entire conversation.
+        budget = 1024 if limit <= 60 else 16384
+        current = (
+            select(literal(1)).select_from(SourceHead).where(matches, *live).exists()
+        )
+        recent = (
+            select(
+                SourceRevision.scope,
+                SourceRevision.source_id,
+                SourceRevision.revision,
+                SourceRevision.content,
+            )
+            .where(
+                rowid > newest.scalar_subquery() - budget,
+                case(
+                    (and_(SourceRevision.scope == scopes[0], current), eligible),
+                    else_=False,
+                ),
+            )
+            .order_by(rowid.desc())
+            .limit(limit)
+        )
+        rows = (await session.execute(recent)).all()
+        if len(rows) == limit:
+            return rows
+    # A partial prefix cannot prove the absence of older or undated rows.
+    full = (
+        select(
+            SourceHead.scope,
+            SourceHead.source_id,
+            SourceHead.revision,
+            SourceRevision.content,
+        )
+        .join(SourceRevision, matches)
+        .where(*live, case((and_(matches, *live), eligible), else_=False))
+        .order_by(rowid.desc())
+        .limit(limit)
+    )
+    return (await session.execute(full)).all()
 
 
 async def _owner_private_context(
@@ -5743,58 +5852,9 @@ async def _owner_private_context(
 
             markers = await change_times("location", 6)
             markers.extend(await change_times("current_activity", 24))
-            source_kind = func.json_extract(SourceRevision.content, "$.source_kind")
-            occurred = func.json_extract(SourceRevision.content, "$.occurred_at")
-            delivery_kind = func.coalesce(
-                func.json_extract(SourceRevision.content, "$.delivery_kind"), ""
+            source_rows = await _recent_owner_sources(
+                session, tuple(owner_scopes), cutoff, max_ts, 256 if markers else 60
             )
-            source_rows = (
-                await session.execute(
-                    select(
-                        SourceHead.scope,
-                        SourceHead.source_id,
-                        SourceHead.revision,
-                        SourceRevision.content,
-                    )
-                    .join(
-                        SourceRevision,
-                        and_(
-                            SourceRevision.scope == SourceHead.scope,
-                            SourceRevision.source_id == SourceHead.source_id,
-                            SourceRevision.revision == SourceHead.revision,
-                        ),
-                    )
-                    .where(
-                        SourceHead.scope.in_(tuple(owner_scopes)),
-                        SourceHead.allowed,
-                        ~SourceHead.conflicted,
-                        # Filter before the row budget. Legacy acknowledgements
-                        # without a clock still need their verified origin below.
-                        or_(
-                            occurred.between(cutoff, max_ts),
-                            and_(
-                                source_kind == "protocol_accepted", occurred.is_(None)
-                            ),
-                        ),
-                        or_(
-                            source_kind == "platform_message",
-                            and_(
-                                source_kind == "configured_intention",
-                                func.json_extract(
-                                    SourceRevision.content, "$.configuration.namespace"
-                                )
-                                == "proactive.thinking",
-                            ),
-                            and_(
-                                source_kind == "protocol_accepted",
-                                delivery_kind.in_(("", "text", "voice", "image")),
-                            ),
-                        ),
-                    )
-                    .order_by(text("source_revisions.rowid DESC"))
-                    .limit(256 if markers else 60)
-                )
-            ).all()
             tz = now.tzinfo or UTC
             parsed_rows = []
             origin_times = {}

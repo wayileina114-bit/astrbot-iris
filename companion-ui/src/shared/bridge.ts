@@ -38,6 +38,12 @@ export interface PluginBridge {
   getHostOrigin?(): string;
   apiGet<T = any>(path: string, params?: Record<string, any>): Promise<T>;
   apiPost<T = any>(path: string, body?: Record<string, any>): Promise<T>;
+  subscribeSSE?(path: string, handlers: {
+    onMessage(event: { parsed?: { revocation?: string } }): void;
+    onClose(): void;
+    onError(): void;
+  }, params?: Record<string, string>): Promise<string>;
+  unsubscribeSSE?(id: string): Promise<unknown>;
   download?(path: string, params?: Record<string, any>): Promise<void>;
   onContext?(handler: (ctx: any) => void): () => void;
   setHeaderSlot?(spec: HeaderSlotSpec): void;
@@ -229,6 +235,8 @@ export function getBridge(): PluginBridge | null {
       withTimeout(raw.apiGet<T>(path, params), TIMEOUTS.apiGet),
     apiPost: <T = any>(path: string, body?: Record<string, any>) =>
       withTimeout(raw.apiPost<T>(path, body), TIMEOUTS.apiPost),
+    subscribeSSE: raw.subscribeSSE?.bind(raw),
+    unsubscribeSSE: raw.unsubscribeSSE?.bind(raw),
     download: typeof raw.download === 'function'
       ? (path: string, params?: Record<string, any>) =>
           withTimeout(raw.download!(path, params), TIMEOUTS.download)

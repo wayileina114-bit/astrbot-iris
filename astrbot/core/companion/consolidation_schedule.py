@@ -21,7 +21,7 @@ from astrbot.core.provider.sources.request_retry import (
 )
 
 from .authority import _scope_from_domain
-from .consolidation import _is_timeout_error
+from .consolidation import _is_timeout_error, pending_capture_minimum
 from .settings import capability_enabled, configured_flag, memory_scope_enabled
 
 try:
@@ -179,9 +179,9 @@ def build_domain_event(context, domain: str) -> AstrMessageEvent:
     event.set_extra("_trace_persona_id", persona_id)
     if context.companion.domain(event) != domain:
         raise ValueError("Consolidation event does not match its domain")
-    from .diary import _BOUND_DIARY_EVENT
+    from .diary import bind_diary_domain_event
 
-    event._diary_binding = _BOUND_DIARY_EVENT
+    bind_diary_domain_event(event, domain)
     return event
 
 
@@ -201,7 +201,7 @@ class HostConsolidationSchedule:
         self._wakeup = asyncio.Event()
         self._run_lock = asyncio.Lock()
         self._domain_state: dict[str, dict] = {}
-        self._empty_scan_fingerprint: tuple[int, int, int] | None = None
+        self._idle_scan: tuple[tuple, float] | None = None
         self._dirty = True
 
     @property
@@ -283,7 +283,7 @@ class HostConsolidationSchedule:
             domain: Optional originating domain. A wake checks the full backlog.
         """
         if not self._closed:
-            self._empty_scan_fingerprint = None
+            self._idle_scan = None
             self._dirty = True
             self._wakeup.set()
 
@@ -293,16 +293,45 @@ class HostConsolidationSchedule:
         try:
             authority = getattr(companion, "authority", companion)
             async with authority.database.get_db() as session:
+                # The authority triggers cover reviews, revocations and source
+                # changes, but deliberately exclude the append-only input journal.
+                # A group observation simply settles an unsubmitted acceptance.
+                # Only ignore that exact transition. A completed predecessor,
+                # missing history or any other kind must invalidate the scan.
+                # Bound the tail walk so a burst cannot turn every idle tick
+                # into an unbounded JSON scan. Both stamps remain mandatory.
                 result = await session.execute(
-                    text(
-                        "SELECT "
-                        "(SELECT COALESCE(MAX(rowid), 0) FROM companion_revisions), "
-                        "(SELECT COALESCE(MAX(rowid), 0) FROM source_revisions), "
-                        "(SELECT COUNT(*) FROM companion_heads)"
-                    )
+                    text("""
+                        WITH tip AS (
+                            SELECT COALESCE(MAX(rowid), 0) AS last_id
+                            FROM companion_revisions
+                        )
+                        SELECT COALESCE((
+                            SELECT MAX(r.rowid) FROM companion_revisions AS r
+                            WHERE r.rowid > tip.last_id - 64
+                            AND CASE
+                                WHEN r.kind = 'accepted_input' AND r.revision > 1
+                                AND json_extract(r.payload, '$.state') = 'observed'
+                                AND json_extract(r.payload, '$.admission_kind') = 'group'
+                                AND json_extract(r.payload, '$.transport_state') = 'not_submitted'
+                                AND EXISTS (
+                                    SELECT 1 FROM companion_revisions AS prev
+                                    WHERE prev.domain = r.domain AND prev.kind = r.kind
+                                    AND prev.entry_id = r.entry_id
+                                    AND prev.revision = r.revision - 1
+                                    AND json_extract(prev.payload, '$.state') = 'accepted'
+                                    AND json_extract(prev.payload, '$.admission_kind') = 'group'
+                                ) THEN 0 ELSE 1 END
+                        ), tip.last_id),
+                        (SELECT version FROM _companion_authority_stamp WHERE id = 1),
+                        (SELECT version FROM _companion_scope_stamp WHERE scope = '__all__')
+                        FROM tip
+                    """)
                 )
-                companion_revision, source_revision, companion_heads = result.one()
-                return companion_revision, source_revision, companion_heads
+                revision, authority_version, source_version = result.one()
+                if authority_version is None or source_version is None:
+                    return None
+                return revision, authority_version, source_version
         except Exception as exc:
             logger.debug(
                 "Companion backlog fingerprint unavailable (%s)", type(exc).__name__
@@ -416,21 +445,82 @@ class HostConsolidationSchedule:
         ]
         return min(remaining) if remaining else 0.0
 
-    def _is_domain_due(self, entry: dict, cfg: dict, now: float) -> bool:
+    def _domain_due_at(self, entry: dict, cfg: dict) -> float:
+        """Compute the earliest eligible time under unchanged backlog and settings.
+
+        Args:
+            entry: One domain's live pending summary.
+            cfg: Current scheduling thresholds.
+
+        Returns:
+            The absolute deadline, or infinity when only new activity can qualify.
+        """
         state = self._domain_state.get(entry["domain"], {})
-        if (state.get("cooldown_until") or 0) > now:
-            return False
+        deadline = state.get("cooldown_until") or 0.0
         pending = entry["pending"]
         if pending >= cfg["trigger_event_count"]:
-            return True
+            return deadline
         interval = cfg["trigger_interval_minutes"] * 60
         last_success_at = state.get("last_success_at")
-        if last_success_at is not None and now - last_success_at < interval:
-            return False
-        oldest_at = entry["oldest_at"]
-        return pending >= min(cfg["min_events"], cfg["trigger_event_count"]) or (
-            pending > 0 and oldest_at is not None and now - oldest_at >= interval
-        )
+        if last_success_at is not None:
+            deadline = max(deadline, last_success_at + interval)
+        if pending < cfg["min_events"]:
+            if pending <= 0 or entry["oldest_at"] is None:
+                return math.inf
+            deadline = max(deadline, entry["oldest_at"] + interval)
+        return deadline
+
+    async def _due_domains(
+        self, cfg: dict, domains: set[str] | None, force: bool
+    ) -> tuple[list[str], float]:
+        """Skip only scans known to have no eligible domains yet.
+
+        Args:
+            cfg: Current scheduling thresholds.
+            domains: Optional filter for a manual run.
+            force: Whether to bypass all scheduling gates.
+
+        Returns:
+            Freshly eligible domains and the tick time for independent diary checks.
+        """
+        key = None
+        if domains is None and not force:
+            # Clear before either await so an intervening notification wins.
+            self._dirty = False
+            fingerprint = await self._database_fingerprint()
+            if fingerprint is not None:
+                key = (
+                    fingerprint,
+                    pending_capture_minimum(self.context.companion_configuration),
+                    cfg["min_events"],
+                    cfg["trigger_event_count"],
+                    cfg["trigger_interval_minutes"],
+                )
+                if self._idle_scan is not None and self._idle_scan[0] == key:
+                    now = self._clock()
+                    if now < self._idle_scan[1]:
+                        return [], now
+
+        self._idle_scan = None
+        pending = await self.context.companion.consolidator.pending_summary()
+        now = self._clock()
+        next_due = math.inf
+        due = []
+        for entry in pending:
+            domain = entry["domain"]
+            if domains is not None and domain not in domains:
+                continue
+            if force:
+                due.append(domain)
+                continue
+            deadline = self._domain_due_at(entry, cfg)
+            next_due = min(next_due, deadline)
+            if deadline <= now and not self._domain_has_active_runner(domain):
+                due.append(domain)
+        # A busy runner can disappear before the next tick, without a DB write.
+        if key is not None and not self._dirty and now < next_due:
+            self._idle_scan = (key, next_due)
+        return due, now
 
     async def run_once(
         self,
@@ -458,28 +548,7 @@ class HostConsolidationSchedule:
             ):
                 return []
             companion = self.context.companion
-            current_fp = None
-            skip_pending = False
-            if domains is None:
-                empty_fp = self._empty_scan_fingerprint
-                can_skip = not force and not self._dirty and empty_fp is not None
-                self._dirty = False
-                current_fp = await self._database_fingerprint()
-                skip_pending = can_skip and not self._dirty and current_fp == empty_fp
-            pending = [] if skip_pending else await companion.consolidator.pending_summary()
-            if pending:
-                self._empty_scan_fingerprint = None
-                self._dirty = True
-            elif domains is None and not self._dirty:
-                self._empty_scan_fingerprint = current_fp
-            now = self._clock()
-            due = [
-                entry["domain"]
-                for entry in pending
-                if (domains is None or entry["domain"] in domains)
-                and (force or self._is_domain_due(entry, cfg, now))
-                and (force or not self._domain_has_active_runner(entry["domain"]))
-            ]
+            due, now = await self._due_domains(cfg, domains, force)
             outcomes = []
             attempted_domains = set(due)
             concurrency = cfg["max_concurrent_calls"]
@@ -493,9 +562,6 @@ class HostConsolidationSchedule:
                     )
                 )
                 outcomes.extend(outcome for outcome in batch if outcome is not None)
-            if attempted_domains:
-                self._empty_scan_fingerprint = None
-                self._dirty = True
             if not self._closed:
                 diary_unattempted_domains = {
                     outcome["domain"]
@@ -530,8 +596,7 @@ class HostConsolidationSchedule:
                         outcome for outcome in diary_batch if outcome is not None
                     )
             if outcomes:
-                self._empty_scan_fingerprint = None
-                self._dirty = True
+                self._idle_scan = None
             return outcomes
 
     @staticmethod

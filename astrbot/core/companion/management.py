@@ -450,16 +450,12 @@ def _count_vectors(rows, checked):
     """Check complete vectors in bounded batches away from the host event loop."""
     valid = 0
     for raw in rows:
-        if not isinstance(raw, str):
-            if not isinstance(raw, (bytes, bytearray)):
-                continue
-            try:
-                raw = raw.decode()
-            except UnicodeError:
-                continue
+        if not isinstance(raw, (str, bytes, bytearray, memoryview)):
+            continue
         # Cache only anonymous validation results, never the original coordinates.
         # Rehash each current payload even when the revision timestamp is unchanged.
-        digest = hashlib.sha256(raw.encode()).digest()
+        raw = raw.encode() if isinstance(raw, str) else bytes(raw)
+        digest = hashlib.sha256(raw).digest()
         if digest in checked:
             valid += 1
             continue

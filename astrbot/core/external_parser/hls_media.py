@@ -20,7 +20,16 @@ class HlsMedia:
         self._tasks, self._closed = set(), False
 
     async def prepare(
-        self, event, reference, post, position, settings, original, *, files=None
+        self,
+        event,
+        reference,
+        post,
+        position,
+        settings,
+        original,
+        *,
+        files=None,
+        max_bytes=None,
     ):
         """Prepare a complete HLS video or leave a direct video on its original path.
 
@@ -53,6 +62,8 @@ class HlsMedia:
             raise ValueError("Original HLS owner is unavailable")
         _options, protocol, client, headers = route
         maximum = self.parser.media_max_bytes(event, settings)
+        if max_bytes is not None:
+            maximum = min(maximum, max(1, int(max_bytes)))
         duration = int(settings.get("source_max_minute", 60)) * 60
         timeout = settings.get("download_timeout", 280)
         attempts = int(settings.get("download_retry_times", 2)) + 1

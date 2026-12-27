@@ -410,7 +410,7 @@ html body #app [data-slide=pill] > :is(.is-active,.data-tab--active,.provider-ta
 .motion-fade-enter-active,.motion-fade-leave-active {transition:opacity var(--dur-fast) var(--ease-out)}
 .motion-fade-enter-from,.motion-fade-leave-to {opacity:0}
 .motion-settle-enter-active {transition:opacity var(--dur-normal) var(--spring-smooth),transform 260ms var(--spring-smooth)}
-.motion-settle-leave-active {display:none!important}
+.motion-settle-leave-active {display:none!important;animation:none!important;transition:none!important}
 .motion-settle-enter-from {opacity:0;transform:translateY(6px)}
 
 /* Delayed non-layout-shifting 2px hairline progress indicator (only rendered >200ms) */

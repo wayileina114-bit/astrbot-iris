@@ -6,7 +6,8 @@ import json
 import math
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 from sqlalchemy import func, literal_column, select
 
@@ -22,7 +23,34 @@ from astrbot.core.utils.turn_timing import get_turn_timing
 from .actions import ActionAuthorizationDenied, HostActions, in_post_settlement_auth
 from .evidence import PreparedCompanionInput
 from .settings import capability_enabled, configured_flag
+from .vector_codec import checked_embedding_receipt
 from .vector_index import MemoryVectorIndex
+
+
+@dataclass(slots=True)
+class _EmbeddingWindow:
+    deadline: float = math.inf
+    timed_out: bool = False
+
+
+@dataclass(slots=True)
+class _EmbeddingAction:
+    window: _EmbeddingWindow = field(default_factory=_EmbeddingWindow)
+
+
+@dataclass(slots=True)
+class EmbeddingAttempt:
+    """Follow one action and its numeric read without linking waiters."""
+
+    action: _EmbeddingAction = field(default_factory=_EmbeddingAction)
+
+    def provider_timeout(self) -> bool:
+        """Snapshot the provider state before any further awaits."""
+        window = self.action.window
+        return window.timed_out or time.monotonic() >= window.deadline
+
+
+recall_embedding_attempt = ContextVar("recall_embedding_attempt", default=None)
 
 
 class _NumericProviderAdmissionChanged(ValueError):
@@ -38,13 +66,33 @@ class QueryVector:
     values: tuple[float, ...]
 
 
+def _record_numeric_read(identity, outcome):
+    """Count only known mechanical operations, never owner or request identifiers."""
+    if not isinstance(identity, tuple) or not identity:
+        return
+    kind = identity[0]
+    if (
+        type(kind) is str
+        and kind in ("embedding", "rerank")
+        and outcome in ("hit", "miss", "join")
+    ):
+        timing = get_turn_timing()
+        if (
+            timing is not None
+            and timing.enabled
+            and not getattr(timing, "sealed", False)
+        ):
+            timing.record_counter(f"numeric_{kind}_{outcome}")
+
+
 class CompanionVectorReads:
     """Reuse exact computations under original configuration and client lifetimes."""
 
     def __init__(self, context, *, configuration=None):
         self.context = context
-        self.reads = SharedReads()
+        self.reads = SharedReads(observer=_record_numeric_read)
         self._embedding_consumers = {}
+        self._embedding_attempts = {}
         self._rerank_consumers = {}
         self._producers = set()
         self._producer_close = None
@@ -157,6 +205,7 @@ class CompanionVectorReads:
         *,
         route_reader=None,
         stat_service=None,
+        embedding_window=None,
     ):
         """Measure exactly one original request and validate its complete result.
 
@@ -170,6 +219,7 @@ class CompanionVectorReads:
             route_reader: Optional trusted live mechanical provider route. The
                 caller separately validates its capability/source authorization.
             stat_service: Actual producer's service label for the one usage row.
+            embedding_window: Live embedding boundary, excluding local verification.
 
         Returns:
             Immutable numeric results only, with no permission decision.
@@ -195,11 +245,21 @@ class CompanionVectorReads:
                 )
             else:
                 operation = provider.rerank(query, list(documents), top_n=top_n)
-            result = (
-                await asyncio.wait_for(operation, timeout / 1000)
-                if timeout
-                else await operation
-            )
+            if embedding_window is not None and timeout:
+                embedding_window.deadline = time.monotonic() + timeout / 1000
+            try:
+                result = (
+                    await asyncio.wait_for(operation, timeout / 1000)
+                    if timeout
+                    else await operation
+                )
+            except TimeoutError:
+                if embedding_window is not None:
+                    embedding_window.timed_out = True
+                raise
+            finally:
+                if embedding_window is not None:
+                    embedding_window.deadline = math.inf
             if kind == "embedding" and callable(with_usage):
                 result, usage = result
             current = route_reader() if route_reader else self._route(kind)
@@ -365,6 +425,7 @@ class CompanionVectorReads:
         route_reader=None,
         prepared=None,
         _on_self_post_verified=None,
+        embedding_attempt=None,
     ):
         """Retain numeric preparation in the existing source-bound action ledger.
 
@@ -383,6 +444,7 @@ class CompanionVectorReads:
             consumer_waiting: Whether any waiter still needs this exact computation.
             route_reader: Original live route resolver.
             prepared: Already verified source evidence for this exact consumer.
+            embedding_attempt: This waiter's observation of a live embedding job.
 
         Returns:
             Complete immutable numeric results; receipts grant no source access.
@@ -577,7 +639,36 @@ class CompanionVectorReads:
             candidates = await session.execute(
                 select(matches).order_by(matches.c.created_at)
             )
-            previous = next((job for job in candidates if same_input(job)), None)
+            matched_jobs = [job for job in candidates if same_input(job)]
+            if kind == "embedding" and len(matched_jobs) > 1:
+                pruned_flags = dict(
+                    (
+                        await session.execute(
+                            select(
+                                ExternalActionJob.job_id,
+                                func.json_extract(
+                                    ExternalActionJob.receipt,
+                                    literal_column("'$.pruned'"),
+                                ),
+                            ).where(
+                                ExternalActionJob.job_id.in_(
+                                    [job.job_id for job in matched_jobs]
+                                ),
+                                func.json_valid(ExternalActionJob.receipt),
+                            )
+                        )
+                    ).all()
+                )
+                previous = next(
+                    (
+                        job
+                        for job in matched_jobs
+                        if pruned_flags.get(job.job_id) not in (1, True)
+                    ),
+                    matched_jobs[0],
+                )
+            else:
+                previous = matched_jobs[0] if matched_jobs else None
             stored_receipt = (
                 await session.scalar(
                     select(ExternalActionJob.receipt).where(
@@ -588,11 +679,26 @@ class CompanionVectorReads:
                 else None
             )
         receipt = json.loads(stored_receipt) if stored_receipt else None
+        if previous is not None and (
+            not isinstance(receipt, dict) or receipt.get("state") != "acknowledged"
+        ):
+            raise ValueError("Invalid stored numeric receipt")
+        pruned_receipt = (
+            kind == "embedding" and receipt is not None and "pruned" in receipt
+        )
+        if pruned_receipt:
+            checked_embedding_receipt(receipt)
+            receipt = None
+            previous = None
         failure = None
         if receipt is None:
             # The action owner checks permitted before claiming and before submission.
 
             def register(task):
+                if embedding_attempt is not None:
+                    embedding_attempt.action = self._embedding_owner(
+                        task, embedding_attempt.action
+                    )
                 if task not in self._producers:
                     self._producers.add(task)
                     task.add_done_callback(self._producers.discard)
@@ -622,7 +728,10 @@ class CompanionVectorReads:
                 except Exception as error:
                     failure = error
                     receipt = {"state": "unknown", "retry_allowed": False}
-                    if isinstance(error, TimeoutError):
+                    if isinstance(error, TimeoutError) and (
+                        embedding_attempt is None
+                        or embedding_attempt.provider_timeout()
+                    ):
                         receipt["reason"] = "provider_timeout"
                     return receipt
                 return {
@@ -630,16 +739,52 @@ class CompanionVectorReads:
                     "values": result.values if kind == "embedding" else result,
                 }
 
-            receipt = await actions.run(
-                event,
-                prepared,
-                namespace,
-                request,
-                perform,
-                authorize=permitted,
-                retry_not_submitted=True,
-                register_task=register,
-            )
+            async def recompute_pruned():
+                # numeric_embedding is read-only computation; recompute without
+                # mutating the archived/pruned action ledger receipt.
+                if embedding_attempt is not None:
+                    # Each waiter starts its own action, possibly sharing a new read.
+                    embedding_attempt.action = _EmbeddingAction()
+                auth = await permitted()
+                if auth == ActionAuthorizationDenied.UNRESOLVED_SUBMISSION:
+                    raise NumericPreparationPermissionChanged(
+                        "Numeric preparation has an unresolved submission"
+                    )
+                if auth is not True:
+                    raise NumericPreparationPermissionChanged(
+                        "Numeric preparation permission changed"
+                    )
+                task = asyncio.create_task(perform())
+                try:
+                    register(task)
+                    return await task
+                except BaseException:
+                    if not task.done():
+                        task.cancel()
+                    raise
+
+            if pruned_receipt:
+                receipt = await recompute_pruned()
+            else:
+                receipt = await actions.run(
+                    event,
+                    prepared,
+                    namespace,
+                    request,
+                    perform,
+                    authorize=permitted,
+                    retry_not_submitted=True,
+                    register_task=register,
+                )
+                if (
+                    kind == "embedding"
+                    and failure is None
+                    and isinstance(receipt, dict)
+                    and receipt.get("state") == "acknowledged"
+                    and "pruned" in receipt
+                ):
+                    checked_embedding_receipt(receipt)
+                    receipt = await recompute_pruned()
         if failure is not None:
             raise failure
         state = receipt.get("state", "unknown")
@@ -662,23 +807,24 @@ class CompanionVectorReads:
                 "Numeric preparation permission changed"
             )
         if state != "acknowledged":
+            # A second waiter on the same live action has no local failure.
+            # Never start a new cooldown from an old stored receipt.
+            if (
+                state == "unknown"
+                and receipt.get("reason") == "provider_timeout"
+                and embedding_attempt is not None
+                and embedding_attempt.provider_timeout()
+            ):
+                raise TimeoutError("Shared embedding provider timed out")
             raise RuntimeError("Numeric preparation " + state)
         post_check = True
         if not await permitted():
             raise ValueError("Numeric preparation source or permission changed")
+        if kind == "embedding":
+            receipt = checked_embedding_receipt(receipt)
         values = receipt.get("values")
         if kind == "embedding":
-            if (
-                not isinstance(values, (tuple, list))
-                or not values
-                or any(
-                    type(value) not in {int, float} or not math.isfinite(value)
-                    for value in values
-                )
-                or not any(values)
-                or provider.get_dim()
-                and len(values) != provider.get_dim()
-            ):
+            if not values or (provider.get_dim() and len(values) != provider.get_dim()):
                 raise ValueError("Invalid stored numeric vector")
             return QueryVector(
                 str(provider.provider_config["id"]),
@@ -761,6 +907,16 @@ class CompanionVectorReads:
             durable=durable,
         )
 
+    def _embedding_owner(self, task, state):
+        """Share only the state of the exact action or numeric read task."""
+        owner = self._embedding_attempts.get(task)
+        if owner is not None:
+            return owner
+        if not task.done():
+            self._embedding_attempts[task] = state
+            task.add_done_callback(lambda t: self._embedding_attempts.pop(t, None))
+        return state
+
     async def embedding_from(
         self,
         event,
@@ -834,6 +990,9 @@ class CompanionVectorReads:
         if refresh_id is not None:
             identity += ("explicit_refresh", refresh_id)
         key, waiter = (domain, identity), asyncio.current_task()
+        attempt = (
+            recall_embedding_attempt.get() if purpose == "memory_embedding" else None
+        ) or EmbeddingAttempt()
         self._embedding_consumers.setdefault(key, {})[waiter] = (
             event,
             resolve,
@@ -941,6 +1100,7 @@ class CompanionVectorReads:
                     query,
                     route_reader=current_provider,
                     stat_service=service,
+                    embedding_window=attempt.action.window,
                 )
             finally:
                 if _emb_track:
@@ -963,6 +1123,16 @@ class CompanionVectorReads:
                     except Exception:
                         pass
 
+        async def compute():
+            action = attempt.action
+
+            def register(task):
+                action.window = self._embedding_owner(task, action.window)
+
+            return await self.reads.read(
+                domain, identity, generate, register_task=register
+            )
+
         try:
             async with self.reads.scope(domain):
                 if durable:
@@ -971,7 +1141,8 @@ class CompanionVectorReads:
                         "embedding",
                         route,
                         query,
-                        compute=lambda: self.reads.read(domain, identity, generate),
+                        compute=compute,
+                        embedding_attempt=attempt,
                         authorize=authorized,
                         consumer_current=consumer_current,
                         consumer_waiting=lambda: any(
@@ -981,7 +1152,7 @@ class CompanionVectorReads:
                         route_reader=current_provider,
                     )
                 else:
-                    result = await self.reads.read(domain, identity, generate)
+                    result = await compute()
             current = resolve()
             if (
                 current is None

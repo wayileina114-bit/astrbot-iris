@@ -154,10 +154,21 @@ def _video_data_url(resource, limit):
     return f"data:{mime};base64,{encoded}"
 
 
-async def _native_block(owner, event, source_id, revision, position, kind, limit):
+def _unpack_binding(binding):
+    if len(binding) == 5:
+        namespace, source_id, revision, position, marker = binding
+        return namespace, source_id, revision, position, marker
+    source_id, revision, position, marker = binding
+    return "platform", source_id, revision, position, marker
+
+
+async def _native_block(
+    owner, event, source_id, revision, position, kind, limit, *, namespace="platform"
+):
+    ns_kwargs = {"namespace": namespace} if namespace != "platform" else {}
     if kind == "record":
         resource = await owner.images.audio(
-            event, source_id, revision, position, kind="record"
+            event, source_id, revision, position, kind="record", **ns_kwargs
         )
         encoded = await owner.images._disk(
             _encode, resource.path, resource.sha256, limit
@@ -169,7 +180,7 @@ async def _native_block(owner, event, source_id, revision, position, kind, limit
         )
 
     resource = await owner.images.resource(
-        event, source_id, revision, position, kind="video"
+        event, source_id, revision, position, kind="video", **ns_kwargs
     )
     if resource.size > limit:
         return None
@@ -315,11 +326,11 @@ class NativeChatMedia:
 
 
 def _entry(event, request, owner, binding, kind, block, marker_index, size_bytes, media_budget):
-    source_id, revision, position, marker = binding
+    namespace, source_id, revision, position, marker = _unpack_binding(binding)
     reference = SourceReference(
         scope=owner.sources._scope(event),
         persona_id=event.get_extra("_trace_persona_id"),
-        namespace="platform",
+        namespace=namespace,
         source_id=source_id,
         revision=revision,
     )
@@ -329,10 +340,10 @@ def _entry(event, request, owner, binding, kind, block, marker_index, size_bytes
         if kind == "video"
         else NATIVE_AUDIO_REFERENCE_PREFIX
     )
-    marker.text = prefix + json.dumps(
-        {"source_id": source_id, "revision": revision, "position": position},
-        separators=(",", ":"),
-    )
+    ref_payload = {"source_id": source_id, "revision": revision, "position": position}
+    if namespace != "platform":
+        ref_payload["namespace"] = namespace
+    marker.text = prefix + json.dumps(ref_payload, separators=(",", ":"))
     marker.source_refs = (reference,)
     wire_marker = (
         f"[Original {media_kind} attachment "
@@ -358,11 +369,11 @@ def _entry(event, request, owner, binding, kind, block, marker_index, size_bytes
             return (
                 owner._video_enabled()
                 and owner._video_config().get("mode") != "off"
-                and await owner._source(event, "platform", source_id, revision)
+                and await owner._source(event, namespace, source_id, revision)
                 is not None
             )
         return await owner._authorized(
-            event, "platform", source_id, revision, position, "record"
+            event, namespace, source_id, revision, position, "record"
         )
 
     async def fallback(provider):
@@ -539,7 +550,7 @@ async def prepare_native_chat_media(
         else:
             configured_limit = remaining
         for binding in bindings:
-            source_id, revision, position, marker = binding
+            namespace, source_id, revision, position, marker = _unpack_binding(binding)
             limit = min(remaining, configured_limit)
             if limit <= 0:
                 continue
@@ -555,7 +566,14 @@ async def prepare_native_chat_media(
                 continue
             try:
                 block = await _native_block(
-                    owner, event, source_id, revision, position, kind, limit
+                    owner,
+                    event,
+                    source_id,
+                    revision,
+                    position,
+                    kind,
+                    limit,
+                    namespace=namespace,
                 )
             except NativeInputRecalled:
                 raise

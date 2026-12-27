@@ -357,6 +357,9 @@
       if (message.state === "open" && handlers?.onOpen) {
         handlers.onOpen();
       }
+      if (message.state === "closed" && handlers?.onClose) {
+        handlers.onClose();
+      }
       if (message.state === "error" && handlers?.onError) {
         handlers.onError();
       }

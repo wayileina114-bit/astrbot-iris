@@ -1657,6 +1657,21 @@ class CompanionHooks:
             revisions.get(mid) != rev for mid, rev in request.context_source_ids
         ):
             raise ValueError("Late private source changed")
+        # These inputs joined after the admission-stage burst was measured.
+        # Correlate only accepted siblings, never platform IDs or queue keys.
+        from astrbot.core.utils.turn_timing import get_turn_timing
+
+        timing = get_turn_timing(event)
+        if timing is not None and timing.enabled:
+            timing.input_group = timing.turn_id
+            for sibling, _ in kept:
+                child = get_turn_timing(sibling)
+                timing.record_merged_input(
+                    child.turn_id
+                    if child is not None and child is not timing
+                    else f"item-{len(timing.merged_inputs)}",
+                    getattr(sibling, "created_at", None),
+                )
         return expanded, tuple((adm.source_id, adm.revision) for _, adm in kept)
 
     async def _prepare(self, event, request, recalled, batch_refs, *, watches=None):

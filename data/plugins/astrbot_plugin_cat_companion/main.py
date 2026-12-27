@@ -4365,12 +4365,21 @@ class CatCompanionPlugin(Star):
         Raises:
             ValueError: Source, current native provider or prepared owner is unavailable.
         """
+        namespace = "platform"
         source = await self.memory.source(event, message_id)
         if (
             source.get("state") != "available"
             or source.get("revision") != expected_revision
         ):
-            raise ValueError("Video tool source revision is unavailable")
+            ext = await self.context.sources.read_external_source(
+                event, "parser", message_id
+            )
+            if (
+                ext.get("state") != "available"
+                or ext.get("revision") != expected_revision
+            ):
+                raise ValueError("Video tool source revision is unavailable")
+            namespace = "parser"
         provider = event.get_extra("_companion_chat_provider")
         visual = self.services.visual
         if (
@@ -4381,7 +4390,7 @@ class CatCompanionPlugin(Star):
             raise ValueError("Actual native video consumer is unavailable")
         result = await visual.video_result(
             event,
-            "platform",
+            namespace,
             message_id,
             expected_revision,
             position,
@@ -4407,17 +4416,26 @@ class CatCompanionPlugin(Star):
         Raises:
             ValueError: Source, original audio owner or prepared authority changed.
         """
+        namespace = "platform"
         source = await self.memory.source(event, message_id)
         if (
             source.get("state") != "available"
             or source.get("revision") != expected_revision
         ):
-            raise ValueError("Audio tool source revision is unavailable")
+            ext = await self.context.sources.read_external_source(
+                event, "parser", message_id
+            )
+            if (
+                ext.get("state") != "available"
+                or ext.get("revision") != expected_revision
+            ):
+                raise ValueError("Audio tool source revision is unavailable")
+            namespace = "parser"
         audio = self.services.audio
         if audio is None or self.context.companion_audio is not audio:
             raise ValueError("Actual original audio owner is unavailable")
         result = await audio.result(
-            event, "platform", message_id, expected_revision, position, kind=kind
+            event, namespace, message_id, expected_revision, position, kind=kind
         )
         await self.memory._prepared(event)
         return result

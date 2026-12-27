@@ -12,6 +12,7 @@ from contextlib import aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from pathlib import Path
 
 from sqlalchemy import func, text
 from sqlalchemy.dialects.sqlite import insert
@@ -31,6 +32,7 @@ from astrbot.core.db.po import (
 from astrbot.core.exceptions import SourceAttachmentUnavailable
 from astrbot.core.message.components import At, File, Image, Record, Reply, Video
 from astrbot.core.platform.message_type import MessageType
+from astrbot.core.utils.media_utils import file_uri_to_path, is_file_uri
 from astrbot.core.utils.owned_media import (
     compact_inline_reference,
     legacy_owned_media_digest,
@@ -41,6 +43,29 @@ _delivery_dependencies = ContextVar("host_delivery_dependencies", default=None)
 _ACTIVE_SOURCE_CALL_MEMO: ContextVar[tuple[int, dict] | None] = ContextVar(
     "_active_source_call_memo", default=None
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeHead:
+    """Detached head fields used by read-only source validation."""
+
+    scope: str
+    source_id: str
+    revision: str
+    allowed: bool
+    conflicted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeContent:
+    """Original bytes as text, still subject to revision and payload checks."""
+
+    content: str
+
+
+# Sentinel stored in transaction-local native row caches once original.content
+# has been verified and decoded into native_decoded, releasing large raw JSON strings.
+_DECODED_NATIVE_SENTINEL = _NativeContent("")
 
 
 def _check_key(c):
@@ -2716,6 +2741,7 @@ class SourceManager:
         snapshot = session.info.get("source_validation_read_snapshot")
         if (
             snapshot is None
+            or snapshot[0] is None
             or snapshot[0] is not session.sync_session.get_transaction()
         ):
             return None
@@ -2738,8 +2764,18 @@ class SourceManager:
                     if not head.allowed or head.conflicted or original is None:
                         continue
                     key = (scope, head.source_id, head.revision)
-                    parsed = self._decode_native_source(original.content, head.revision)
-                    decoded[key] = parsed
+                    if key in decoded:
+                        parsed = decoded[key]
+                    else:
+                        parsed = self._decode_native_source(
+                            original.content, head.revision
+                        )
+                        decoded[key] = parsed
+                    if original is not _DECODED_NATIVE_SENTINEL:
+                        cache[(scope, head.source_id)] = (
+                            head,
+                            _DECODED_NATIVE_SENTINEL,
+                        )
                     if parsed:
                         pending.update(parent for parent, _ in parsed[1])
 
@@ -2762,44 +2798,69 @@ class SourceManager:
                 metrics.get("native_hits", 0) + len(identifiers) - len(missing)
             )
             metrics["native_queries"] = metrics.get("native_queries", 0) + int(bool(missing))
-        rows = ()
         if missing:
+            # Only a pinned, read-only transaction may skip ORM identity
+            # resolution. Keep the original semantics for writable sessions.
+            query = (
+                select(
+                    SourceHead.scope,
+                    SourceHead.source_id,
+                    SourceHead.revision,
+                    SourceHead.allowed,
+                    SourceHead.conflicted,
+                    SourceRevision.content,
+                )
+                if cache is not None
+                else select(SourceHead, SourceRevision)
+            )
             rows = (
                 await session.execute(
-                    select(SourceHead, SourceRevision)
-                    .outerjoin(
+                    query.outerjoin(
                         SourceRevision,
                         (SourceHead.scope == SourceRevision.scope)
                         & (SourceHead.source_id == SourceRevision.source_id)
                         & (SourceHead.revision == SourceRevision.revision),
+                    ).where(
+                        SourceHead.scope == scope, SourceHead.source_id.in_(missing)
                     )
-                    .where(SourceHead.scope == scope, SourceHead.source_id.in_(missing))
                 )
             ).all()
+            if active_cache is None:
+                return rows
+            active_cache.update(
+                dict.fromkeys((scope, identity) for identity in missing)
+            )
+            if cache is not None:
+                for (
+                    row_scope,
+                    source_id,
+                    revision,
+                    allowed,
+                    conflicted,
+                    content,
+                ) in rows:
+                    cache[(row_scope, source_id)] = (
+                        _NativeHead(
+                            row_scope, source_id, revision, allowed, conflicted
+                        ),
+                        _NativeContent(content) if content is not None else None,
+                    )
+            else:
+                for head, original in rows:
+                    active_cache[(scope, head.source_id)] = (
+                        _NativeHead(
+                            head.scope,
+                            head.source_id,
+                            head.revision,
+                            head.allowed,
+                            head.conflicted,
+                        ),
+                        _NativeContent(original.content)
+                        if original is not None
+                        else None,
+                    )
         if active_cache is None:
-            return rows
-        from types import SimpleNamespace
-
-        is_turn_cache = cache is None
-        active_cache.update(dict.fromkeys((scope, identity) for identity in missing))
-        if is_turn_cache:
-            # Store detached immutable snapshots so ORM rows never cross sessions.
-            for head, original in rows:
-                snap_head = SimpleNamespace(
-                    scope=head.scope,
-                    source_id=head.source_id,
-                    revision=head.revision,
-                    allowed=head.allowed,
-                    conflicted=head.conflicted,
-                )
-                snap_orig = (
-                    SimpleNamespace(content=original.content)
-                    if original is not None
-                    else None
-                )
-                active_cache[(scope, head.source_id)] = (snap_head, snap_orig)
-        else:
-            active_cache.update(((scope, row[0].source_id), row) for row in rows)
+            return []
         return [
             row
             for identity in identifiers
@@ -2900,6 +2961,7 @@ class SourceManager:
         _cycle_flag=None,
         _call_memo=None,
         states_only=False,
+        _copy_payload=True,
     ):
         """Read exact current sources and shared recursive dependencies in batches.
 
@@ -2997,6 +3059,57 @@ class SourceManager:
             active_native_cache = (
                 native_cache if native_cache is not None else turn_native_cache
             )
+            # Fast path for repeated states_only checks inside the same call memo
+            # (e.g. external grant origin checks) when every requested source is
+            # already cached and verified in this snapshot.
+            if (
+                states_only
+                and active_native_cache is not None
+                and references
+                and not has_platform_visiting
+            ):
+                fast_entries = []
+                all_fast = True
+                for ref in references:
+                    identity, revision = ref
+                    cached_row = active_native_cache.get((scope, identity))
+                    if cached_row is None:
+                        all_fast = False
+                        break
+                    head, original = cached_row
+                    if (
+                        not head.allowed
+                        or head.conflicted
+                        or original is None
+                        or (revision is not None and revision != head.revision)
+                    ):
+                        all_fast = False
+                        break
+                    verified = _can_reuse_verified(identity, head.revision)
+                    if verified is None:
+                        all_fast = False
+                        break
+                    fast_entries.append((ref, verified))
+                if all_fast:
+                    results = {}
+                    for ref, (ok, sub_checks, sub_used_delivery) in fast_entries:
+                        stats["cache_hits"] += 1
+                        if sub_used_delivery:
+                            _call_memo["delivery_hits"] += 1
+                        if ok:
+                            self._append_unique_checks(_checks, sub_checks)
+                            results[ref] = {"state": "available"}
+                        else:
+                            results[ref] = {"state": "unavailable"}
+                    if (
+                        self._scope(event) != actual_scope
+                        or own_checks
+                        and not self._authority_current(event, _checks)
+                    ):
+                        results = {ref: {"state": "unavailable"} for ref in references}
+                    if own_memo:
+                        self._record_source_graph_timing(event, stats)
+                    return results
             while pending:
                 identifiers = sorted(pending)
                 pending = set()
@@ -3035,6 +3148,15 @@ class SourceManager:
                             )
                             if decoded is not None:
                                 decoded[key] = parsed
+                        if (
+                            decoded is not None
+                            and active_native_cache is not None
+                            and original is not _DECODED_NATIVE_SENTINEL
+                        ):
+                            active_native_cache[(scope, identity)] = (
+                                head,
+                                _DECODED_NATIVE_SENTINEL,
+                            )
                         if parsed is None:
                             continue
                         payloads[identity], refs = parsed
@@ -3337,7 +3459,11 @@ class SourceManager:
                 if states_only or state != "available":
                     results[ref] = {"state": state}
                     continue
-                payload = copy.deepcopy(payloads[identity])
+                payload = (
+                    copy.deepcopy(payloads[identity])
+                    if _copy_payload
+                    else payloads[identity]
+                )
                 results[ref] = {
                     "state": "available",
                     "revision": head.revision,
@@ -3612,6 +3738,69 @@ class SourceManager:
                     "Original image attachment is unavailable"
                 )
             return reference
+
+    async def asset_local_candidates(
+        self, event, message_id, revision, position, *, kind
+    ) -> tuple[str, ...]:
+        """Return verified frozen local file paths carried by a platform component."""
+        if (
+            type(position) is not int
+            or position < 0
+            or not isinstance(revision, str)
+            or not revision
+            or kind not in {"image", "record", "video", "file"}
+        ):
+            return ()
+        if not await self.wait_for_source(event, message_id):
+            return ()
+        async with self.database.get_db() as session:
+            await session.execute(text("BEGIN"))
+            source = await self.read_in_session(
+                session, event, message_id, revision=revision
+            )
+            if source.get("state") != "available":
+                return ()
+            row = await session.get(
+                SourceRevision, (self._scope(event), message_id, revision)
+            )
+            if row is None:
+                return ()
+            payload = json.loads(row.content)
+        native_input = payload.get("native_input")
+        components = (
+            native_input.get("components")
+            if isinstance(native_input, dict)
+            else None
+        )
+        if not isinstance(components, list) or position >= len(components):
+            return ()
+        component = components[position]
+        if not isinstance(component, dict):
+            return ()
+        comp_type = str(component.get("type", "")).casefold()
+        if comp_type and comp_type != kind:
+            return ()
+        candidates = []
+        for field_name in ("path", "file"):
+            raw = component.get(field_name)
+            if not isinstance(raw, str):
+                continue
+            value = raw.strip()
+            if not value or value.lower().startswith(
+                ("http://", "https://", "base64://", "data:", "owned://")
+            ):
+                continue
+            if is_file_uri(value):
+                resolved = file_uri_to_path(value)
+                if resolved and resolved not in candidates:
+                    candidates.append(resolved)
+                continue
+            try:
+                if Path(value).is_absolute() and value not in candidates:
+                    candidates.append(value)
+            except OSError:
+                continue
+        return tuple(candidates)
 
     async def image_reference(
         self, event, message_id, revision, position, *, root=None

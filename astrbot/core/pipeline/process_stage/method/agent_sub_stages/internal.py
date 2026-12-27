@@ -30,7 +30,15 @@ from astrbot.core.astr_main_agent import (
     flush_nextgen_turn_telemetry,
 )
 from astrbot.core.config.agent_runner import resolve_context_compression_config
-from astrbot.core.message.components import File, Image, Record, Reply, Video
+from astrbot.core.message.components import (
+    File,
+    Image,
+    Json,
+    Record,
+    Reply,
+    Share,
+    Video,
+)
 from astrbot.core.message.message_event_result import (
     MessageChain,
     MessageEventResult,
@@ -63,6 +71,7 @@ from astrbot.core.utils.turn_timing import (
     current_turn_timing,
     format_sanitized_error,
     get_turn_timing,
+    measure_preparation,
 )
 
 from .....astr_agent_run_util import AgentRunner, run_agent, run_live_agent
@@ -323,12 +332,41 @@ class InternalAgentSubStage(Stage):
             has_reply = any(
                 isinstance(comp, Reply) for comp in event.message_obj.message
             )
+            has_private_link_video = False
+            if (
+                not has_provider_request
+                and not has_valid_message
+                and not has_media_content
+                and not has_reply
+                and action is None
+                and event.is_private_chat()
+                and any(
+                    isinstance(comp, (Json, Share))
+                    for comp in event.message_obj.message
+                )
+            ):
+                plugin_ctx = self.ctx.plugin_manager.context
+                parser = getattr(plugin_ctx, "companion_parser", None)
+                visual = getattr(plugin_ctx, "companion_visual", None)
+                if (
+                    parser is not None
+                    and callable(getattr(parser, "private_video_links", None))
+                    and callable(getattr(visual, "_video_enabled", None))
+                    and visual._video_enabled()
+                ):
+                    try:
+                        has_private_link_video = bool(
+                            await parser.private_video_links(event)
+                        )
+                    except Exception:  # noqa: BLE001
+                        has_private_link_video = False
 
             if (
                 not has_provider_request
                 and not has_valid_message
                 and not has_media_content
                 and not has_reply
+                and not has_private_link_video
                 and action is None
             ):
                 logger.debug("skip llm request: empty message and no provider_request")
@@ -489,17 +527,21 @@ class InternalAgentSubStage(Stage):
             except Exception:
                 pass
             if direct is not None:
-                continuation = await input_journal.followup(event, self.main_agent_cfg)
+                with measure_preparation("followup_source"):
+                    continuation = await input_journal.followup(
+                        event, self.main_agent_cfg
+                    )
                 follow_up_capture = (
                     try_capture_follow_up(event, native_source=continuation)
                     if continuation is not None
                     else None
                 )
                 if follow_up_capture:
-                    (
-                        follow_up_consumed_marked,
-                        follow_up_activated,
-                    ) = await prepare_follow_up_capture(follow_up_capture)
+                    with measure_preparation("followup_ticket"):
+                        (
+                            follow_up_consumed_marked,
+                            follow_up_activated,
+                        ) = await prepare_follow_up_capture(follow_up_capture)
                     if follow_up_consumed_marked:
                         event.set_extra(
                             "_follow_up_captured",
@@ -646,6 +688,7 @@ class InternalAgentSubStage(Stage):
                     outcome_skipped = True
                     return
                 observation = autonomous or poke_admission(event)
+                history_preview = None
                 burst_ms = 0.0
                 burst_started_ns: int | None = None
                 if registered_coordinator is not None:
@@ -783,11 +826,21 @@ class InternalAgentSubStage(Stage):
                         burst_started_ns = timing.now_ns()
                         burst_err = False
                         try:
-                            await group_coordinator.wait_for_burst(
+                            from astrbot.core.companion.burst_history import (
+                                wait_with_private_history,
+                            )
+
+                            wait = group_coordinator.wait_for_burst(
                                 event,
                                 started_at=burst_started,
                                 queue_ms=(queue_acquired - queue_started) * 1000,
                             )
+                            if direct is not None and not event.get_group_id():
+                                history_preview = await wait_with_private_history(
+                                    event, plugin_ctx_lock, wait
+                                )
+                            else:
+                                await wait
                         except asyncio.CancelledError:
                             try:
                                 timing.finish_span(
@@ -901,7 +954,9 @@ class InternalAgentSubStage(Stage):
                         config=build_cfg,
                         apply_reset=False,
                         prepared_images=prepared,
+                        history_preview=history_preview,
                     )
+                    history_preview = None
                     build_completed = clock()
                     build_completed_ns = timing.now_ns()
                     _safe_span_duration(

@@ -43,7 +43,7 @@ type DeskDraft = {
   text: string;
   link: string;
   receipt?: string;
-  reply?: { id: string; version: string };
+  reply?: { id: string; version: string; experienceKey?: string };
 };
 
 const props = defineProps<{
@@ -280,9 +280,14 @@ function openReplyFor(item: DeskItem) {
     emit('toast', 'warn', '暂时无法引用这张卡片，请刷新书桌后重试');
     return;
   }
+  const experienceKey = String(item.experience_key || item.payload?.experience_key || '').trim() || undefined;
   const reply = draft.value.reply;
-  if (reply?.id !== item.id || reply.version !== item.version) {
-    setReply({ id: item.id, version: item.version });
+  if (reply?.id !== item.id || reply.version !== item.version || reply.experienceKey !== experienceKey) {
+    setReply({
+      id: item.id,
+      version: item.version,
+      ...(experienceKey ? { experienceKey } : {}),
+    });
   }
   openDrawer('compose', true);
 }
@@ -690,15 +695,28 @@ async function dropNote() {
   submitted.receipt ??= 'note-' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
   dropping.value = true;
   try {
+    const experienceKey = submitted.reply
+      ? String(
+          submitted.reply.experienceKey
+            || replyCard.value?.experience_key
+            || replyCard.value?.payload?.experience_key
+            || '',
+        ).trim() || undefined
+      : undefined;
     const body = {
       client_receipt_id: submitted.receipt,
-      source_refs: submitted.reply ? [{
-        namespace: 'desk', source_id: submitted.reply.id,
-        revision: submitted.reply.version, role: 'reference',
-      }] : undefined,
+      ...(experienceKey ? { experience_key: experienceKey } : {}),
+      ...(submitted.reply
+        ? {
+            source_refs: [{
+              namespace: 'desk', source_id: submitted.reply.id,
+              revision: submitted.reply.version, role: 'reference',
+            }],
+          }
+        : {}),
       kind: url && !text ? 'link' : 'note',
       text,
-      url: url || undefined,
+      ...(url ? { url } : {}),
     };
     let result = await props.bridge.apiPost<any>('page/desk/drop', body);
     if (!result?.ok || !result.item?.id) throw new Error('Missing desk receipt');
@@ -777,6 +795,7 @@ async function itemAction(item: DeskItem, action: 'pin' | 'unpin' | 'dismiss') {
   confirmRemove.value = null;
   try {
     await props.bridge.apiPost('page/desk/item_action', { id: item.id, action });
+    if (closed) return;
     if (action === 'dismiss') {
       // A revoked root can invalidate any descendant, including an open reply.
       if (activeItem.value) closeItemModal();
@@ -791,7 +810,9 @@ async function itemAction(item: DeskItem, action: 'pin' | 'unpin' | 'dismiss') {
       opened.value = null;
       capsules.value = [];
       capsuleEpoch++;
-      if (sideTab.value === 'capsules' && !closed) void loadCapsules();
+      await nextTick();
+      if (closed) return;
+      if (sideTab.value === 'capsules') void loadCapsules();
     }
     await load();
   } catch {
@@ -840,6 +861,10 @@ async function capsuleOp(id: string, action: 'open' | 'archive') {
     if (closed) return;
     if (res?.capsule_id !== id || res.state !== (action === 'open' ? 'opened' : 'archived')) throw new Error('Unconfirmed capsule action');
     if (action === 'open') opened.value = res;
+    if (action === 'archive') {
+      await nextTick();
+      if (closed) return;
+    }
     await loadCapsules();
   } catch {
     emit('toast', 'warn', '胶囊操作未确认，请刷新核对');
@@ -1037,7 +1062,13 @@ onBeforeUnmount(() => {
                 v-preview="item"
                 :key="item.id"
                 class="dk-list-row"
-                :class="[`tone-${getCardMeta(item).tone}`, { 'is-pinned': item.pinned }]"
+                :class="[
+                  `tone-${getCardMeta(item).tone}`,
+                  {
+                    'is-pinned': item.pinned,
+                    'has-thumb': Boolean(mediaCacheKey(item) && mediaUrls[mediaCacheKey(item)]),
+                  },
+                ]"
                 @click="(e) => openItemModal(item, e)"
               >
                 <span class="dk-list-dot" aria-hidden="true" />
@@ -2216,7 +2247,7 @@ onBeforeUnmount(() => {
 .dk-list-row {
   --card-accent: var(--accent-gold);
   display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 10px;
   padding: 9px 12px;
@@ -2226,6 +2257,9 @@ onBeforeUnmount(() => {
   box-shadow: var(--specular-top), 0 2px 10px -6px rgba(0, 0, 0, 0.2);
   cursor: pointer;
   transition: border-color 160ms var(--ease-out), background-color 160ms var(--ease-out), transform 160ms var(--ease-out);
+}
+.dk-list-row.has-thumb {
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
 }
 .dk-list-row:hover {
   border-color: color-mix(in srgb, var(--card-accent) 44%, var(--border-strong));
@@ -2286,6 +2320,13 @@ onBeforeUnmount(() => {
 }
 .dk-list-time {
   white-space: nowrap;
+  justify-self: end;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.dk-list-row .dk-card-btns {
+  margin-left: 0;
+  flex-shrink: 0;
 }
 
 /* Understated poetic lower-desk breathing whisper */
@@ -2641,7 +2682,8 @@ onBeforeUnmount(() => {
   .dk-spotlight-zone {
     padding: 10px 10px 12px;
   }
-  .dk-list-row {
+  .dk-list-row,
+  .dk-list-row.has-thumb {
     grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 8px;
   }
