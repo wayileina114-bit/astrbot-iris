@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from openai import APIError
 
 from astrbot.core.agent.message import Message, TextPart
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.companion_reply import CompanionReplyFilter
 from astrbot.core.pipeline.process_stage import follow_up
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
+from astrbot.core.provider.sources import request_retry
+from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 
 
 class RateLimitError(Exception):
@@ -171,6 +178,128 @@ async def test_real_model_change_still_stops_active_fallback_run():
         assert runner._is_stop_requested() is True
     finally:
         follow_up.unregister_active_runner(umo, runner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_frame", ["none", "content", "usage"])
+async def test_stream_429_cools_route_without_replaying_output(
+    monkeypatch, caplog, prior_frame
+):
+    calls = []
+    now = time.monotonic()
+    monkeypatch.setattr(request_retry, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def respond(request):
+        calls.append(json.loads(request.content)["stream"])
+        frames = []
+        if prior_frame != "none":
+            frame = {
+                "id": "test",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "primary-model",
+                "choices": [],
+            }
+            if prior_frame == "content":
+                frame["choices"] = [
+                    {"index": 0, "delta": {"role": "assistant", "content": "part"}}
+                ]
+            else:
+                frame["usage"] = {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 0,
+                    "total_tokens": 3,
+                }
+            frames.append(frame)
+        frames.append({"error": {"code": 429, "message": "upstream diagnostic"}})
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content="".join(f"data: {json.dumps(frame)}\n\n" for frame in frames),
+        )
+
+    monkeypatch.setattr(
+        ProviderOpenAIOfficial,
+        "_create_http_client",
+        lambda *_: httpx.AsyncClient(
+            transport=httpx.MockTransport(respond), trust_env=False
+        ),
+    )
+    primary = ProviderOpenAIOfficial(
+        {
+            "type": "openai_chat_completion",
+            "id": "primary",
+            "model": "primary-model",
+            "key": ["offline"],
+            "api_base": "https://example.invalid/v1",
+        },
+        {},
+    )
+    fallback = _make_provider("backup", "backup-model")
+    try:
+        runner, _ = await _make_runner(primary, [fallback], streaming=True)
+        stream = runner._iter_llm_responses_with_fallback()
+        if prior_frame != "none":
+            if prior_frame == "content":
+                assert (await anext(stream)).completion_text == "part"
+            with pytest.raises(APIError) as raised:
+                await anext(stream)
+            if prior_frame == "usage":
+                assert raised.value.usage.total == 3
+            fallback.text_chat.assert_not_awaited()
+        else:
+            assert [r.completion_text async for r in stream] == ["from:backup"]
+            fallback.text_chat.assert_awaited_once()
+        assert request_retry.provider_rate_limit_kind("primary") == "rate_limit"
+        assert request_retry.provider_rate_limit_remaining("primary") == 300
+        assert request_retry.provider_rate_limit_remaining("backup") == 0
+        assert "rate_limit=True cooldown_s=300" in caplog.text
+        assert "upstream diagnostic" not in caplog.text
+        next_turn, _ = await _make_runner(primary, [fallback], streaming=True)
+        replies = [r async for r in next_turn._iter_llm_responses_with_fallback()]
+        assert replies[0].completion_text == "from:backup"
+        assert calls == [True]
+    finally:
+        await primary.terminate()
+
+
+@pytest.mark.asyncio
+async def test_stream_429_on_fallback_cools_both_routes():
+    primary = _make_provider("primary", "p", handler=RateLimitError())
+    error = APIError(
+        "Google AI Studio: You exceeded your current quota.",
+        request=httpx.Request("POST", "https://example.invalid"),
+        body=None,
+    )
+    fallback = _make_provider("backup", "f", handler=error)
+    runner, _ = await _make_runner(primary, [fallback], streaming=True)
+    result = [r async for r in runner._iter_llm_responses_with_fallback()]
+    assert len(result) == 1 and result[0].role == "err"
+    assert "Google AI Studio" not in result[0].completion_text
+    for route in (primary, fallback):
+        route.text_chat.assert_awaited_once()
+        pid = route.provider_config["id"]
+        assert request_retry.provider_rate_limit_kind(pid) == "rate_limit"
+
+
+@pytest.mark.asyncio
+async def test_tool_parameter_stream_429_cools_active_provider():
+    error = APIError(
+        "An error occurred during streaming",
+        request=httpx.Request("POST", "https://example.invalid"),
+        body={"code": "429"},
+    )
+    provider = _make_provider("active", "model", handler=error)
+    runner, _ = await _make_runner(provider, streaming=True)
+    tool = FunctionTool(
+        name="lookup", description="test", parameters={}, handler=AsyncMock()
+    )
+    runner.req.func_tool = runner._tool_schema_param_set = ToolSet(tools=[tool])
+    selection = LLMResponse(role="assistant", tools_call_name=["lookup"])
+    result = [r async for r in runner._resolve_tool_exec(selection)]
+    assert result[-1].role == "err"
+    provider.text_chat.assert_awaited_once()
+    assert request_retry.provider_rate_limit_kind("active") == "rate_limit"
 
 
 @pytest.mark.asyncio
