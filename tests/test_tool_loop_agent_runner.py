@@ -1253,6 +1253,114 @@ async def test_same_tool_streak_resets_after_switching_tools(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expires", [False, True])
+async def test_tool_step_keeps_primary_after_429_fallback(
+    runner,
+    provider_request,
+    mock_tool_executor,
+    mock_hooks,
+    monkeypatch,
+    caplog,
+    expires,
+):
+    import time
+
+    primary, fallback, alias = MockProvider(), MockProvider(), MockProvider()
+    primary.provider_config["id"] = "P1"
+    fallback.provider_config["id"] = alias.provider_config["id"] = "F1"
+    primary.should_call_tools = False
+    cooldowns = runner._provider_rate_limit_until
+    monkeypatch.setitem(cooldowns, "P1", time.monotonic() + 120)
+    monkeypatch.setitem(cooldowns, "F1", 0)
+    calls = []
+    original = fallback.text_chat
+    original_primary = primary.text_chat
+
+    async def fallback_chat(**kwargs):
+        calls.append(("F1", kwargs.get("model")))
+        if fallback.call_count:
+            error = RuntimeError("rate limited")
+            error.status_code = 429
+            raise error
+        if expires:
+            cooldowns["P1"] = time.monotonic() - 1
+        return await original(**kwargs)
+
+    async def primary_chat(**kwargs):
+        calls.append(("P1", kwargs.get("model")))
+        return await original_primary(**kwargs)
+
+    fallback.text_chat = fallback_chat
+    primary.text_chat = primary_chat
+    provider_request.model = "primary-model"
+    await runner.reset(
+        provider=primary,
+        request=provider_request,
+        run_context=ContextWrapper(context=None),
+        tool_executor=mock_tool_executor,
+        agent_hooks=mock_hooks,
+        streaming=False,
+        fallback_providers=[fallback, fallback, alias, primary],
+    )
+    async for _ in runner.step_until_done(4):
+        pass
+
+    assert sum(m.role == "tool" for m in runner.run_context.messages) == 1
+    assert calls == [("F1", None)] * (1 if expires else 2) + [("P1", "primary-model")]
+    assert runner.provider is primary and alias.call_count == 0
+    assert runner.get_final_llm_resp().role == "assistant"
+    assert "Switched from F1 to fallback chat provider: F1" not in caplog.text
+    if not expires:
+        assert "Switched from F1 to primary chat provider: P1" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_all_cooled_chat_routes_probe_once_by_shortest_delay(
+    runner, provider_request, mock_tool_executor, mock_hooks, monkeypatch
+):
+    import time
+
+    now = time.monotonic()
+    calls = []
+    routes = []
+    for pid, delay in [("P1", 506), ("F1", 60), ("F2", 15), ("F3", 60), ("F2", 15)]:
+        provider = MockProvider()
+        provider.provider_config["id"] = pid
+        monkeypatch.setitem(runner._provider_rate_limit_until, pid, now + delay)
+
+        async def fail(route=pid, **kwargs):
+            calls.append(route)
+            error = RuntimeError("rate limited")
+            error.status_code = 429
+            raise error
+
+        provider.text_chat = fail
+        routes.append(provider)
+
+    await runner.reset(
+        provider=routes[0],
+        request=provider_request,
+        run_context=ContextWrapper(context=None),
+        tool_executor=mock_tool_executor,
+        agent_hooks=mock_hooks,
+        streaming=False,
+        fallback_providers=routes[1:],
+    )
+    result = [item async for item in runner._iter_llm_responses_with_fallback()]
+    assert calls == ["F2", "F1", "F3", "P1"]
+    assert len(result) == 1 and result[0].role == "err"
+
+    # Unknown IDs are distinct by identity, even when the same object recurs.
+    calls.clear()
+    for provider in routes:
+        provider.provider_config.pop("id")
+    runner.fallback_providers = [routes[1], routes[1], routes[2], routes[0]]
+    result = [item async for item in runner._iter_llm_responses_with_fallback()]
+    assert calls == ["P1", "F1", "F2"]
+    assert result[0].role == "err"
+
+
+@pytest.mark.asyncio
 async def test_fallback_provider_used_when_primary_raises(
     runner, provider_request, mock_tool_executor, mock_hooks
 ):

@@ -355,6 +355,135 @@ class StatService:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
 
+    @staticmethod
+    def get_quota_cycle_bounds(
+        now: datetime | None = None,
+        *,
+        reset_hour: int = 16,
+        tz=None,
+    ) -> tuple[datetime, datetime]:
+        """Return the active ``[cycle_start, cycle_end)`` quota cycle window.
+
+        Args:
+            now: Reference timestamp. Naive values are interpreted in ``tz``
+                (or local timezone when ``tz`` is omitted).
+            reset_hour: Daily reset hour (0-23) in the cycle timezone.
+            tz: Optional timezone override for computing cycle boundaries.
+
+        Returns:
+            Tuple of aware ``(cycle_start, cycle_end)`` datetimes.
+        """
+        if not 0 <= reset_hour <= 23:
+            raise ValueError("reset_hour must be between 0 and 23")
+        if tz is None:
+            if now is not None and now.tzinfo is not None:
+                cycle_tz = now.tzinfo
+            else:
+                cycle_tz = datetime.now().astimezone().tzinfo or timezone.utc
+        else:
+            cycle_tz = tz
+        if now is None:
+            ref = datetime.now(cycle_tz)
+        elif now.tzinfo is None:
+            ref = now.replace(tzinfo=cycle_tz)
+        else:
+            ref = now.astimezone(cycle_tz)
+        cycle_start = ref.replace(
+            hour=reset_hour, minute=0, second=0, microsecond=0
+        )
+        if ref < cycle_start:
+            cycle_start -= timedelta(days=1)
+        cycle_end = cycle_start + timedelta(days=1)
+        return cycle_start, cycle_end
+
+    @classmethod
+    def summarize_quota_cycle(
+        cls,
+        records,
+        *,
+        now: datetime | None = None,
+        reset_hour: int = 16,
+        tz=None,
+    ) -> dict:
+        """Aggregate provider stat records within the active quota cycle.
+
+        Each ``provider_stats`` row represents one internal agent run rather
+        than raw upstream HTTP attempts. When records omit an explicit
+        ``upstream_attempts`` field, the aggregated value stays ``None`` so
+        agent runs are never misreported as upstream request counts.
+        """
+        cycle_start, cycle_end = cls.get_quota_cycle_bounds(
+            now, reset_hour=reset_hour, tz=tz
+        )
+        cycle_tz = cycle_start.tzinfo or timezone.utc
+        agent_runs = 0
+        completed_runs = 0
+        total_tokens = 0
+        upstream_attempts_sum = 0
+        upstream_attempts_known_runs = 0
+        by_provider: dict[str, dict[str, int | None]] = {}
+
+        def _get(record, key: str, default=None):
+            if isinstance(record, dict):
+                return record.get(key, default)
+            return getattr(record, key, default)
+
+        for record in records:
+            created_at = _get(record, "created_at")
+            if not isinstance(created_at, datetime):
+                continue
+            created_local = cls._ensure_aware_utc(created_at).astimezone(cycle_tz)
+            if not (cycle_start <= created_local < cycle_end):
+                continue
+            provider_id = str(_get(record, "provider_id") or "unknown")
+            token_total = (
+                int(_get(record, "token_input_other", 0) or 0)
+                + int(_get(record, "token_input_cached", 0) or 0)
+                + int(_get(record, "token_output", 0) or 0)
+            )
+            agent_runs += 1
+            if _get(record, "status") == "completed":
+                completed_runs += 1
+            total_tokens += token_total
+
+            bucket = by_provider.setdefault(
+                provider_id,
+                {
+                    "agent_runs": 0,
+                    "total_tokens": 0,
+                    "upstream_attempts": None,
+                    "upstream_attempts_known_runs": 0,
+                },
+            )
+            bucket["agent_runs"] = int(bucket["agent_runs"] or 0) + 1
+            bucket["total_tokens"] = int(bucket["total_tokens"] or 0) + token_total
+
+            raw_attempts = _get(record, "upstream_attempts")
+            if isinstance(raw_attempts, int) and not isinstance(raw_attempts, bool):
+                upstream_attempts_sum += raw_attempts
+                upstream_attempts_known_runs += 1
+                bucket["upstream_attempts"] = (
+                    int(bucket["upstream_attempts"] or 0) + raw_attempts
+                )
+                bucket["upstream_attempts_known_runs"] = (
+                    int(bucket["upstream_attempts_known_runs"] or 0) + 1
+                )
+
+        return {
+            "cycle_start": cycle_start.isoformat(),
+            "cycle_end": cycle_end.isoformat(),
+            "reset_hour": reset_hour,
+            "call_count_basis": "agent_runs",
+            "agent_runs": agent_runs,
+            "completed_runs": completed_runs,
+            "total_tokens": total_tokens,
+            "upstream_attempts": (
+                upstream_attempts_sum if upstream_attempts_known_runs else None
+            ),
+            "upstream_attempts_known_runs": upstream_attempts_known_runs,
+            "by_provider": by_provider,
+        }
+
     async def get_provider_token_stats(self, days: int) -> dict:
         try:
             if days not in (1, 3, 7):
@@ -542,6 +671,8 @@ class StatService:
                 },
                 "range_total_tokens": range_total_tokens,
                 "range_total_calls": range_total_calls,
+                "range_total_agent_runs": range_total_calls,
+                "call_count_basis": "agent_runs",
                 "range_avg_ttft_ms": (
                     range_ttft_total_ms / range_ttft_samples
                     if range_ttft_samples
@@ -564,6 +695,7 @@ class StatService:
                 "range_by_umo": range_by_umo_data,
                 "today_total_tokens": today_total_tokens,
                 "today_total_calls": today_total_calls,
+                "today_total_agent_runs": today_total_calls,
                 "today_by_model": today_by_model_data,
                 "today_by_provider": today_by_provider_data,
             }

@@ -11,6 +11,7 @@ import {
   X,
 } from "@lucide/vue";
 import ConsoleDisplayer from "@/components/shared/ConsoleDisplayer.vue";
+import { observeSession } from "@/utils/sessionBoundary";
 import { pluginSidebarState } from "@/composables/usePluginSidebarItems";
 import { useCustomizerStore } from "@/stores/customizer";
 import { useShellBusStore } from "@/stores/shellBus";
@@ -436,6 +437,12 @@ function onPresenceVisibilityChange() {
   }
 }
 
+const session = observeSession((authenticated) => {
+  legacyFallbackReason = null;
+  stopPresencePolling(true);
+  if (authenticated && isCompanionActive.value) startPresencePolling();
+});
+
 onMounted(() => {
   document.addEventListener("visibilitychange", onPresenceVisibilityChange);
   window.addEventListener("keydown", handleKeydown);
@@ -443,6 +450,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  session.dispose();
   legacyFallbackReason = null;
   stopPresencePolling(true);
   document.removeEventListener("visibilitychange", onPresenceVisibilityChange);
@@ -500,6 +508,7 @@ onBeforeUnmount(() => {
         </header>
         <div class="pulse-drawer__body">
           <ConsoleDisplayer
+            :active="shellBus.consoleDrawerOpen"
             :show-level-btns="true"
             :show-search="true"
             :font-size="11.5"

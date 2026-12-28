@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia';
+import { notifySessionChanged } from '@/utils/sessionBoundary';
 import { router } from '@/router';
 import {
   authApi,
@@ -23,6 +24,7 @@ export const useAuthStore = defineStore("auth", {
       this.username = data.username;
       localStorage.setItem('user', this.username);
       localStorage.setItem('token', data.token);
+      notifySessionChanged();
       const passwordUpgradeRequired = !!data?.password_upgrade_required;
       const md5PwdHint = !!data?.md5_pwd_hint;
       const passwordWarning =
@@ -190,6 +192,7 @@ export const useAuthStore = defineStore("auth", {
       } catch {
         // Storage availability must not prevent logout or the in-memory reset.
       }
+      notifySessionChanged();
       void authApi.logout().catch(() => undefined);
       router.push('/auth/login');
     },

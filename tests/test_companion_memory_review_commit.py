@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 
 from astrbot.core.companion.consolidation import record_consolidation_turn
 from astrbot.core.companion.consolidation_schedule import build_domain_event
+from astrbot.core.companion.dossier import PERSON_SECTIONS
 from astrbot.core.companion.manager import CompanionManager
 from astrbot.core.db.po import (
     CompanionHead,
@@ -19,7 +20,7 @@ from astrbot.core.db.po import (
     SourceRevision,
 )
 from astrbot.core.db.sqlite import SQLiteDatabase
-from astrbot.core.source_manager import SourceManager
+from astrbot.core.source_manager import SourceManager, SourceObservation
 
 DM = '["aiocqhttp","default","100","Gemini","FriendMessage","200"]'
 GROUP = '["aiocqhttp","default","100","Gemini","GroupMessage","300"]'
@@ -232,6 +233,199 @@ async def test_plain_turn_resumes_without_fabricating_a_reflection(companion):
         await session.commit()
     with pytest.raises(ValueError):
         await references.issue_batch(event, selected)
+
+
+def _dossier(stable, recent=""):
+    return "\n".join(
+        f"## {heading}\n- {text}"
+        for heading, text in zip(
+            PERSON_SECTIONS, (stable, "Polite", "Tea", recent, "None"), strict=True
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [849, 850])
+async def test_dossier_budget_tracks_configured_threshold(companion, size):
+    event = build_domain_event(companion.context, DM)
+    companion.context.companion_configuration["memory"] = {
+        "dossier": {"max_chars": 1000}
+    }
+    await add_source(companion, event, "42")
+    content = _dossier("甲" * (size - len(_dossier(""))))
+    seed = await companion.dossier.update(
+        event, await companion.prepare(event), content=content
+    )
+    assert seed["ok"]
+    provider = AsyncMock(return_value=EMPTY_REVIEW)
+    result = await companion.consolidator.consolidate(
+        event, llm_call=provider, dry_run=True
+    )
+    assert result["state"] == "dry_run"
+    system, prompt = provider.await_args.args
+    assert "dossier_budget.max_chars" in system
+    assert json.loads(prompt)["dossier_budget"] == {
+        "max_chars": 1000,
+        "current_chars": size,
+        "remaining_chars": 1000 - size,
+        "compress_recommended": size >= 850,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,rejection",
+    [
+        ("ok", None),
+        ("guarded_route", None),
+        ("route_changed_before", "provider_changed"),
+        ("too_long", "content_too_long"),
+        ("shrink", "stable_section_shrinkage_blocked"),
+        ("bad_structure", "invalid_structure"),
+        ("bad_sources", "invalid_source_ids"),
+        ("revoked_before", "source_recalled"),
+        ("revoked_during", "source_recalled"),
+        ("changed_before", "revision_conflict"),
+        ("changed_during", "revision_conflict"),
+        ("timeout", "TimeoutError"),
+    ],
+)
+async def test_dossier_compression_is_single_and_guarded(
+    companion, monkeypatch, case, rejection
+):
+    event = build_domain_event(companion.context, DM)
+    stable = "茶" * 240
+    old = _dossier(stable, "旧" * (5951 - len(_dossier(stable))))
+    await add_source(companion, event, "40", track=False)
+    write = companion.dossier.update
+    seed = await write(event, await companion.prepare(event), content=old)
+    assert seed["ok"] and seed["revision"] == 1
+    await add_source(companion, event, "42", "I drink tea every morning.")
+    draft = _dossier(stable, "冗" * 6001)
+    compact = _dossier(stable, "新")
+    cited = 999 if case == "bad_sources" else 42
+    decision = json.dumps(
+        {
+            "memory_reviewed": True,
+            "memories": [
+                {
+                    "operation": "remember",
+                    "key": "morning-tea",
+                    "content": "I drink tea every morning.",
+                    "memory_type": "observation",
+                    "source_ids": ["42"],
+                    "subject_id": "200",
+                }
+            ],
+            "dossier": {"content": draft, "source_ids": [cited]},
+        }
+    )
+    attempts = []
+    calls = []
+
+    async def invalidate():
+        if case.startswith("revoked"):
+            await companion.sources.record(
+                SourceObservation(companion.sources._scope(event), "42", "revoke")
+            )
+        elif case.startswith("changed"):
+            other = await write(
+                event,
+                await companion.prepare(event),
+                content=_dossier(stable, "concurrent"),
+                expected_revision=1,
+            )
+            assert other["ok"]
+
+    async def update(*args, **kwargs):
+        attempts.append(kwargs)
+        result = await write(*args, **kwargs)
+        if len(attempts) == 1 and case.endswith("_before"):
+            await invalidate()
+        return result
+
+    async def generate(system, prompt):
+        data = json.loads(prompt)
+        calls.append(data)
+        if len(calls) == 1:
+            return decision
+        if case.endswith("_during"):
+            await invalidate()
+        if case == "timeout":
+            raise TimeoutError("sensitive model detail")
+        return {
+            "too_long": draft,
+            "shrink": _dossier("茶"),
+            "bad_structure": "## 他是谁\n- Tea",
+        }.get(case, compact)
+
+    monkeypatch.setattr(companion.dossier, "update", update)
+    if case in ("guarded_route", "route_changed_before"):
+        ctx = companion.context
+        ctx.companion_configuration["memory"] = {
+            "memory_summary": {
+                "private_provider_id": "route",
+                "use_current_provider_fallback": False,
+            }
+        }
+        provider = SimpleNamespace(provider_config={"id": "route"})
+        ctx.get_provider_by_id = {"route": provider}.get
+
+        async def endpoint(**kwargs):
+            assert kwargs["chat_provider_id"] == "route"
+            assert kwargs["request_max_retries"] == 1 and kwargs["request_timeout"] == 7
+            resolved = provider
+            if calls and case == "route_changed_before":
+                resolved = SimpleNamespace(provider_config={"id": "other"})
+            assert await kwargs["provider_guard"](resolved)
+            text = await generate(kwargs["system_prompt"], kwargs["prompt"])
+            return SimpleNamespace(completion_text=text)
+
+        ctx.llm_generate = endpoint
+        result = await companion.consolidator.consolidate(event, provider_timeout=7)
+    else:
+        result = await companion.consolidator.consolidate(event, llm_call=generate)
+
+    assert calls[0]["dossier_budget"] == {
+        "max_chars": 6000,
+        "current_chars": 5951,
+        "remaining_chars": 49,
+        "compress_recommended": True,
+    }
+    assert len(calls) == (1 if case.endswith("_before") else 2), result
+    if len(calls) == 2:
+        assert calls[1] == {
+            "draft": draft,
+            "required_dossier_sections": list(PERSON_SECTIONS),
+            "max_chars": 6000,
+        }
+    assert len(attempts) == (
+        1 if case.endswith(("_before", "_during")) or case == "timeout" else 2
+    )
+    for attempt in attempts:
+        assert attempt["source_ids"] == [str(cited)]
+        assert attempt["expected_revision"] == 1
+        assert attempt["base_visible"] is True and attempt["allow_shrink"] is False
+    assert result["state"] == ("partial" if rejection else "completed"), result
+    assert result["errors"] == ([f"dossier_rejected: {rejection}"] if rejection else [])
+    snapshot, rev = await companion.dossier.consolidation_snapshot(event)
+    if case.startswith("changed"):
+        assert rev == 2 and "concurrent" in snapshot["content"]
+    elif rejection:
+        assert rev == 1 and snapshot["content"] == old
+    else:
+        assert rev == 2 and snapshot["content"] == compact
+        assert result["reviewed_count"] == 1 and len(result["memories"]) == 1
+        async with companion.database.get_db() as session:
+            for kind in ("memory", "memory_reviewed"):
+                assert (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(CompanionRevision)
+                        .where(CompanionRevision.kind == kind)
+                    )
+                    == 1
+                )
 
 
 @pytest.mark.asyncio

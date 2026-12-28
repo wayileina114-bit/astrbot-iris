@@ -28,9 +28,12 @@ async def test_diary_actions_leave_room_for_revision_date(host, width):  # noqa:
         {LIST: DIARIES, DETAIL: {"state": "available", "text": "SAMPLE"}},
     )
     await frame.locator(".dy-body").wait_for()
-    date = await frame.locator(".dy-reader .od-panel-sub").bounding_box()
-    actions = await frame.locator(".dy-reader .od-panel-actions").bounding_box()
-    assert date and actions
+    # Both rectangles must belong to the same frame of the panel transition.
+    date, actions = await frame.locator(".dy-reader").evaluate(
+        """reader => ['.od-panel-sub', '.od-panel-actions'].map(selector =>
+          reader.querySelector(selector).getBoundingClientRect().toJSON())"""
+    )
+    assert all(box["width"] > 0 and box["height"] > 0 for box in (date, actions))
     assert date["x"] + date["width"] <= actions["x"] or (
         date["y"] + date["height"] <= actions["y"]
     )

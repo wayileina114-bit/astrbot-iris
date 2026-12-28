@@ -39,7 +39,7 @@ export interface PluginBridge {
   apiGet<T = any>(path: string, params?: Record<string, any>): Promise<T>;
   apiPost<T = any>(path: string, body?: Record<string, any>): Promise<T>;
   subscribeSSE?(path: string, handlers: {
-    onMessage(event: { parsed?: { revocation?: string } }): void;
+    onMessage(event: { parsed?: { revocation?: string; launcher_hidden?: boolean } }): void;
     onClose(): void;
     onError(): void;
   }, params?: Record<string, string>): Promise<string>;

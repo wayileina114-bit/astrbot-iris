@@ -1392,23 +1392,37 @@ class HostProactiveSchedule:
             if provider is None:
                 raise ValueError("No default proactive planning provider is available")
             provider_id = provider.provider_config["id"]
+        from astrbot.core.provider.sources.request_retry import (
+            is_rate_limit_error,
+            mark_provider_rate_limited,
+            order_provider_ids_for_rate_limit,
+            provider_rate_limit_remaining,
+        )
+
         original_provider_ids = [provider_id]
-        candidate_provider_ids = original_provider_ids
         if self._llm_call is None and provider_id:
             for fb_id in self._fallback_routes():
                 if (
-                    fb_id not in candidate_provider_ids
+                    fb_id not in original_provider_ids
                     and self.context.get_provider_by_id(fb_id) is not None
                 ):
-                    candidate_provider_ids.append(fb_id)
-            from astrbot.core.provider.sources.request_retry import (
-                order_provider_ids_for_rate_limit,
-            )
+                    original_provider_ids.append(fb_id)
 
-            candidate_provider_ids = order_provider_ids_for_rate_limit(
-                original_provider_ids, background=True
-            )
+        def ready_routes():
+            # A public plan may have cooled a route before private review or reaction.
+            if self._llm_call is not None:
+                return original_provider_ids
+            ready = [
+                pid
+                for pid in original_provider_ids
+                if not provider_rate_limit_remaining(pid)
+            ]
+            if not ready:
+                raise LifeProviderError("rate_limit")
+            return order_provider_ids_for_rate_limit(ready, background=True)
+
         model = self._llm_call or self._generate_background
+
         async def plan(prompt_data, *, private=False):
             nonlocal private_used, thread_choice
             private_used = private_used or private
@@ -1489,11 +1503,18 @@ class HostProactiveSchedule:
             last_error = None
             invalid_json_retried = False
             plain_routes = set()
+            candidate_provider_ids = ready_routes()
             plan_budget = config["provider_timeout_seconds"]
             plan_started = time.monotonic()
             idx = 0
             while idx < len(candidate_provider_ids):
                 active_provider_id = candidate_provider_ids[idx]
+                if self._llm_call is None and provider_rate_limit_remaining(
+                    active_provider_id
+                ):
+                    # Another request may have cooled the next route while we waited.
+                    idx += 1
+                    continue
                 attempt_started = time.monotonic()
                 response = None
                 attempt_timeout = config["provider_timeout_seconds"]
@@ -1577,12 +1598,9 @@ class HostProactiveSchedule:
                             system_prompt=system_prompt,
                             prompt=json.dumps(prompt_data, ensure_ascii=False),
                             **(
-                                {"provider_guard": guard_plan}
-                                if self._llm_call is None
-                                else {}
-                            ),
-                            **(
                                 {
+                                    "provider_guard": guard_plan,
+                                    "request_max_retries": 1,
                                     "_agy_fresh_worker": object()
                                     if private
                                     else self._planner_worker
@@ -1630,7 +1648,17 @@ class HostProactiveSchedule:
                 except Exception as exc:
                     last_error = exc
                     elapsed_ms = int((time.monotonic() - attempt_started) * 1000)
-                    if plan_tools and is_structured_tool_incompatibility(exc):
+                    if self._llm_call is None and (
+                        is_rate_limit_error(exc)
+                        or (
+                            isinstance(exc, LifeProviderError)
+                            and exc.reason == "rate_limit"
+                        )
+                    ):
+                        # Context normally records HTTP 429 before propagating it.
+                        if not provider_rate_limit_remaining(active_provider_id):
+                            mark_provider_rate_limited(active_provider_id, exc)
+                    elif plan_tools and is_structured_tool_incompatibility(exc):
                         plain_routes.add(idx)
                         logger.info(
                             "Private planning tool unsupported candidate=%d", idx
@@ -1968,6 +1996,7 @@ class HostProactiveSchedule:
                 )
             )
             last_error = None
+            candidate_provider_ids = ready_routes()
             for idx, active_provider_id in enumerate(candidate_provider_ids):
 
                 async def guard_reaction(
@@ -1987,7 +2016,14 @@ class HostProactiveSchedule:
                             chat_provider_id=active_provider_id,
                             umo="",
                             system_prompt=react_system_prompt,
-                            **({"provider_guard":guard_reaction} if self._llm_call is None else {}),
+                            **(
+                                {
+                                    "provider_guard": guard_reaction,
+                                    "request_max_retries": 1,
+                                }
+                                if self._llm_call is None
+                                else {}
+                            ),
                             prompt=prompt,
                             **({"image_urls": image_urls} if image_urls else {}),
                         ),

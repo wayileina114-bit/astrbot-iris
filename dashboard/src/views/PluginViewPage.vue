@@ -9,6 +9,7 @@ import { usePluginI18n } from "@/utils/pluginI18n";
 import { useCustomizerStore } from "@/stores/customizer";
 import { useShellBusStore } from "@/stores/shellBus";
 import { useDelayedLoading } from "@/utils/livingMotion";
+import { observeSession } from "@/utils/sessionBoundary";
 
 const BRIDGE_CHANNEL = "astrbot-plugin-page";
 
@@ -38,6 +39,8 @@ let activeViewEpoch = 0;
 let activeSubEpoch = 0;
 let routeQuerySeq = 0;
 let iframeReady = false;
+const authGeneration = ref(0);
+let session;
 
 const pluginName = computed(() => String(route.params.pluginName || ""));
 const pageName = computed(() => String(route.params.pageName || ""));
@@ -67,7 +70,7 @@ const cleanupSSEConnections = () => {
 };
 
 const postToIframe = (payload, expectedViewEpoch = activeViewEpoch) => {
-  if (expectedViewEpoch !== activeViewEpoch) {
+  if (expectedViewEpoch !== activeViewEpoch || session?.check() === false) {
     return;
   }
   const iframeWindow = getIframeWindow();
@@ -481,6 +484,7 @@ const sendIframeContext = () => {
         isDark: customizer.isDark,
         isEmbedded: true,
         hostHeaderSlot: true,
+        authGeneration: authGeneration.value,
         routeQuery: toPostMessageData(currentSafeRouteQuery.value, {}),
         routeQuerySeq,
       },
@@ -860,6 +864,7 @@ const handleBridgeRequest = async (message) => {
 };
 
 const handleWindowMessage = (event) => {
+  if (loading.value || !iframeSrc.value || session?.check() === false) return;
   const iframeWindow = getIframeWindow();
   if (!iframeWindow || event.source !== iframeWindow) {
     return;
@@ -905,7 +910,7 @@ const handleIframeLoad = () => {
   }
 };
 
-const loadPluginView = async () => {
+const loadPluginView = async (signedOut = false) => {
   const loadSeq = ++activeLoadSeq;
   const targetPlugin = pluginName.value;
   const targetPage = pageName.value;
@@ -919,6 +924,7 @@ const loadPluginView = async () => {
   iframeMessageOrigin = null;
   cleanupSSEConnections();
   shellBus.clearPluginHeader();
+  if (signedOut) return;
 
   try {
     const detailResponse = await pluginApi.get(targetPlugin);
@@ -987,11 +993,20 @@ const loadPluginView = async () => {
   }
 };
 
+session = observeSession((authenticated) => {
+  // Invalidate pending requests and detach the old document before granting
+  // another session access, even when the plugin route is unchanged.
+  authGeneration.value++;
+  shellBus.clearPresence();
+  void loadPluginView(!authenticated);
+});
+
 onMounted(() => {
   window.addEventListener("message", handleWindowMessage);
 });
 
 onBeforeUnmount(() => {
+  session.dispose();
   activeLoadSeq += 1;
   activeViewEpoch += 1;
   iframeReady = false;
@@ -1000,7 +1015,7 @@ onBeforeUnmount(() => {
   shellBus.clearPluginHeader();
 });
 
-watch([pluginName, pageName], loadPluginView, { immediate: true });
+watch([pluginName, pageName], () => loadPluginView(), { immediate: true });
 watch([currentRouteQueryKey, () => shellBus.routeReinvokeSeq], () => {
   routeQuerySeq += 1;
   if (!loading.value && iframeReady && plugin.value && page.value && iframeSrc.value) {
@@ -1044,6 +1059,7 @@ watch(
     <iframe
       v-else
       ref="iframeRef"
+      :key="authGeneration"
       :src="iframeSrc"
       :title="localizedPageTitle"
       class="plugin-view-frame"

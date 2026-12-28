@@ -651,7 +651,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="lf-layout" :class="{ 'has-history': obsessions.length || (!hasLoaded && !loadError) }">
+  <div class="lf-layout" :data-keep-mounted="newInterest ? '' : undefined"
+    :class="{ 'has-history': obsessions.length || (!hasLoaded && !loadError) }">
     <!-- Left Summary Column -->
     <div class="lf-side">
       <!-- Consolidated Profile Card -->

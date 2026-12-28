@@ -198,6 +198,7 @@ const { tm } = useModuleI18n("features/console");
 
 <script>
 import { markRaw } from "vue";
+import { observeSession } from "@/utils/sessionBoundary";
 import { useModuleI18n as useConsoleI18n } from "@/i18n/composables";
 
 const { tm: translateConsole } = useConsoleI18n("features/console");
@@ -245,6 +246,9 @@ export default {
       searchTimer: null,
       eventSource: null,
       isUnmounted: false,
+      streamEpoch: 0,
+      sessionObserver: null,
+      sessionEnded: false,
       retryTimer: null,
       retryAttempts: 0,
       maxRetryAttempts: 10,
@@ -308,6 +312,7 @@ export default {
     },
   },
   props: {
+    active: { type: Boolean, default: true },
     historyNum: {
       type: String,
       default: "-1",
@@ -334,6 +339,9 @@ export default {
     },
   },
   watch: {
+    active() {
+      void this.syncStream();
+    },
     selectedLevels: {
       handler() {
         this.refreshDisplay();
@@ -375,35 +383,28 @@ export default {
   async mounted() {
     document.addEventListener("fullscreenchange", this.handleFullscreenChange);
     window.addEventListener("keydown", this.handleConsoleEscape);
-    await this.fetchLogHistory();
-    if (this.isUnmounted) return;
-    if (this.workspaceMode) {
-      await this.fetchPluginDisplayNames();
-      if (this.isUnmounted) return;
-    }
-    this.connectSSE();
-
+    document.addEventListener("visibilitychange", this.syncStream);
+    this.sessionObserver = markRaw(observeSession((authenticated) => {
+      this.selectedSource = "all";
+      this.selectedPlugin = this.selectedPlatform = null;
+      this.searchInput = this.searchKeyword = "";
+      this.sessionEnded = !authenticated;
+      void this.syncStream();
+    }));
+    await this.syncStream();
   },
   beforeUnmount() {
     // Pending initialization and reconnect requests may finish after teardown.
     this.isUnmounted = true;
     this.fullscreenAttempt++;
     window.removeEventListener("keydown", this.handleConsoleEscape);
-    cancelAnimationFrame(this.logBatch.frame);
-    clearTimeout(this.logBatch.timer);
-    this.logBatch.rows.length = 0;
+    document.removeEventListener("visibilitychange", this.syncStream);
+    this.sessionObserver?.dispose();
+    this.stopStream();
     document.removeEventListener(
       "fullscreenchange",
       this.handleFullscreenChange,
     );
-    if (this.eventSource) {
-      this.eventSource.close();
-      this.eventSource = null;
-    }
-    if (this.retryTimer) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
     if (this.searchTimer) {
       clearTimeout(this.searchTimer);
       this.searchTimer = null;
@@ -411,6 +412,37 @@ export default {
     this.retryAttempts = 0;
   },
   methods: {
+    stopStream() {
+      this.streamEpoch++;
+      const source = this.eventSource;
+      this.eventSource = null;
+      source?.close();
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this.retryAttempts = 0;
+      cancelAnimationFrame(this.logBatch.frame);
+      clearTimeout(this.logBatch.timer);
+      this.logBatch.frame = this.logBatch.timer = 0;
+      this.logBatch.rows.length = 0;
+      this.lastEventId = null;
+      this.localLogCache = [];
+      this.logKeys.clear();
+      this.pluginDisplayNames = {};
+      this.$refs.term?.replaceChildren();
+    },
+    async syncStream() {
+      if (this.sessionObserver?.check() === false) return;
+      this.stopStream();
+      const epoch = this.streamEpoch;
+      if (this.isUnmounted || this.sessionEnded || !this.active || document.hidden) return;
+      await this.fetchLogHistory();
+      if (epoch !== this.streamEpoch) return;
+      if (this.workspaceMode) {
+        await this.fetchPluginDisplayNames();
+        if (epoch !== this.streamEpoch) return;
+      }
+      this.connectSSE();
+    },
     connectSSE() {
       if (this.isUnmounted) return;
       if (this.eventSource) {
@@ -422,15 +454,19 @@ export default {
 
       const token = localStorage.getItem("token");
 
-      this.eventSource = new EventSourcePolyfill(logApi.liveUrl(), {
+      const epoch = this.streamEpoch;
+      this.eventSource = markRaw(new EventSourcePolyfill(logApi.liveUrl(), {
         headers: {
           Authorization: token ? `Bearer ${token}` : "",
         },
         heartbeatTimeout: 300000,
         withCredentials: true,
-      });
+      }));
+      const source = this.eventSource;
+      const current = () => epoch === this.streamEpoch && source === this.eventSource;
 
       this.eventSource.onopen = () => {
+        if (!current()) return;
         console.log("日志流连接成功！");
         this.retryAttempts = 0;
 
@@ -440,6 +476,7 @@ export default {
       };
 
       this.eventSource.onmessage = (event) => {
+        if (!current()) return;
         try {
           if (event.lastEventId) {
             this.lastEventId = event.lastEventId;
@@ -451,6 +488,7 @@ export default {
           batch.rows.push(payload);
           if (!batch.frame) {
             const flush = () => {
+              if (epoch !== this.streamEpoch) return;
               cancelAnimationFrame(batch.frame);
               clearTimeout(batch.timer);
               batch.frame = batch.timer = 0;
@@ -465,6 +503,7 @@ export default {
       };
 
       this.eventSource.onerror = (err) => {
+        if (!current()) return;
         if (err.status === 401) {
           console.error("鉴权失败 (401)，可能是 Token 过期了。");
         } else {
@@ -496,13 +535,14 @@ export default {
         }
 
         this.retryTimer = setTimeout(async () => {
+          if (epoch !== this.streamEpoch) return;
           this.retryAttempts++;
 
           if (!this.lastEventId) {
             await this.fetchLogHistory();
           }
 
-          this.connectSSE();
+          if (epoch === this.streamEpoch) this.connectSSE();
         }, delay);
       };
     },
@@ -558,8 +598,10 @@ export default {
     },
 
     async fetchLogHistory() {
+      const epoch = this.streamEpoch;
       try {
         const res = await logApi.history();
+        if (epoch !== this.streamEpoch) return;
         if (res.data.data.logs && res.data.data.logs.length > 0) {
           this.processNewLogs(res.data.data.logs);
         }
@@ -569,8 +611,10 @@ export default {
     },
 
     async fetchPluginDisplayNames() {
+      const epoch = this.streamEpoch;
       try {
         const res = await pluginApi.list();
+        if (epoch !== this.streamEpoch) return;
         const displayNames = {};
         for (const plugin of res.data?.data || []) {
           const name = String(plugin?.name || "").trim();

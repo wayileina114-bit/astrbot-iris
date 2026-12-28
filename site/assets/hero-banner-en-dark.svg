@@ -1,220 +1,74 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-label="AstrBot-Iris">
-  <title>AstrBot-Iris</title>
-  <style>.f0{font-family:'Segoe UI Variable Text', 'Inter', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, -apple-system, sans-serif;}</style>
-  <defs>
-    <clipPath id="hero-clip-en-dark">
-      <rect x="0.75" y="0.75" width="1278.5" height="358.5" rx="20"/>
-    </clipPath>
-    <linearGradient id="hero-bg-en-dark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#151826"/>
-      <stop offset="56%" stop-color="#0D0F16"/>
-      <stop offset="100%" stop-color="#08090D"/>
-    </linearGradient>
-    <radialGradient id="hero-lamp-en-dark" cx="0.90" cy="0.02" r="0.62">
-      <stop offset="0%" stop-color="#F0BD6E" stop-opacity="0.18"/>
-      <stop offset="52%" stop-color="#F0BD6E" stop-opacity="0.045"/>
-      <stop offset="100%" stop-color="#F0BD6E" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="hero-indigo-en-dark" cx="0.08" cy="0.95" r="0.58">
-      <stop offset="0%" stop-color="#8B96FF" stop-opacity="0.16"/>
-      <stop offset="58%" stop-color="#8B96FF" stop-opacity="0.032"/>
-      <stop offset="100%" stop-color="#8B96FF" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="hero-dial-glow-en-dark" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0%" stop-color="#8B96FF" stop-opacity="0.184"/>
-      <stop offset="50%" stop-color="#63E6F0" stop-opacity="0.075"/>
-      <stop offset="100%" stop-color="#8B96FF" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="hero-prism-en-dark" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#8B96FF" stop-opacity="0"/>
-      <stop offset="20%" stop-color="#8B96FF" stop-opacity="0.62"/>
-      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.36"/>
-      <stop offset="80%" stop-color="#F0BD6E" stop-opacity="0.62"/>
-      <stop offset="100%" stop-color="#F0BD6E" stop-opacity="0"/>
-    </linearGradient>
-    <linearGradient id="hero-star-main-en-dark" x1="0.1" y1="0.1" x2="0.88" y2="0.9">
-      <stop offset="0%" stop-color="#C5CDFF"/>
-      <stop offset="48%" stop-color="#8B96FF"/>
-      <stop offset="100%" stop-color="#63E6F0"/>
-    </linearGradient>
-    <linearGradient id="hero-star-sub-en-dark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#FFE0A3"/>
-      <stop offset="100%" stop-color="#F0BD6E"/>
-    </linearGradient>
-    <linearGradient id="hero-title-en-dark" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#E8EBF4"/>
-      <stop offset="72%" stop-color="#E8EBF4"/>
-      <stop offset="100%" stop-color="#C8D2FF"/>
-    </linearGradient>
-    <linearGradient id="hero-badge-bg-en-dark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1D2132"/>
-      <stop offset="100%" stop-color="#0A0C12"/>
-    </linearGradient>
-    <linearGradient id="hero-orbit-a-en-dark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#8B96FF" stop-opacity="0.65"/>
-      <stop offset="50%" stop-color="#63E6F0" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#F0BD6E" stop-opacity="0.58"/>
-    </linearGradient>
-    <linearGradient id="hero-grid-mask-grad-en-dark" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
-      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.8"/>
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.25"/>
-    </linearGradient>
-    <mask id="hero-grid-mask-en-dark">
-      <rect x="780" y="0" width="500" height="360" fill="url(#hero-grid-mask-grad-en-dark)"/>
-    </mask>
-  </defs>
-
-  <g clip-path="url(#hero-clip-en-dark)">
-    <rect width="1280" height="360" fill="url(#hero-bg-en-dark)"/>
-    <rect width="1280" height="360" fill="url(#hero-lamp-en-dark)"/>
-    <rect width="1280" height="360" fill="url(#hero-indigo-en-dark)"/>
-
-    <!-- Subtle right-hand observatory grid -->
-    <g mask="url(#hero-grid-mask-en-dark)">
-      <line x1="820" y1="20" x2="820" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="864" y1="20" x2="864" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="908" y1="20" x2="908" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="952" y1="20" x2="952" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="996" y1="20" x2="996" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="1040" y1="20" x2="1040" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="1084" y1="20" x2="1084" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="1128" y1="20" x2="1128" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="1172" y1="20" x2="1172" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="1216" y1="20" x2="1216" y2="340" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="800" y1="44" x2="1260" y2="44" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="800" y1="88" x2="1260" y2="88" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="800" y1="132" x2="1260" y2="132" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="800" y1="176" x2="1260" y2="176" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="800" y1="220" x2="1260" y2="220" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="800" y1="264" x2="1260" y2="264" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    <line x1="800" y1="308" x2="1260" y2="308" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.045"/>
-    </g>
-
-    <!-- Prism top rim -->
-    <rect x="0" y="0.75" width="1280" height="1.5" fill="url(#hero-prism-en-dark)"/>
-    <!-- Subtle inner specular line -->
-    <line x1="28" y1="2.2" x2="1252" y2="2.2" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1"/>
-
-    <!-- Right-side Iris Observatory Astrolabe -->
-    <g>
-      <circle cx="1028" cy="178" r="168" fill="url(#hero-dial-glow-en-dark)"/>
-      <circle cx="1028" cy="178" r="133" fill="none" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.18"/>
-      <circle cx="1028" cy="178" r="102" fill="none" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.126" stroke-dasharray="3 5"/>
-      <circle cx="1028" cy="178" r="66" fill="#151826" fill-opacity="0.46" stroke="url(#hero-orbit-a-en-dark)" stroke-width="1.2"/>
-
-      <!-- Precision crosshairs -->
-      <line x1="880" y1="178" x2="1176" y2="178" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.121"/>
-      <line x1="1028" y1="32" x2="1028" y2="324" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.121"/>
-
-      <!-- Degree ticks -->
-      <line x1="1150.0" y1="178.0" x2="1161.0" y2="178.0" stroke="#F0BD6E" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="1153.1" y1="200.1" x2="1159.0" y2="201.1" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1147.3" y1="221.4" x2="1153.0" y2="223.5" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1133.7" y1="239.0" x2="1143.2" y2="244.5" stroke="#C8D2FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="1125.3" y1="259.6" x2="1129.9" y2="263.5" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1109.6" y1="275.3" x2="1113.5" y2="279.9" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1089.0" y1="283.7" x2="1094.5" y2="293.2" stroke="#C8D2FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="1071.4" y1="297.3" x2="1073.5" y2="303.0" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1050.1" y1="303.1" x2="1051.1" y2="309.0" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1028.0" y1="300.0" x2="1028.0" y2="311.0" stroke="#8B96FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="1005.9" y1="303.1" x2="1004.9" y2="309.0" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="984.6" y1="297.3" x2="982.5" y2="303.0" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="967.0" y1="283.7" x2="961.5" y2="293.2" stroke="#C8D2FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="946.4" y1="275.3" x2="942.5" y2="279.9" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="930.7" y1="259.6" x2="926.1" y2="263.5" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="922.3" y1="239.0" x2="912.8" y2="244.5" stroke="#C8D2FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="908.7" y1="221.4" x2="903.0" y2="223.5" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="902.9" y1="200.1" x2="897.0" y2="201.1" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="906.0" y1="178.0" x2="895.0" y2="178.0" stroke="#8B96FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="902.9" y1="155.9" x2="897.0" y2="154.9" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="908.7" y1="134.6" x2="903.0" y2="132.5" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="922.3" y1="117.0" x2="912.8" y2="111.5" stroke="#C8D2FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="930.7" y1="96.4" x2="926.1" y2="92.5" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="946.4" y1="80.7" x2="942.5" y2="76.1" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="967.0" y1="72.3" x2="961.5" y2="62.8" stroke="#C8D2FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="984.6" y1="58.7" x2="982.5" y2="53.0" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1005.9" y1="52.9" x2="1004.9" y2="47.0" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1028.0" y1="56.0" x2="1028.0" y2="45.0" stroke="#8B96FF" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="1050.1" y1="52.9" x2="1051.1" y2="47.0" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1071.4" y1="58.7" x2="1073.5" y2="53.0" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1089.0" y1="72.3" x2="1094.5" y2="62.8" stroke="#F0BD6E" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="1109.6" y1="80.7" x2="1113.5" y2="76.1" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1125.3" y1="96.4" x2="1129.9" y2="92.5" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1133.7" y1="117.0" x2="1143.2" y2="111.5" stroke="#F0BD6E" stroke-width="1.4" stroke-opacity="0.42"/>
-    <line x1="1147.3" y1="134.6" x2="1153.0" y2="132.5" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-    <line x1="1153.1" y1="155.9" x2="1159.0" y2="154.9" stroke="#C8D2FF" stroke-width="0.9" stroke-opacity="0.18"/>
-
-      <!-- Tilted orbital ellipses -->
-      <ellipse cx="1028" cy="178" rx="118" ry="44" transform="rotate(-24 1028 178)" fill="none" stroke="url(#hero-orbit-a-en-dark)" stroke-width="1.4"/>
-      <ellipse cx="1028" cy="178" rx="108" ry="34" transform="rotate(32 1028 178)" fill="none" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.234"/>
-
-      <!-- Tiny distant stars -->
-      <circle cx="878" cy="78" r="1.6" fill="#F0BD6E" opacity="0.65"/>
-      <circle cx="1188" cy="96" r="1.8" fill="#63E6F0" opacity="0.62"/>
-      <circle cx="1172" cy="276" r="1.5" fill="#8B96FF" opacity="0.68"/>
-      <circle cx="868" cy="252" r="1.3" fill="#8B96FF" opacity="0.45"/>
-
-      <!-- Semantic orbital nodes (Memory, MRI, Affect, Route) -->
-      <g>
-        <circle cx="926" cy="218" r="11" fill="#8B96FF" fill-opacity="0.16"/>
-        <circle cx="926" cy="218" r="5" fill="#8B96FF"/>
-      </g>
-      <g>
-        <circle cx="1124" cy="134" r="11" fill="#63E6F0" fill-opacity="0.16"/>
-        <circle cx="1124" cy="134" r="5" fill="#63E6F0"/>
-      </g>
-      <g>
-        <circle cx="1094" cy="236" r="10" fill="#F0BD6E" fill-opacity="0.18"/>
-        <circle cx="1094" cy="236" r="4.5" fill="#F0BD6E"/>
-      </g>
-      <g>
-        <circle cx="972" cy="110" r="9.5" fill="#3DD68C" fill-opacity="0.17"/>
-        <circle cx="972" cy="110" r="4.2" fill="#3DD68C"/>
-      </g>
-
-      <!-- Twin-star brand emblem core -->
-      <g transform="translate(982.00 132.00) scale(0.17969)">  <g transform="translate(0.8 32.9)">    <path d="m246.3 328.1-17.8 41.2c-6.4 14.8-26.9 14.8-33.3 0l-17.8-41.2c-14.9-34.2-41.8-61.4-75.3-76.3l-48.8-21.6c-14.7-6.5-14.7-27.9 0-34.4l47.2-21c34.4-15.3 61.7-43.5 76.4-78.8l18-43.7c6.3-15.2 27.3-15.2 33.6 0l18 43.7c14.7 35.3 42 63.6 76.4 78.8l47.2 21c14.7 6.5 14.7 27.9 0 34.4l-48.8 21.6c-33.5 14.8-60.4 42.1-75.3 76.2z" fill="url(#hero-star-main-en-dark)" transform="translate(0 35)"/>    <path d="m402.2 449.3-5.3 12.2c-3.5 7.9-14.4 7.9-17.9 0l-5.3-12.2c-8.4-19.3-23.6-34.6-42.4-43l-15.4-6.9c-7.9-3.5-7.9-14.9 0-18.4l14.5-6.5c19.4-8.6 34.8-24.5 43.1-44.5l5.4-13.1c3.4-8.1 14.6-8.1 18 0l5.4 13.1c8.3 19.9 23.7 35.8 43.1 44.5l14.5 6.5c7.9 3.5 7.9 14.9 0 18.4l-15.4 6.9c-19 8.3-34.1 23.7-42.5 43z" fill="url(#hero-star-sub-en-dark)" transform="matrix(0.95 0 0 0.95 22 -278)"/>  </g></g>
-
-      <!-- Observatory instrument footer readout -->
-      <text x="1028" y="334" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="2.2" fill="#8D94A8">OBSERVATORY &#183; IRIS CORE</text>
-    </g>
-
-    <!-- Left-side Editorial Composition -->
-    <!-- Eyebrow status pill -->
-    <g transform="translate(68 58)">
-      <rect width="356" height="28" rx="14" fill="#1D2132" fill-opacity="0.78" stroke="#C8D2FF" stroke-opacity="0.19" stroke-width="1"/>
-      <circle cx="15" cy="14" r="3.5" fill="#3DD68C"/>
-      <text x="27" y="18" font-family="'Cascadia Code', 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.85" fill="#A3A9BC">TITANIUM &amp; OBSIDIAN &#183; v4.29.4 &#183; AGPL-3.0</text>
-    </g>
-
-    <!-- Brand badge + title -->
-    <g transform="translate(68 108)">
-      <rect width="68" height="68" rx="18" fill="url(#hero-badge-bg-en-dark)" stroke="url(#hero-orbit-a-en-dark)" stroke-width="1.35"/>
-      <g transform="translate(10.00 10.00) scale(0.09375)">  <g transform="translate(0.8 32.9)">    <path d="m246.3 328.1-17.8 41.2c-6.4 14.8-26.9 14.8-33.3 0l-17.8-41.2c-14.9-34.2-41.8-61.4-75.3-76.3l-48.8-21.6c-14.7-6.5-14.7-27.9 0-34.4l47.2-21c34.4-15.3 61.7-43.5 76.4-78.8l18-43.7c6.3-15.2 27.3-15.2 33.6 0l18 43.7c14.7 35.3 42 63.6 76.4 78.8l47.2 21c14.7 6.5 14.7 27.9 0 34.4l-48.8 21.6c-33.5 14.8-60.4 42.1-75.3 76.2z" fill="url(#hero-star-main-en-dark)" transform="translate(0 35)"/>    <path d="m402.2 449.3-5.3 12.2c-3.5 7.9-14.4 7.9-17.9 0l-5.3-12.2c-8.4-19.3-23.6-34.6-42.4-43l-15.4-6.9c-7.9-3.5-7.9-14.9 0-18.4l14.5-6.5c19.4-8.6 34.8-24.5 43.1-44.5l5.4-13.1c3.4-8.1 14.6-8.1 18 0l5.4 13.1c8.3 19.9 23.7 35.8 43.1 44.5l14.5 6.5c7.9 3.5 7.9 14.9 0 18.4l-15.4 6.9c-19 8.3-34.1 23.7-42.5 43z" fill="url(#hero-star-sub-en-dark)" transform="matrix(0.95 0 0 0.95 22 -278)"/>  </g></g>
-    </g>
-
-    <text class="f0" x="154" y="160" font-size="56" font-weight="700" letter-spacing="-1.6" fill="url(#hero-title-en-dark)">AstrBot-Iris</text>
-
-    <!-- Crisp accent underline divider -->
-    <rect x="68" y="194" width="64" height="2.5" rx="1.25" fill="#8B96FF"/>
-    <rect x="138" y="194" width="20" height="2.5" rx="1.25" fill="#F0BD6E" opacity="0.88"/>
-
-    <!-- Bilingual / localized restrained subtitles -->
-    <text class="f0" x="68" y="224" font-size="15.8" font-weight="500" fill="#E8EBF4">Custom AstrBot Companion Edition · Memory Provenance &amp; Multi-Model Routing</text>
-    <text class="f0" x="68" y="248" font-size="13.5" font-weight="400" fill="#A3A9BC">Source-bound memory, affect engine, shared desk, subconscious MRI &amp; multi-model routing</text>
-
-    <!-- Feature capsules -->
-    <g transform="translate(68 266)"><rect width="154" height="32" rx="16" fill="#8B96FF" fill-opacity="0.12" stroke="#8B96FF" stroke-opacity="0.32" stroke-width="1"/><circle cx="16" cy="16" r="3.6" fill="#8B96FF"/><text class="f0" x="27" y="20.5" font-size="12.0" font-weight="500" fill="#E8EBF4">Memory Provenance</text></g>
-  <g transform="translate(233 266)"><rect width="144" height="32" rx="16" fill="#63E6F0" fill-opacity="0.12" stroke="#63E6F0" stroke-opacity="0.32" stroke-width="1"/><circle cx="16" cy="16" r="3.6" fill="#63E6F0"/><text class="f0" x="27" y="20.5" font-size="12.0" font-weight="500" fill="#E8EBF4">Subconscious MRI</text></g>
-  <g transform="translate(388 266)"><rect width="120" height="32" rx="16" fill="#F0BD6E" fill-opacity="0.12" stroke="#F0BD6E" stroke-opacity="0.32" stroke-width="1"/><circle cx="16" cy="16" r="3.6" fill="#F0BD6E"/><text class="f0" x="27" y="20.5" font-size="12.0" font-weight="500" fill="#E8EBF4">Proactive Life</text></g>
-  <g transform="translate(519 266)"><rect width="140" height="32" rx="16" fill="#3DD68C" fill-opacity="0.12" stroke="#3DD68C" stroke-opacity="0.32" stroke-width="1"/><circle cx="16" cy="16" r="3.6" fill="#3DD68C"/><text class="f0" x="27" y="20.5" font-size="12.0" font-weight="500" fill="#E8EBF4">Safe 1-Click Sync</text></g>
-
-    <!-- Vertical subtle divider hinting dual-column instrument layout -->
-    <line x1="794" y1="62" x2="794" y2="298" stroke="#C8D2FF" stroke-width="1" stroke-opacity="0.09"/>
-  </g>
-
-  <!-- Crisp outer border -->
-  <rect x="0.75" y="0.75" width="1278.5" height="358.5" rx="20" fill="none" stroke="#C8D2FF" stroke-opacity="0.19" stroke-width="1.25"/>
+<title>AstrBot-Iris</title>
+<style>.s{font-family:'Segoe UI Variable Text','Inter','PingFang SC','HarmonyOS Sans SC','Microsoft YaHei UI','Noto Sans SC',system-ui,-apple-system,sans-serif}.m{font-family:'Cascadia Code','JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}</style>
+<defs>
+<clipPath id="cl"><rect x=".75" y=".75" width="1278.5" height="358.5" rx="20"/></clipPath>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#161A29"/><stop offset="56%" stop-color="#0D0F16"/><stop offset="100%" stop-color="#08090D"/></linearGradient>
+<radialGradient id="lp" cx=".9" cy=".02" r=".62"><stop offset="0%" stop-color="#F0BD6E" stop-opacity=".18"/><stop offset="52%" stop-color="#F0BD6E" stop-opacity=".045"/><stop offset="100%" stop-color="#F0BD6E" stop-opacity="0"/></radialGradient>
+<radialGradient id="in" cx=".08" cy=".95" r=".58"><stop offset="0%" stop-color="#8B96FF" stop-opacity=".16"/><stop offset="58%" stop-color="#8B96FF" stop-opacity=".032"/><stop offset="100%" stop-color="#8B96FF" stop-opacity="0"/></radialGradient>
+<radialGradient id="dg" cx=".5" cy=".5" r=".5"><stop offset="0%" stop-color="#8B96FF" stop-opacity=".2"/><stop offset="50%" stop-color="#63E6F0" stop-opacity=".08"/><stop offset="100%" stop-color="#8B96FF" stop-opacity="0"/></radialGradient>
+<linearGradient id="pr" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#8B96FF" stop-opacity="0"/><stop offset="20%" stop-color="#8B96FF" stop-opacity=".64"/><stop offset="50%" stop-color="#FFF" stop-opacity=".45"/><stop offset="80%" stop-color="#F0BD6E" stop-opacity=".64"/><stop offset="100%" stop-color="#F0BD6E" stop-opacity="0"/></linearGradient>
+<linearGradient id="sm" x1=".1" y1=".1" x2=".88" y2=".9"><stop offset="0%" stop-color="#D4DBFF"/><stop offset="48%" stop-color="#8B96FF"/><stop offset="100%" stop-color="#63E6F0"/></linearGradient>
+<linearGradient id="ss" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFE5B4"/><stop offset="100%" stop-color="#F0BD6E"/></linearGradient>
+<linearGradient id="tt" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#E8EBF4"/><stop offset="72%" stop-color="#E8EBF4"/><stop offset="100%" stop-color="#C8D2FF"/></linearGradient>
+<linearGradient id="bb" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#21263A"/><stop offset="100%" stop-color="#0A0C12"/></linearGradient>
+<linearGradient id="oa" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#8B96FF" stop-opacity=".68"/><stop offset="50%" stop-color="#63E6F0" stop-opacity=".26"/><stop offset="100%" stop-color="#F0BD6E" stop-opacity=".62"/></linearGradient>
+<linearGradient id="gm" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#000" stop-opacity="0"/><stop offset="40%" stop-color="#FFF" stop-opacity=".82"/><stop offset="100%" stop-color="#FFF" stop-opacity=".24"/></linearGradient>
+<mask id="mk"><rect x="780" width="500" height="360" fill="url(#gm)"/></mask>
+<g id="em"><g transform="translate(.8 32.9)"><path d="m246.3 328.1-17.8 41.2c-6.4 14.8-26.9 14.8-33.3 0l-17.8-41.2c-14.9-34.2-41.8-61.4-75.3-76.3l-48.8-21.6c-14.7-6.5-14.7-27.9 0-34.4l47.2-21c34.4-15.3 61.7-43.5 76.4-78.8l18-43.7c6.3-15.2 27.3-15.2 33.6 0l18 43.7c14.7 35.3 42 63.6 76.4 78.8l47.2 21c14.7 6.5 14.7 27.9 0 34.4l-48.8 21.6c-33.5 14.8-60.4 42.1-75.3 76.2z" fill="url(#sm)" transform="translate(0 35)"/><path d="m402.2 449.3-5.3 12.2c-3.5 7.9-14.4 7.9-17.9 0l-5.3-12.2c-8.4-19.3-23.6-34.6-42.4-43l-15.4-6.9c-7.9-3.5-7.9-14.9 0-18.4l14.5-6.5c19.4-8.6 34.8-24.5 43.1-44.5l5.4-13.1c3.4-8.1 14.6-8.1 18 0l5.4 13.1c8.3 19.9 23.7 35.8 43.1 44.5l14.5 6.5c7.9 3.5 7.9 14.9 0 18.4l-15.4 6.9c-19 8.3-34.1 23.7-42.5 43z" fill="url(#ss)" transform="matrix(.95 0 0 .95 22 -278)"/></g></g>
+</defs>
+<g clip-path="url(#cl)">
+<rect width="1280" height="360" fill="url(#bg)"/>
+<rect width="1280" height="360" fill="url(#lp)"/>
+<rect width="1280" height="360" fill="url(#in)"/>
+<path d="M820 20v320M864 20v320M908 20v320M952 20v320M996 20v320M1040 20v320M1084 20v320M1128 20v320M1172 20v320M1216 20v320M800 44h460M800 88h460M800 132h460M800 176h460M800 220h460M800 264h460M800 308h460" fill="none" stroke="#C8D2FF" stroke-opacity=".045" mask="url(#mk)"/>
+<rect y=".75" width="1280" height="1.5" fill="url(#pr)"/>
+<line x1="28" y1="2.2" x2="1252" y2="2.2" stroke="#FFF" stroke-opacity=".14"/>
+<path d="M18 28V18h10M1252 18h10v10M18 332v10h10M1252 342h10v-10" fill="none" stroke="#C8D2FF" stroke-opacity=".22"/>
+<g>
+<circle cx="1028" cy="178" r="168" fill="url(#dg)"/>
+<circle cx="1028" cy="178" r="133" fill="none" stroke="#C8D2FF" stroke-opacity=".18"/>
+<circle cx="1028" cy="178" r="102" fill="none" stroke="#C8D2FF" stroke-opacity=".13" stroke-dasharray="3 5"/>
+<circle cx="1028" cy="178" r="82" fill="none" stroke="#C8D2FF" stroke-width=".7" stroke-opacity=".09"/>
+<circle cx="1028" cy="178" r="66" fill="#151826" fill-opacity=".52" stroke="url(#oa)" stroke-width="1.25"/>
+<path d="M880 178h296M1028 32v292" fill="none" stroke="#C8D2FF" stroke-opacity=".12"/>
+<path d="M1028 178L926 218M1028 178L1124 134M1028 178L1094 236M1028 178L972 110" fill="none" stroke="#C8D2FF" stroke-width=".8" stroke-opacity=".12" stroke-dasharray="2 3"/>
+<path d="M1153.1 200.1L1159 201.1M1147.3 221.4L1153 223.5M1125.3 259.6L1129.9 263.5M1109.6 275.3L1113.5 279.9M1071.4 297.3L1073.5 303M1050.1 303.1L1051.1 309M1005.9 303.1L1004.9 309M984.6 297.3L982.5 303M946.4 275.3L942.5 279.9M930.7 259.6L926.1 263.5M908.7 221.4L903 223.5M902.9 200.1L897 201.1M902.9 155.9L897 154.9M908.7 134.6L903 132.5M930.7 96.4L926.1 92.5M946.4 80.7L942.5 76.1M984.6 58.7L982.5 53M1005.9 52.9L1004.9 47M1050.1 52.9L1051.1 47M1071.4 58.7L1073.5 53M1109.6 80.7L1113.5 76.1M1125.3 96.4L1129.9 92.5M1147.3 134.6L1153 132.5M1153.1 155.9L1159 154.9" fill="none" stroke="#C8D2FF" stroke-width=".9" stroke-opacity=".18"/>
+<path d="M1133.7 239L1143.2 244.5M1089 283.7L1094.5 293.2M1028 300L1028 311M967 283.7L961.5 293.2M922.3 239L912.8 244.5M906 178L895 178M922.3 117L912.8 111.5M967 72.3L961.5 62.8M1028 56L1028 45" fill="none" stroke="#8B96FF" stroke-width="1.4" stroke-opacity=".44"/>
+<path d="M1150 178L1161 178M1089 72.3L1094.5 62.8M1133.7 117L1143.2 111.5" fill="none" stroke="#F0BD6E" stroke-width="1.4" stroke-opacity=".48"/>
+<ellipse cx="1028" cy="178" rx="118" ry="44" transform="rotate(-24 1028 178)" fill="none" stroke="url(#oa)" stroke-width="1.45"/>
+<ellipse cx="1028" cy="178" rx="108" ry="34" transform="rotate(32 1028 178)" fill="none" stroke="#C8D2FF" stroke-opacity=".22"/>
+<circle cx="878" cy="78" r="1.6" fill="#F0BD6E" opacity=".7"/>
+<circle cx="1188" cy="96" r="1.8" fill="#63E6F0" opacity=".65"/>
+<circle cx="1172" cy="276" r="1.5" fill="#8B96FF" opacity=".7"/>
+<circle cx="868" cy="252" r="1.3" fill="#8B96FF" opacity=".48"/>
+<circle cx="926" cy="218" r="11.5" fill="#8B96FF" fill-opacity=".16"/><circle cx="926" cy="218" r="7" fill="none" stroke="#8B96FF" stroke-opacity=".45" stroke-width=".9"/><circle cx="926" cy="218" r="4.8" fill="#8B96FF"/>
+<circle cx="1124" cy="134" r="11.5" fill="#63E6F0" fill-opacity=".16"/><circle cx="1124" cy="134" r="7" fill="none" stroke="#63E6F0" stroke-opacity=".45" stroke-width=".9"/><circle cx="1124" cy="134" r="4.8" fill="#63E6F0"/>
+<circle cx="1094" cy="236" r="10.6" fill="#F0BD6E" fill-opacity=".16"/><circle cx="1094" cy="236" r="6.4" fill="none" stroke="#F0BD6E" stroke-opacity=".45" stroke-width=".9"/><circle cx="1094" cy="236" r="4.4" fill="#F0BD6E"/>
+<circle cx="972" cy="110" r="9.8" fill="#3DD68C" fill-opacity=".16"/><circle cx="972" cy="110" r="5.9" fill="none" stroke="#3DD68C" stroke-opacity=".45" stroke-width=".9"/><circle cx="972" cy="110" r="4.1" fill="#3DD68C"/>
+<use href="#em" transform="translate(982 132) scale(.1797)"/>
+<text class="m" x="1028" y="334" text-anchor="middle" font-size="10" letter-spacing="2.2" fill="#8D94A8">OBSERVATORY · IRIS CORE</text>
+</g>
+<g transform="translate(68 58)">
+<rect width="356" height="28" rx="14" fill="url(#bb)" fill-opacity=".86" stroke="#C8D2FF" stroke-opacity=".22"/>
+<line x1="16" y1=".9" x2="340" y2=".9" stroke="#FFF" stroke-opacity=".12" stroke-width=".8"/>
+<circle cx="15" cy="14" r="6" fill="#3DD68C" fill-opacity=".22"/>
+<circle cx="15" cy="14" r="3.3" fill="#3DD68C"/>
+<text class="m" x="28" y="18" font-size="10.4" font-weight="600" letter-spacing=".85" fill="#B1B7C9">TITANIUM &amp; OBSIDIAN · v4.29.4 · AGPL-3.0</text>
+</g>
+<g transform="translate(68 108)">
+<rect width="68" height="68" rx="18" fill="url(#bb)" stroke="url(#oa)" stroke-width="1.35"/>
+<line x1="14" y1="1.1" x2="54" y2="1.1" stroke="#FFF" stroke-opacity=".12"/>
+<use href="#em" transform="translate(10 10) scale(.09375)"/>
+</g>
+<text class="s" x="154" y="160" font-size="56" font-weight="700" letter-spacing="-1.6" fill="url(#tt)">AstrBot-Iris</text>
+<rect x="68" y="194" width="64" height="2.5" rx="1.25" fill="#8B96FF"/>
+<rect x="138" y="194" width="20" height="2.5" rx="1.25" fill="#F0BD6E" opacity=".9"/>
+<text class="s" x="68" y="224" font-size="15.8" font-weight="500" fill="#E8EBF4">Custom AstrBot Companion Edition · Memory Provenance &amp; Multi-Model Routing</text>
+<text class="s" x="68" y="248" font-size="13.5" font-weight="400" fill="#B1B7C9">Source-bound memory, affect engine, shared desk, subconscious MRI &amp; multi-model routing</text>
+<g transform="translate(68 266)"><rect width="154" height="32" rx="16" fill="#8B96FF" fill-opacity=".13" stroke="#8B96FF" stroke-opacity=".36" stroke-width="1"/><line x1="16" y1=".9" x2="138" y2=".9" stroke="#FFF" stroke-opacity=".12" stroke-width=".8"/><circle cx="16" cy="16" r="6" fill="#8B96FF" fill-opacity=".22"/><circle cx="16" cy="16" r="3.2" fill="#8B96FF"/><text class="s" x="27" y="20.4" font-size="12" font-weight="500" fill="#E8EBF4">Memory Provenance</text></g><g transform="translate(233 266)"><rect width="144" height="32" rx="16" fill="#63E6F0" fill-opacity=".13" stroke="#63E6F0" stroke-opacity=".36" stroke-width="1"/><line x1="16" y1=".9" x2="128" y2=".9" stroke="#FFF" stroke-opacity=".12" stroke-width=".8"/><circle cx="16" cy="16" r="6" fill="#63E6F0" fill-opacity=".22"/><circle cx="16" cy="16" r="3.2" fill="#63E6F0"/><text class="s" x="27" y="20.4" font-size="12" font-weight="500" fill="#E8EBF4">Subconscious MRI</text></g><g transform="translate(388 266)"><rect width="120" height="32" rx="16" fill="#F0BD6E" fill-opacity=".13" stroke="#F0BD6E" stroke-opacity=".36" stroke-width="1"/><line x1="16" y1=".9" x2="104" y2=".9" stroke="#FFF" stroke-opacity=".12" stroke-width=".8"/><circle cx="16" cy="16" r="6" fill="#F0BD6E" fill-opacity=".22"/><circle cx="16" cy="16" r="3.2" fill="#F0BD6E"/><text class="s" x="27" y="20.4" font-size="12" font-weight="500" fill="#E8EBF4">Proactive Life</text></g><g transform="translate(519 266)"><rect width="140" height="32" rx="16" fill="#3DD68C" fill-opacity=".13" stroke="#3DD68C" stroke-opacity=".36" stroke-width="1"/><line x1="16" y1=".9" x2="124" y2=".9" stroke="#FFF" stroke-opacity=".12" stroke-width=".8"/><circle cx="16" cy="16" r="6" fill="#3DD68C" fill-opacity=".22"/><circle cx="16" cy="16" r="3.2" fill="#3DD68C"/><text class="s" x="27" y="20.4" font-size="12" font-weight="500" fill="#E8EBF4">Safe 1-Click Sync</text></g>
+<line x1="794" y1="62" x2="794" y2="298" stroke="#C8D2FF" stroke-opacity=".11"/>
+</g>
+<rect x=".75" y=".75" width="1278.5" height="358.5" rx="20" fill="none" stroke="#C8D2FF" stroke-opacity=".22" stroke-width="1.25"/>
 </svg>

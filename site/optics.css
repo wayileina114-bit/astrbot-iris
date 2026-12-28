@@ -1,7 +1,7 @@
 /* AstrBot-Iris Optical Material & Motion Engine Styles
- * Derived directly from design/tokens.json v4.0.0 ("Titanium & Obsidian")
+ * Derived from design/tokens.json v4.0.0 ("Titanium & Obsidian")
  * Zero external URLs, explicit transition properties only, compositor-only reveals,
- * full dual-theme & reduced-motion support.
+ * idle-gated specular rasterization, full dual-theme & reduced-motion guards.
  */
 
 :root,
@@ -17,17 +17,21 @@ html[data-theme="dark"] {
   --optics-rose: #F472B6;
   --optics-ink: #0D0F16;
   /* @tokens:dark:end */
-  --optics-spec-core: rgba(255, 255, 255, 0.068);
-  --optics-spec-mid: rgba(139, 150, 255, 0.036);
-  --optics-spec-warm-wash: rgba(240, 189, 110, 0.018);
+  --optics-spec-core: rgba(255, 255, 255, 0.082);
+  --optics-spec-mid: rgba(139, 150, 255, 0.048);
+  --optics-spec-warm-wash: rgba(240, 189, 110, 0.024);
   --optics-spec-blend: screen;
-  --optics-spec-edge: rgba(139, 150, 255, 0.44);
-  --optics-spec-warm: rgba(240, 189, 110, 0.28);
-  --optics-spec-cyan: rgba(99, 230, 240, 0.22);
-  --optics-rim-top: rgba(255, 255, 255, 0.14);
-  --optics-btn-glow: rgba(255, 255, 255, 0.22);
-  --optics-progress-bg: linear-gradient(90deg, #8B96FF 0%, #63E6F0 46%, #F0BD6E 100%);
-  --optics-progress-shadow: 0 0 12px rgba(139, 150, 255, 0.45), 0 0 4px rgba(240, 189, 110, 0.35);
+  --optics-spec-edge-hi: rgba(255, 255, 255, 0.58);
+  --optics-spec-edge: rgba(139, 150, 255, 0.60);
+  --optics-spec-warm: rgba(240, 189, 110, 0.36);
+  --optics-spec-cyan: rgba(99, 230, 240, 0.28);
+  --optics-rim-top: rgba(255, 255, 255, 0.16);
+  --optics-btn-glow: rgba(255, 255, 255, 0.24);
+  --optics-btn-glow-warm: rgba(139, 150, 255, 0.14);
+  --optics-progress-bg: linear-gradient(90deg, rgba(139, 150, 255, 0.55) 0%, #8B96FF 34%, #63E6F0 68%, #F0BD6E 94%, #FFF6E6 100%);
+  --optics-progress-shadow: 0 0 14px rgba(139, 150, 255, 0.52), 0 1px 6px rgba(99, 230, 240, 0.36);
+  --optics-progress-spark: rgba(255, 250, 238, 0.98);
+  --optics-progress-halo: rgba(99, 230, 240, 0.45);
 }
 
 html[data-theme="light"] {
@@ -42,21 +46,24 @@ html[data-theme="light"] {
   --optics-rose: #BE185D;
   --optics-ink: #ECEAE6;
   /* @tokens:light:end */
-  /* Delicate cool-warm porcelain refraction via multiply blend mode */
-  --optics-spec-core: rgba(63, 75, 216, 0.052);
-  --optics-spec-mid: rgba(178, 114, 34, 0.036);
-  --optics-spec-warm-wash: rgba(7, 110, 132, 0.018);
-  --optics-spec-blend: multiply;
-  --optics-spec-edge: rgba(63, 75, 216, 0.40);
-  --optics-spec-warm: rgba(138, 79, 16, 0.26);
-  --optics-spec-cyan: rgba(7, 110, 132, 0.22);
-  --optics-rim-top: rgba(255, 255, 255, 0.96);
-  --optics-btn-glow: rgba(255, 255, 255, 0.38);
-  --optics-progress-bg: linear-gradient(90deg, #3F4BD8 0%, #076E84 48%, #8A4F10 100%);
-  --optics-progress-shadow: 0 1px 8px rgba(63, 75, 216, 0.22);
+  --optics-spec-core: rgba(255, 255, 255, 0.54);
+  --optics-spec-mid: rgba(63, 75, 216, 0.048);
+  --optics-spec-warm-wash: rgba(138, 79, 16, 0.026);
+  --optics-spec-blend: normal;
+  --optics-spec-edge-hi: rgba(255, 255, 255, 0.96);
+  --optics-spec-edge: rgba(63, 75, 216, 0.48);
+  --optics-spec-warm: rgba(138, 79, 16, 0.30);
+  --optics-spec-cyan: rgba(7, 110, 132, 0.24);
+  --optics-rim-top: rgba(255, 255, 255, 0.98);
+  --optics-btn-glow: rgba(255, 255, 255, 0.44);
+  --optics-btn-glow-warm: rgba(63, 75, 216, 0.12);
+  --optics-progress-bg: linear-gradient(90deg, rgba(63, 75, 216, 0.65) 0%, #3F4BD8 45%, #076E84 82%, #8A4F10 100%);
+  --optics-progress-shadow: 0 1px 8px rgba(63, 75, 216, 0.26);
+  --optics-progress-spark: rgba(63, 75, 216, 0.92);
+  --optics-progress-halo: rgba(7, 110, 132, 0.34);
 }
 
-/* ---------------- 1. Prism Reading Progress Bar ---------------- */
+/* ---------------- 1. Precision Optical Hairline Reading Progress Beam ---------------- */
 
 .optics-progress-bar {
   position: fixed;
@@ -69,25 +76,47 @@ html[data-theme="light"] {
   background: var(--optics-progress-bg);
   box-shadow: var(--optics-progress-shadow);
   transform-origin: 0% 50%;
-  transform: scaleX(var(--optics-scroll, 0));
+  transform: scaleX(0);
+  will-change: transform;
   opacity: 0;
-  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-property: opacity;
+  transition-duration: 220ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.optics-progress-bar::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 36px;
+  height: 6px;
+  border-radius: 999px;
+  background: radial-gradient(circle at 92% 50%, var(--optics-progress-spark) 0%, var(--optics-progress-halo) 36%, transparent 74%);
+  opacity: 0.92;
+  pointer-events: none;
 }
 
 .optics-progress-bar.is-active {
-  opacity: 0.92;
+  opacity: 0.95;
 }
 
-/* ---------------- 2. Pointer-Tracking Specular Glass ---------------- */
+/* ---------------- 2. Pointer-Tracking Prismatic Specular Glass ---------------- */
 
 :where([data-specular]) {
   position: relative;
   isolation: isolate;
 }
 
-/* Masked 1px hairline prismatic rim reacting to pointer position.
- * Uses ::after so components like .console-shell keep ::before for border beam,
- * and magnetic buttons keep ::before for pointer glow (zero pseudo-element clash).
+/* Unhovered cards skip mask-composite & blend rasterization via visibility gating */
+[data-specular]:not([data-specular-active])::after,
+[data-specular]:not([data-specular-active]) > .optics-specular-sheen {
+  visibility: hidden;
+}
+
+/* Masked 1px hairline prismatic rim reacting to damped pointer coordinates.
+ * Strictly uses ::after so .console-shell keeps ::before for border beam
+ * and [data-magnetic] keeps ::before for pointer glow.
  */
 [data-specular]::after {
   content: "";
@@ -96,7 +125,9 @@ html[data-theme="light"] {
   border-radius: inherit;
   border: 1px solid var(--optics-spec-edge);
   opacity: calc(var(--specular-opacity, 0) * 0.45);
-  transition: opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-property: opacity;
+  transition-duration: 260ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
   z-index: 4;
 }
@@ -106,18 +137,15 @@ html[data-theme="light"] {
     border: 0;
     padding: 1px;
     background: radial-gradient(
-      360px circle at var(--mx, 50%) var(--my, -20%),
-      var(--optics-spec-edge) 0%,
-      var(--optics-spec-warm) 32%,
-      var(--optics-spec-cyan) 54%,
-      transparent 74%
+      340px circle at var(--mx, 50%) var(--my, -20%),
+      var(--optics-spec-edge-hi) 0%,
+      var(--optics-spec-edge) 18%,
+      var(--optics-spec-cyan) 42%,
+      var(--optics-spec-warm) 62%,
+      transparent 78%
     );
-    -webkit-mask:
-      linear-gradient(#fff 0 0) content-box,
-      linear-gradient(#fff 0 0);
-    mask:
-      linear-gradient(#fff 0 0) content-box,
-      linear-gradient(#fff 0 0);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
     -webkit-mask-composite: xor;
     mask-composite: exclude;
     opacity: var(--specular-opacity, 0);
@@ -129,20 +157,21 @@ html[data-theme="light"] {
   inset: 0;
   border-radius: inherit;
   background: radial-gradient(
-    460px circle at var(--mx, 50%) var(--my, 0%),
+    440px circle at var(--mx, 50%) var(--my, 0%),
     var(--optics-spec-core) 0%,
-    var(--optics-spec-mid) 36%,
-    var(--optics-spec-warm-wash) 56%,
-    transparent 70%
+    var(--optics-spec-mid) 34%,
+    var(--optics-spec-warm-wash) 58%,
+    transparent 74%
   );
   mix-blend-mode: var(--optics-spec-blend, screen);
   opacity: var(--specular-opacity, 0);
-  transition: opacity 300ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-property: opacity;
+  transition-duration: 300ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
   z-index: 0;
 }
 
-/* Keep foreground content inside specular / magnetic surfaces crisp & above sheen (0) and glow (1) */
 :where([data-specular] > :not(.optics-specular-sheen):not([aria-hidden="true"])),
 :where([data-magnetic] > :not(.optics-specular-sheen):not([aria-hidden="true"])) {
   position: relative;
@@ -150,9 +179,6 @@ html[data-theme="light"] {
 }
 
 /* ---------------- 3. Magnetic Luminous Buttons ---------------- */
-/* Uses ::before (NOT ::after) so Hero CTAs with both data-magnetic and
- * data-specular never collide on pseudo-elements.
- */
 
 :where([data-magnetic]) {
   position: relative;
@@ -165,12 +191,15 @@ html[data-theme="light"] {
   inset: 0;
   border-radius: inherit;
   background: radial-gradient(
-    140px circle at var(--bx, 50%) var(--by, 50%),
+    156px circle at var(--bx, 50%) var(--by, 50%),
     var(--optics-btn-glow) 0%,
-    transparent 72%
+    var(--optics-btn-glow-warm) 44%,
+    transparent 74%
   );
   opacity: var(--btn-glow-o, 0);
-  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-property: opacity;
+  transition-duration: 220ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   pointer-events: none;
   z-index: 1;
 }
@@ -179,7 +208,6 @@ html[data-theme="light"] {
   will-change: transform;
 }
 
-/* Single source of press scale — avoids double scaling with .btn:active */
 [data-magnetic]:not(:disabled):active {
   scale: 0.96;
   transition-property: scale, background-color, border-color, color;
@@ -196,13 +224,12 @@ html[data-theme="light"] {
 }
 
 /* ---------------- 4. Compositor-Only Optical Entrance ---------------- */
-/* Pure opacity + translate3d(0, 10px, 0) — zero blur filter repaints */
 
 html.optics-ready [data-reveal] {
   opacity: 0;
   transform: translate3d(0, 10px, 0);
   transition-property: opacity, transform;
-  transition-duration: 480ms;
+  transition-duration: 460ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   transition-delay: var(--optics-reveal-delay, 0ms);
 }
@@ -216,22 +243,10 @@ html.optics-ready [data-reveal].is-revealed {
   transform: translate3d(0, 0, 0);
 }
 
-/* Subtle directional / scale variants without blur */
-html.optics-ready [data-reveal="scale"] {
-  transform: translate3d(0, 10px, 0) scale(0.985);
-}
-
-html.optics-ready [data-reveal="left"] {
-  transform: translate3d(-10px, 0, 0);
-}
-
-html.optics-ready [data-reveal="right"] {
-  transform: translate3d(10px, 0, 0);
-}
-
-html.optics-ready [data-reveal="soft"] {
-  transform: translate3d(0, 8px, 0);
-}
+html.optics-ready [data-reveal="scale"] { transform: translate3d(0, 10px, 0) scale(0.985); }
+html.optics-ready [data-reveal="left"] { transform: translate3d(-10px, 0, 0); }
+html.optics-ready [data-reveal="right"] { transform: translate3d(10px, 0, 0); }
+html.optics-ready [data-reveal="soft"] { transform: translate3d(0, 8px, 0); }
 
 html.optics-ready [data-reveal].is-revealed[data-reveal] {
   transform: translate3d(0, 0, 0) scale(1);
@@ -257,16 +272,10 @@ html.optics-no-transitions *::after {
   mix-blend-mode: normal;
 }
 
-::view-transition-old(root) {
-  z-index: 1;
-}
-
-::view-transition-new(root) {
-  z-index: 2;
-}
+::view-transition-old(root) { z-index: 1; }
+::view-transition-new(root) { z-index: 2; }
 
 /* ---------------- 6. Anchored Slot-Roll Number Transition ---------------- */
-/* Relative overflow-hidden container — scrolls with the element, zero fixed ghosts, zero blur */
 
 .optics-num-slot {
   position: relative;
@@ -306,16 +315,7 @@ html.optics-no-transitions *::after {
   top: 0;
   pointer-events: none;
   transform-origin: 50% 50%;
-  clip-path: polygon(
-    50% 0%,
-    61% 39%,
-    100% 50%,
-    61% 61%,
-    50% 100%,
-    39% 61%,
-    0% 50%,
-    39% 39%
-  );
+  clip-path: polygon(50% 0%, 60% 40%, 100% 50%, 60% 60%, 50% 100%, 40% 60%, 0% 50%, 40% 40%);
   will-change: transform, opacity;
 }
 
@@ -324,12 +324,22 @@ html.optics-no-transitions *::after {
   border-radius: 50%;
 }
 
+.optics-sparkle-ring {
+  position: fixed;
+  left: 0;
+  top: 0;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+  will-change: transform, opacity;
+}
+
 /* ---------------- Accessibility & Low-Transparency Guards ---------------- */
 
 @media (prefers-reduced-motion: reduce) {
-  .optics-progress-bar {
-    transition-duration: 1ms;
-  }
+  .optics-progress-bar { transition-duration: 1ms; }
+  .optics-progress-bar::after { display: none; }
 
   html.optics-ready [data-reveal] {
     opacity: 1 !important;
@@ -342,6 +352,7 @@ html.optics-no-transitions *::after {
   .optics-specular-sheen,
   [data-magnetic]::before {
     display: none;
+    transition-duration: 1ms;
   }
 
   [data-magnetic] {
@@ -349,16 +360,10 @@ html.optics-no-transitions *::after {
     will-change: auto !important;
   }
 
-  .optics-sparkle-layer {
-    display: none;
-  }
+  .optics-sparkle-layer { display: none; }
 }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  .optics-specular-sheen {
-    display: none;
-  }
-  [data-specular]::after {
-    opacity: 0 !important;
-  }
+  .optics-specular-sheen { display: none; }
+  [data-specular]::after { opacity: 0 !important; }
 }

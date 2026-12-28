@@ -930,6 +930,10 @@ class SoulService:
                     session, event, kind, entry_ids=needed, for_injection=True
                 )
                 phases.append(time.perf_counter())
+                if kind == "diary" and projection_read is not None:
+                    await read.prime_diary_dreams(
+                        session, domain, persona_id, records, self.store
+                    )
                 for head, revision, payload, refs in records:
                     if payload.get("sensitivity") == "restricted":
                         continue
@@ -992,7 +996,7 @@ class SoulService:
             if finished - started >= 0.15:
                 stats = session.info.get("rem_metrics", {})
                 logger.info(
-                    "REM verification: roots=%d memory_ms=%d diary_ms=%d ancestry_ms=%d desk_ms=%d grants=%d tails=%d grant_queries=%d native_queries=%d native_hits=%d",
+                    "REM verification: roots=%d memory_ms=%d diary_ms=%d ancestry_ms=%d desk_ms=%d grants=%d tails=%d grant_queries=%d native_queries=%d native_hits=%d req_id=%s",
                     len(needed),
                     round((phases[0] - started) * 1000),
                     round((phases[1] - phases[0]) * 1000),
@@ -1003,6 +1007,7 @@ class SoulService:
                     stats.get("grant_queries", 0),
                     stats.get("native_queries", 0),
                     stats.get("native_hits", 0),
+                    getattr(session.info.get("projection_timing"), "request_id", "-"),
                 )
         if exact_id:
             # Keep the provenance out of the generation text. A confirmed

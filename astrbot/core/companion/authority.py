@@ -1043,6 +1043,13 @@ class CompanionAuthority:
             share = getattr(self.sources, "share_source_validation_rows", None)
             if kind in ("diary", "reflection") and callable(share):
                 share(session)
+        meter = (
+            session.info.get("projection_timing")
+            if kind in ("memory", "diary")
+            else None
+        )
+        if meter:
+            started = time.perf_counter()
         domain = self.domain(event)
         base_stmt = (
             select(CompanionHead, CompanionRevision)
@@ -1094,6 +1101,10 @@ class CompanionAuthority:
             rows = (
                 await session.execute(base_stmt.order_by(*order_by).limit(limit))
             ).all()
+        if meter:
+            meter.elapsed(f"{kind}_rows_ms", started)
+            meter.values[f"{kind}_rows"] += len(rows)
+            started = time.perf_counter()
         decoded_cache = (
             self.sources.source_validation_rows(session, "derived_memory_decoded")
             if getattr(self.sources, "source_validation_rows", None)
@@ -1117,6 +1128,9 @@ class CompanionAuthority:
                 for ref in references
             )
         )
+        if meter:
+            meter.elapsed(f"{kind}_decode_ms", started)
+            started = time.perf_counter()
         if len(decoded) > 1 and getattr(self.sources, "source_validation_rows", None):
             shared = self.sources.source_validation_rows(session, "derived_memory")
             if shared is not None:
@@ -1211,6 +1225,9 @@ class CompanionAuthority:
                                 fetch_min_rev,
                                 entry_revs,
                             )
+        if meter:
+            meter.elapsed(f"{kind}_prime_ms", started)
+            started = time.perf_counter()
         record_source_timing = getattr(
             self.sources, "_record_source_graph_timing", None
         )
@@ -1263,6 +1280,9 @@ class CompanionAuthority:
                     )
             else:
                 checked = {}
+            if meter:
+                meter.elapsed(f"{kind}_native_ms", started)
+                started = time.perf_counter()
             if self.domain(event) != domain:
                 return []
             retained = []
@@ -1413,6 +1433,8 @@ class CompanionAuthority:
                         retained.append(row)
                 finally:
                     visiting.remove(key)
+            if meter:
+                meter.elapsed(f"{kind}_dependencies_ms", started)
             return retained if self.domain(event) == domain else []
         finally:
             try:

@@ -1,3 +1,4 @@
+import { notifySessionChanged } from '../utils/sessionBoundary.js';
 import axios, {
   type AxiosError,
   type AxiosInstance,
@@ -91,6 +92,10 @@ function normalizeAxiosError(error: AxiosError) {
       );
 
     if (requestPath.startsWith('/api/') && !isAuthChallenge) {
+      // A late response must not sign a newer session out.
+      const sent = error.config?.headers?.[AUTH_HEADER];
+      const current = getToken();
+      if (current && sent !== `Bearer ${current}`) return Promise.reject(error);
       [
         'user',
         'token',
@@ -98,6 +103,7 @@ function normalizeAxiosError(error: AxiosError) {
         'md5_pwd_hint',
         'password_upgrade_required',
       ].forEach((key) => localStorage.removeItem(key));
+      notifySessionChanged();
 
       if (!window.location.hash.startsWith('#/auth/login')) {
         window.location.hash = '/auth/login';

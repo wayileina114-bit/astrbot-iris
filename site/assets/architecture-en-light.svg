@@ -1,202 +1,68 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="784" viewBox="0 0 1200 784" role="img" aria-label="AstrBot-Iris System Architecture">
-  <title>AstrBot-Iris System Architecture</title>
-  <style>.f0{font-family:'Segoe UI Variable Text', 'Inter', 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Noto Sans SC', system-ui, -apple-system, sans-serif;}.f1{font-family:'Cascadia Code', 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;}</style>
-  <defs>
-    <clipPath id="arch-clip-en-light">
-      <rect x="0.75" y="0.75" width="1198.5" height="782.5" rx="18"/>
-    </clipPath>
-    <linearGradient id="arch-bg-en-light" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#FAF9F7"/>
-      <stop offset="50%" stop-color="#ECEAE6"/>
-      <stop offset="100%" stop-color="#E2E0DB"/>
-    </linearGradient>
-    <radialGradient id="arch-lamp-en-light" cx="0.93" cy="0.01" r="0.54">
-      <stop offset="0%" stop-color="#8A4F10" stop-opacity="0.079"/>
-      <stop offset="100%" stop-color="#8A4F10" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="arch-cool-en-light" cx="0.06" cy="0.22" r="0.48">
-      <stop offset="0%" stop-color="#3F4BD8" stop-opacity="0.052"/>
-      <stop offset="100%" stop-color="#3F4BD8" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="arch-prism-en-light" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#3F4BD8" stop-opacity="0.05"/>
-      <stop offset="28%" stop-color="#3F4BD8" stop-opacity="0.58"/>
-      <stop offset="54%" stop-color="#076E84" stop-opacity="0.42"/>
-      <stop offset="82%" stop-color="#8A4F10" stop-opacity="0.58"/>
-      <stop offset="100%" stop-color="#8A4F10" stop-opacity="0.05"/>
-    </linearGradient>
-    <linearGradient id="arch-star-main-en-light" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#3F4BD8"/>
-      <stop offset="50%" stop-color="#3F4BD8"/>
-      <stop offset="100%" stop-color="#076E84"/>
-    </linearGradient>
-    <linearGradient id="arch-star-sub-en-light" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#D08A2D"/>
-      <stop offset="100%" stop-color="#8A4F10"/>
-    </linearGradient>
-    <marker id="arr-en-light" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#4D525E" fill-opacity="0.68"/>
-    </marker>
-    <marker id="arr-gold-en-light" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#8A4F10"/>
-    </marker>
-    <marker id="arr-ok-en-light" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#0C6E36"/>
-    </marker>
-  </defs>
-
-  <g clip-path="url(#arch-clip-en-light)">
-    <rect width="1200" height="784" fill="url(#arch-bg-en-light)"/>
-    <rect width="1200" height="784" fill="url(#arch-lamp-en-light)"/>
-    <rect width="1200" height="784" fill="url(#arch-cool-en-light)"/>
-    <rect x="0" y="0.75" width="1200" height="1.5" fill="url(#arch-prism-en-light)"/>
-
-    <!-- Header -->
-    <g transform="translate(36 22)">
-      <rect width="46" height="46" rx="12" fill="#FFFFFF" stroke="#14161C" stroke-opacity="0.17" stroke-width="1"/>
-      <g transform="translate(6.50 6.50) scale(0.06445)">  <g transform="translate(0.8 32.9)">    <path d="m246.3 328.1-17.8 41.2c-6.4 14.8-26.9 14.8-33.3 0l-17.8-41.2c-14.9-34.2-41.8-61.4-75.3-76.3l-48.8-21.6c-14.7-6.5-14.7-27.9 0-34.4l47.2-21c34.4-15.3 61.7-43.5 76.4-78.8l18-43.7c6.3-15.2 27.3-15.2 33.6 0l18 43.7c14.7 35.3 42 63.6 76.4 78.8l47.2 21c14.7 6.5 14.7 27.9 0 34.4l-48.8 21.6c-33.5 14.8-60.4 42.1-75.3 76.2z" fill="url(#arch-star-main-en-light)" transform="translate(0 35)"/>    <path d="m402.2 449.3-5.3 12.2c-3.5 7.9-14.4 7.9-17.9 0l-5.3-12.2c-8.4-19.3-23.6-34.6-42.4-43l-15.4-6.9c-7.9-3.5-7.9-14.9 0-18.4l14.5-6.5c19.4-8.6 34.8-24.5 43.1-44.5l5.4-13.1c3.4-8.1 14.6-8.1 18 0l5.4 13.1c8.3 19.9 23.7 35.8 43.1 44.5l14.5 6.5c7.9 3.5 7.9 14.9 0 18.4l-15.4 6.9c-19 8.3-34.1 23.7-42.5 43z" fill="url(#arch-star-sub-en-light)" transform="matrix(0.95 0 0 0.95 22 -278)"/>  </g></g>
-    </g>
-    <text class="f0" x="96" y="44" font-size="22" font-weight="700" letter-spacing="-0.4" fill="#15171C">AstrBot-Iris System Architecture</text>
-    <text class="f0" x="96" y="65" font-size="12" fill="#4D525E">Five-layer design · Memory provenance · Isolated user data · Automated prebuilt release</text>
-
-    <g transform="translate(888 30)">
-      <rect width="276" height="28" rx="14" fill="#FFFFFF" stroke="#14161C" stroke-opacity="0.17" stroke-width="1"/>
-      <circle cx="15" cy="14" r="3.4" fill="#0C6E36"/>
-      <text class="f1" x="27" y="17.8" font-size="9.5" font-weight="600" letter-spacing="0.4" fill="#4D525E">CORE v4.29.4  ·  PYTHON ≥3.12  ·  AGPL-3.0</text>
-    </g>
-
-    <line x1="36" y1="84" x2="1164" y2="84" stroke="url(#arch-prism-en-light)" stroke-width="1"/>
-
-    <!-- Layer 1: UI & Entry -->
-    <g><rect x="36" y="98" width="1128" height="116" rx="14" fill="#FAF9F7" fill-opacity="0.88" stroke="#14161C" stroke-opacity="0.09" stroke-width="1.2"/><rect x="37" y="116" width="3.5" height="80" rx="1.75" fill="#3F4BD8"/><text class="f1" x="52" y="132" font-size="10.5" font-weight="700" letter-spacing="1" fill="#3F4BD8">01</text><text class="f0" x="52" y="152" font-size="13.5" font-weight="700" fill="#15171C">UI &amp; Entry</text><text class="f1" x="52" y="169" font-size="8.2" letter-spacing="0.4" fill="#555B68">FRONTEND &amp; CHANNELS</text></g>
-    <g>
-  <rect x="170" y="112" width="310" height="88" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="182" y="125" width="6" height="6" rx="2" fill="#3F4BD8"/>
-  <text class="f0" x="194" y="132.5" font-size="12.8" font-weight="600" fill="#15171C">Dashboard Iris Theme</text>
-  <rect x="182" y="140" width="286" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="189" y="153" font-size="9.4" fill="#3F4BD8">dashboard/  →  iris.css</text>
-  <text class="f0" x="183" y="175" font-size="10.8" fill="#4D525E">Titanium Daylight &amp; Obsidian Dark</text>
-  <text class="f0" x="183" y="191.5" font-size="10.8" fill="#4D525E">Tokens synced from design/tokens.json</text>
-  </g><g>
-  <rect x="498" y="112" width="310" height="88" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="510" y="125" width="6" height="6" rx="2" fill="#076E84"/>
-  <text class="f0" x="522" y="132.5" font-size="12.8" font-weight="600" fill="#15171C">Companion UI Console</text>
-  <rect x="510" y="140" width="286" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="517" y="153" font-size="9.4" fill="#076E84">companion-ui/  (Vue 3)</text>
-  <text class="f0" x="511" y="175" font-size="10.8" fill="#4D525E">Shared Desk · Subconscious MRI</text>
-  <text class="f0" x="511" y="191.5" font-size="10.8" fill="#4D525E">Model Routing · Astrolabe · Diaries</text>
-  </g><g>
-  <rect x="826" y="112" width="310" height="88" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="838" y="125" width="6" height="6" rx="2" fill="#3F4BD8"/>
-  <text class="f0" x="850" y="132.5" font-size="12.8" font-weight="600" fill="#15171C">Multi-Platform Adapters</text>
-  <rect x="838" y="140" width="286" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="845" y="153" font-size="9.4" fill="#3F4BD8">astrbot/core/platform/</text>
-  <text class="f0" x="839" y="175" font-size="10.8" fill="#4D525E">QQ (aiocqhttp / Official) · Telegram</text>
-  <text class="f0" x="839" y="191.5" font-size="10.8" fill="#4D525E">Discord · Lark · DingTalk · WebChat</text>
-  </g>
-
-    <!-- Flow 1 -> 2 (arrows clear of centered labels) -->
-    <line x1="325" y1="214" x2="325" y2="233" stroke="#4D525E" stroke-opacity="0.68" stroke-width="1.5" marker-end="url(#arr-en-light)"/>
-    <line x1="653" y1="214" x2="653" y2="233" stroke="#4D525E" stroke-opacity="0.68" stroke-width="1.5" marker-end="url(#arr-en-light)"/>
-    <line x1="1085" y1="214" x2="1085" y2="233" stroke="#4D525E" stroke-opacity="0.68" stroke-width="1.5" marker-end="url(#arr-en-light)"/>
-    <rect x="417.0" y="217.5" width="144.0" height="17" rx="8.5" fill="#ECEAE6" stroke="#14161C" stroke-opacity="0.126" stroke-width="0.9"/><text class="f1" x="489.0" y="229.5" text-anchor="middle" font-size="9.5" font-weight="500" fill="#3F4BD8">HTTP / WebSocket API</text>
-    <rect x="780.0" y="217.5" width="176.0" height="17" rx="8.5" fill="#ECEAE6" stroke="#14161C" stroke-opacity="0.126" stroke-width="0.9"/><text class="f1" x="868.0" y="229.5" text-anchor="middle" font-size="9.5" font-weight="500" fill="#076E84">Unified Message Event Bus</text>
-
-    <!-- Layer 2: Customized Iris Core -->
-    <g><rect x="36" y="238" width="1128" height="126" rx="14" fill="#FAF9F7" fill-opacity="0.88" stroke="#14161C" stroke-opacity="0.09" stroke-width="1.2"/><rect x="37" y="256" width="3.5" height="90" rx="1.75" fill="#076E84"/><text class="f1" x="52" y="272" font-size="10.5" font-weight="700" letter-spacing="1" fill="#076E84">02</text><text class="f0" x="52" y="292" font-size="13.5" font-weight="700" fill="#15171C">Iris Core</text><text class="f1" x="52" y="309" font-size="8.2" letter-spacing="0.4" fill="#555B68">CUSTOMIZED CORE</text></g>
-    <g>
-  <rect x="170" y="252" width="231" height="98" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="182" y="265" width="6" height="6" rx="2" fill="#3F4BD8"/>
-  <text class="f0" x="194" y="272.5" font-size="11.9" font-weight="600" fill="#15171C">Memory &amp; Provenance</text>
-  <rect x="182" y="280" width="207" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="189" y="293" font-size="8.6" fill="#3F4BD8">authority.py · evidence.py</text>
-  <text class="f0" x="183" y="315" font-size="10.8" fill="#4D525E">desk_lineage.py source tracking</text>
-  <text class="f0" x="183" y="331.5" font-size="10.8" fill="#4D525E">Core memory &amp; hybrid recall</text>
-  </g><g>
-  <rect x="415" y="252" width="231" height="98" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="427" y="265" width="6" height="6" rx="2" fill="#076E84"/>
-  <text class="f0" x="439" y="272.5" font-size="11.9" font-weight="600" fill="#15171C">Context Compaction</text>
-  <rect x="427" y="280" width="207" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="434" y="293" font-size="8.6" fill="#076E84">consolidation.py · retained_*</text>
-  <text class="f0" x="428" y="315" font-size="10.8" fill="#4D525E">Lossless scoped snapshot index</text>
-  <text class="f0" x="428" y="331.5" font-size="10.8" fill="#4D525E">vector_index.py · C/C++ kernels</text>
-  </g><g>
-  <rect x="660" y="252" width="231" height="98" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="672" y="265" width="6" height="6" rx="2" fill="#8A4F10"/>
-  <text class="f0" x="684" y="272.5" font-size="11.9" font-weight="600" fill="#15171C">Affect &amp; Proactive Life</text>
-  <rect x="672" y="280" width="207" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="679" y="293" font-size="8.6" fill="#8A4F10">affect.py · life.py · diary.py</text>
-  <text class="f0" x="673" y="315" font-size="10.8" fill="#4D525E">proactive_schedule.py wake loop</text>
-  <text class="f0" x="673" y="331.5" font-size="10.8" fill="#4D525E">Diaries, reflections &amp; astrolabe</text>
-  </g><g>
-  <rect x="905" y="252" width="231" height="98" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="917" y="265" width="6" height="6" rx="2" fill="#0C6E36"/>
-  <text class="f0" x="929" y="272.5" font-size="11.9" font-weight="600" fill="#15171C">Model Routing &amp; 429</text>
-  <rect x="917" y="280" width="207" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="924" y="293" font-size="8.6" fill="#0C6E36">model_routes.py · participation</text>
-  <text class="f0" x="918" y="315" font-size="10.8" fill="#4D525E">Per-task model slot assignments</text>
-  <text class="f0" x="918" y="331.5" font-size="10.8" fill="#4D525E">429 cooldown &amp; fallback routing</text>
-  </g>
-
-    <!-- Flow 2 -> 3 (arrows flank centered pill label with zero overlap) -->
-    <line x1="311" y1="364" x2="311" y2="387" stroke="#4D525E" stroke-opacity="0.68" stroke-width="1.5" marker-end="url(#arr-en-light)"/>
-    <line x1="883" y1="364" x2="883" y2="387" stroke="#4D525E" stroke-opacity="0.68" stroke-width="1.5" marker-end="url(#arr-en-light)"/>
-    <rect x="470.6" y="369.5" width="252.8" height="17" rx="8.5" fill="#ECEAE6" stroke="#14161C" stroke-opacity="0.126" stroke-width="0.9"/><text class="f1" x="597.0" y="381.5" text-anchor="middle" font-size="9.5" font-weight="500" fill="#6D28D9">Plugin Lifecycle &amp; companion_hooks.py</text>
-
-    <!-- Layer 3: Bundled Plugins -->
-    <g><rect x="36" y="392" width="1128" height="112" rx="14" fill="#FAF9F7" fill-opacity="0.88" stroke="#14161C" stroke-opacity="0.09" stroke-width="1.2"/><rect x="37" y="410" width="3.5" height="76" rx="1.75" fill="#6D28D9"/><text class="f1" x="52" y="426" font-size="10.5" font-weight="700" letter-spacing="1" fill="#6D28D9">03</text><text class="f0" x="52" y="446" font-size="13.5" font-weight="700" fill="#15171C">Plugins</text><text class="f1" x="52" y="463" font-size="8.2" letter-spacing="0.4" fill="#555B68">BUNDLED ECOSYSTEM</text></g>
-    <g>
-  <rect x="170" y="406" width="280" height="84" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="182" y="419" width="6" height="6" rx="2" fill="#6D28D9"/>
-  <text class="f0" x="194" y="426.5" font-size="10.9" font-weight="600" fill="#15171C">astrbot_plugin_cat_companion</text>
-  <rect x="374.8" y="414.5" width="65.2" height="17" rx="8.5" fill="#6D28D9" fill-opacity="0.09" stroke="#6D28D9" stroke-opacity="0.26" stroke-width="0.9"/><text class="f1" x="407.4" y="426" text-anchor="middle" font-size="8.2" font-weight="600" letter-spacing="0.4" fill="#6D28D9">BUILT-IN</text>
-  <rect x="182" y="434" width="256" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="189" y="447" font-size="8.7" fill="#6D28D9">Custom · Prebuilt views</text>
-  <text class="f0" x="183" y="469" font-size="10.8" fill="#4D525E">Companion state · Shared Desk · MRI</text>
-  <text class="f0" x="183" y="485.5" font-size="10.8" fill="#4D525E">desk_mri_api.py · desk_capsules.py</text>
-  </g><g>
-  <rect x="462" y="406" width="290" height="84" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="474" y="419" width="6" height="6" rx="2" fill="#076E84"/>
-  <text class="f0" x="486" y="426.5" font-size="9.9" font-weight="600" fill="#15171C">astrbot_plugin_qq_profile_fetcher</text>
-  <rect x="676.8" y="414.5" width="65.2" height="17" rx="8.5" fill="#076E84" fill-opacity="0.09" stroke="#076E84" stroke-opacity="0.26" stroke-width="0.9"/><text class="f1" x="709.4" y="426" text-anchor="middle" font-size="8.2" font-weight="600" letter-spacing="0.4" fill="#076E84">BUILT-IN</text>
-  <rect x="474" y="434" width="266" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="481" y="447" font-size="8.7" fill="#076E84">Custom · Helper plugin</text>
-  <text class="f0" x="475" y="469" font-size="10.8" fill="#4D525E">QQ profile &amp; card data helper</text>
-  <text class="f0" x="475" y="485.5" font-size="10.8" fill="#4D525E">Lightweight &amp; decoupled module</text>
-  </g><g>
-  <rect x="764" y="406" width="256" height="84" rx="10" fill="#FFFFFF" fill-opacity="1.0" stroke="#14161C" stroke-opacity="0.131" stroke-width="1"/>
-  <rect x="776" y="419" width="6" height="6" rx="2" fill="#3F4BD8"/>
-  <text class="f0" x="788" y="426.5" font-size="10.5" font-weight="600" fill="#15171C">astrbot_plugin_angel_eye</text>
-  <rect x="944.8" y="414.5" width="65.2" height="17" rx="8.5" fill="#3F4BD8" fill-opacity="0.09" stroke="#3F4BD8" stroke-opacity="0.26" stroke-width="0.9"/><text class="f1" x="977.4" y="426" text-anchor="middle" font-size="8.2" font-weight="600" letter-spacing="0.4" fill="#3F4BD8">UPSTREAM</text>
-  <rect x="776" y="434" width="232" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="783" y="447" font-size="8.7" fill="#3F4BD8">Upstream · AGPL-3.0</text>
-  <text class="f0" x="777" y="469" font-size="10.8" fill="#4D525E">Preserves original license &amp; credits</text>
-  <text class="f0" x="777" y="485.5" font-size="10.8" fill="#4D525E">kawayiYokami/astrbot_plugin_angel_eye</text>
-  </g><g>
-  <rect x="1032" y="406" width="104" height="84" rx="10" fill="#FFFFFF" fill-opacity="0.55" stroke="#555B68" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="5 3.5"/>
-  <rect x="1044" y="419" width="6" height="6" rx="2" fill="#555B68"/>
-  <text class="f0" x="1056" y="426.5" font-size="10.6" font-weight="600" fill="#15171C">Optional</text>
-  <rect x="1044" y="434" width="80" height="19" rx="5" fill="#E5E3DE"/><text class="f1" x="1051" y="447" font-size="8.2" fill="#555B68">Self-install</text>
-  <text class="f0" x="1045" y="469" font-size="10.8" fill="#4D525E">Market</text>
-  <text class="f0" x="1045" y="485.5" font-size="10.8" fill="#4D525E">listen_music</text>
-  </g>
-
-    <!-- Flow 3 -> 4 -->
-    <line x1="285" y1="504" x2="285" y2="517" stroke="#0C6E36" stroke-opacity="0.72" stroke-width="1.4" marker-end="url(#arr-ok-en-light)"/>
-    <line x1="530" y1="504" x2="530" y2="517" stroke="#0C6E36" stroke-opacity="0.72" stroke-width="1.4" marker-end="url(#arr-ok-en-light)"/>
-    <line x1="775" y1="504" x2="775" y2="517" stroke="#0C6E36" stroke-opacity="0.72" stroke-width="1.4" marker-end="url(#arr-ok-en-light)"/>
-
-    <!-- Layer 4: Isolated User Data Safe Zone -->
-    <g><rect x="36" y="520" width="1128" height="98" rx="14" fill="#0C6E36" fill-opacity="0.055" stroke="#0C6E36" stroke-opacity="0.38" stroke-width="1.2" stroke-dasharray="6 4"/><rect x="37" y="538" width="3.5" height="62" rx="1.75" fill="#0C6E36"/><text class="f1" x="52" y="554" font-size="10.5" font-weight="700" letter-spacing="1" fill="#0C6E36">04</text><text class="f0" x="52" y="574" font-size="13.5" font-weight="700" fill="#15171C">Data Zone</text><text class="f1" x="52" y="591" font-size="8.2" letter-spacing="0.4" fill="#555B68">ISOLATED &amp; SAFE</text></g>
-    <g transform="translate(862 525)">
-      <rect width="274" height="18" rx="9" fill="#0C6E36" fill-opacity="0.09" stroke="#0C6E36" stroke-opacity="0.26" stroke-width="0.9"/>
-      <path d="M 13 4.5 L 18 6.3 L 18 9.8 C 18 12.6 15.8 14.3 13 15.1 C 10.2 14.3 8 12.6 8 9.8 L 8 6.3 Z" fill="#0C6E36" fill-opacity="0.28" stroke="#0C6E36" stroke-width="1"/>
-      <text class="f0" x="24" y="12.2" font-size="9.2" font-weight="600" fill="#0C6E36">Protected: first 3 items never overwritten</text>
-    </g>
-    <g><rect x="170" y="544" width="231" height="62" rx="10" fill="#FFFFFF" stroke="#0C6E36" stroke-opacity="0.34" stroke-width="1.1"/><circle cx="186" cy="563" r="3.4" fill="#0C6E36"/><text class="f1" x="195" y="566.8" font-size="10.2" font-weight="600" fill="#15171C">data/cmd_config.json</text><text class="f0" x="184" y="589" font-size="10.6" fill="#4D525E">API keys &amp; instance config</text><rect x="347.0" y="576.5" width="44.0" height="17" rx="8.5" fill="#0C6E36" fill-opacity="0.09" stroke="#0C6E36" stroke-opacity="0.26" stroke-width="0.9"/><text class="f0" x="369.0" y="588" text-anchor="middle" font-size="8.2" font-weight="600" fill="#0C6E36">SAFE</text></g><g><rect x="415" y="544" width="231" height="62" rx="10" fill="#FFFFFF" stroke="#0C6E36" stroke-opacity="0.34" stroke-width="1.1"/><circle cx="431" cy="563" r="3.4" fill="#0C6E36"/><text class="f1" x="440" y="566.8" font-size="10.2" font-weight="600" fill="#15171C">data/data_v4.db</text><text class="f0" x="429" y="589" font-size="10.6" fill="#4D525E">Chats, memory &amp; vectors</text><rect x="592.0" y="576.5" width="44.0" height="17" rx="8.5" fill="#0C6E36" fill-opacity="0.09" stroke="#0C6E36" stroke-opacity="0.26" stroke-width="0.9"/><text class="f0" x="614.0" y="588" text-anchor="middle" font-size="8.2" font-weight="600" fill="#0C6E36">SAFE</text></g><g><rect x="660" y="544" width="231" height="62" rx="10" fill="#FFFFFF" stroke="#0C6E36" stroke-opacity="0.34" stroke-width="1.1"/><circle cx="676" cy="563" r="3.4" fill="#0C6E36"/><text class="f1" x="685" y="566.8" font-size="10.2" font-weight="600" fill="#15171C">data/companion_soul/</text><text class="f0" x="674" y="589" font-size="10.6" fill="#4D525E">Persona soul &amp; long state</text><rect x="837.0" y="576.5" width="44.0" height="17" rx="8.5" fill="#0C6E36" fill-opacity="0.09" stroke="#0C6E36" stroke-opacity="0.26" stroke-width="0.9"/><text class="f0" x="859.0" y="588" text-anchor="middle" font-size="8.2" font-weight="600" fill="#0C6E36">SAFE</text></g><g><rect x="905" y="544" width="231" height="62" rx="10" fill="#FFFFFF" stroke="#8A4F10" stroke-opacity="0.52" stroke-width="1.1"/><circle cx="921" cy="563" r="3.4" fill="#8A4F10"/><text class="f1" x="930" y="566.8" font-size="10.2" font-weight="600" fill="#15171C">data/dist/</text><text class="f0" x="919" y="589" font-size="10.6" fill="#4D525E">Prebuilt WebUI dir</text><rect x="1052.0" y="576.5" width="74.0" height="17" rx="8.5" fill="#8A4F10" fill-opacity="0.09" stroke="#8A4F10" stroke-opacity="0.26" stroke-width="0.9"/><text class="f0" x="1089.0" y="588" text-anchor="middle" font-size="8.2" font-weight="600" fill="#8A4F10">ATOMIC SYNC</text></g>
-
-    <!-- Sync arrow from Layer 5 -> Layer 4 data/dist/ -->
-    <path d="M 1023.0 660 L 1023.0 633 L 1020.5 633 L 1020.5 611" fill="none" stroke="#8A4F10" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-gold-en-light)"/><rect x="1051.7" y="624.5" width="73.6" height="17" rx="8.5" fill="#ECEAE6" stroke="#14161C" stroke-opacity="0.126" stroke-width="0.9"/><text class="f1" x="1088.5" y="636.5" text-anchor="middle" font-size="9.5" font-weight="500" fill="#8A4F10">dist only</text>
-
-    <!-- Layer 5: Automated Release Pipeline -->
-    <g><rect x="36" y="646" width="1128" height="96" rx="14" fill="#FAF9F7" fill-opacity="0.88" stroke="#14161C" stroke-opacity="0.09" stroke-width="1.2"/><rect x="37" y="664" width="3.5" height="60" rx="1.75" fill="#8A4F10"/><text class="f1" x="52" y="680" font-size="10.5" font-weight="700" letter-spacing="1" fill="#8A4F10">05</text><text class="f0" x="52" y="700" font-size="13.5" font-weight="700" fill="#15171C">CI / Release</text><text class="f1" x="52" y="717" font-size="8.2" letter-spacing="0.4" fill="#555B68">UPDATE PIPELINE</text></g>
-    <g><rect x="170" y="660" width="224" height="68" rx="10" fill="#FFFFFF" stroke="#8A4F10" stroke-opacity="0.28" stroke-width="1.1"/><text class="f0" x="182" y="683.5" font-size="12.2" font-weight="700" fill="#15171C">main branch</text><rect x="320.0" y="670.5" width="64.0" height="17" rx="8.5" fill="#8A4F10" fill-opacity="0.09" stroke="#8A4F10" stroke-opacity="0.26" stroke-width="0.8"/><text class="f1" x="352.0" y="682" text-anchor="middle" font-size="8.1" font-weight="600" fill="#8A4F10">Push main</text><text class="f1" x="182" y="709" font-size="8.6" fill="#4D525E">dashboard/ + companion-ui/ + astrbot/</text></g><line x1="396" y1="694" x2="411" y2="694" stroke="#8A4F10" stroke-width="1.8" marker-end="url(#arr-gold-en-light)"/><g><rect x="417" y="660" width="224" height="68" rx="10" fill="#FFFFFF" stroke="#8A4F10" stroke-opacity="0.28" stroke-width="1.1"/><text class="f0" x="429" y="683.5" font-size="12.2" font-weight="700" fill="#15171C">GitHub Actions</text><rect x="561.0" y="670.5" width="70.0" height="17" rx="8.5" fill="#8A4F10" fill-opacity="0.09" stroke="#8A4F10" stroke-opacity="0.26" stroke-width="0.8"/><text class="f1" x="596.0" y="682" text-anchor="middle" font-size="8.1" font-weight="600" fill="#8A4F10">Auto Build</text><text class="f1" x="429" y="709" font-size="8.6" fill="#4D525E">pnpm build · build.mjs · zip dist</text></g><line x1="643" y1="694" x2="658" y2="694" stroke="#8A4F10" stroke-width="1.8" marker-end="url(#arr-gold-en-light)"/><g><rect x="664" y="660" width="224" height="68" rx="10" fill="#FFFFFF" stroke="#8A4F10" stroke-opacity="0.28" stroke-width="1.1"/><text class="f0" x="676" y="683.5" font-size="12.2" font-weight="700" fill="#15171C">release &amp; latest</text><rect x="808.0" y="670.5" width="70.0" height="17" rx="8.5" fill="#8A4F10" fill-opacity="0.09" stroke="#8A4F10" stroke-opacity="0.26" stroke-width="0.8"/><text class="f1" x="843.0" y="682" text-anchor="middle" font-size="8.1" font-weight="600" fill="#8A4F10">Distribute</text><text class="f1" x="676" y="709" font-size="8.6" fill="#4D525E">Prebuilt branch + Rolling Release</text></g><line x1="890" y1="694" x2="905" y2="694" stroke="#8A4F10" stroke-width="1.8" marker-end="url(#arr-gold-en-light)"/><g><rect x="911" y="660" width="224" height="68" rx="10" fill="#FFFFFF" stroke="#8A4F10" stroke-opacity="0.42" stroke-width="1.1"/><text class="f0" x="923" y="683.5" font-size="12.2" font-weight="700" fill="#15171C">update.ps1 / .sh</text><rect x="1044.0" y="670.5" width="81.0" height="17" rx="8.5" fill="#8A4F10" fill-opacity="0.09" stroke="#8A4F10" stroke-opacity="0.26" stroke-width="0.8"/><text class="f1" x="1084.5" y="682" text-anchor="middle" font-size="8.1" font-weight="600" fill="#8A4F10">1-Click Sync</text><text class="f1" x="923" y="709" font-size="8.6" fill="#4D525E">git pull --ff-only · swap data/dist</text></g>
-
-    <!-- Footer Legend -->
-    <line x1="38" y1="762" x2="62" y2="762" stroke="#4D525E" stroke-opacity="0.68" stroke-width="1.6" marker-end="url(#arr-en-light)"/><text class="f0" x="70" y="765.5" font-size="10.5" fill="#555B68">Runtime data &amp; call flow</text><rect x="235" y="756" width="18" height="12" rx="3" fill="#0C6E36" fill-opacity="0.055" stroke="#0C6E36" stroke-opacity="0.38" stroke-width="1.1" stroke-dasharray="3 2"/><text class="f0" x="261" y="765.5" font-size="10.5" fill="#555B68">Isolated zone (never overwritten)</text><line x1="495" y1="762" x2="519" y2="762" stroke="#8A4F10" stroke-width="1.6" stroke-dasharray="4 2.5" marker-end="url(#arr-gold-en-light)"/><text class="f0" x="527" y="765.5" font-size="10.5" fill="#555B68">CI/CD prebuilt release &amp; sync</text>
-    <text class="f1" x="1164" y="765.5" text-anchor="end" font-size="9.5" letter-spacing="0.4" fill="#555B68">AstrBot-Iris · Titanium &amp; Obsidian Design System</text>
-  </g>
-
-  <rect x="0.75" y="0.75" width="1198.5" height="782.5" rx="18" fill="none" stroke="#14161C" stroke-opacity="0.17" stroke-width="1.25"/>
+<title>AstrBot-Iris System Architecture</title>
+<style>.s{font-family:'Segoe UI Variable Text','Inter','PingFang SC','HarmonyOS Sans SC','Microsoft YaHei UI','Noto Sans SC',system-ui,-apple-system,sans-serif}.m{font-family:'Cascadia Code','JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.ly{fill:url(#lg);stroke:#14161C;stroke-opacity:.1;stroke-width:1.05}.lsf{fill:#0C6E36;fill-opacity:.055;stroke:#0C6E36;stroke-opacity:.38;stroke-width:1.15;stroke-dasharray:6 4}.cd{fill:url(#cg);stroke:#14161C;stroke-opacity:.1;stroke-width:1}.co{fill:url(#cg);fill-opacity:.68;stroke:#555B68;stroke-opacity:.38;stroke-width:1;stroke-dasharray:5 3.5}.cdo{fill:url(#cg);stroke:#0C6E36;stroke-opacity:.32;stroke-width:1.1}.cdg{fill:url(#cg);stroke:#8A4F10;stroke-opacity:.3;stroke-width:1.1}.cdg2{fill:url(#cg);stroke:#8A4F10;stroke-opacity:.52;stroke-width:1.1}.wl{fill:#E9E7E2;stroke:#14161C;stroke-opacity:.09;stroke-width:.8}.fp{fill:#F4F2EE;stroke-width:.9}.ct{font-weight:600;fill:#15171C}.lt{font-size:13.5px;font-weight:700;fill:#15171C}.ln{font-size:10.5px;font-weight:700;letter-spacing:1.1px}.lu{font-size:8px;font-weight:500;letter-spacing:.55px;fill:#555B68}.d{font-size:10.6px;fill:#484D59}.bp{font-size:8px;font-weight:600;text-anchor:middle}.fl{font-size:9.3px;font-weight:500;text-anchor:middle}.vn{fill:none;stroke-opacity:.5;stroke-width:1.15}.fa{stroke:#4D525E;stroke-opacity:.72;stroke-width:1.3;stroke-dasharray:2.5 2;marker-end:url(#ar)}.fo2{stroke:#0C6E36;stroke-opacity:.78;stroke-width:1.3;stroke-dasharray:2.5 2;marker-end:url(#ao)}.ag{stroke:#8A4F10;stroke-width:1.45;stroke-dasharray:2.5 2;marker-end:url(#ag)}.fi{fill:#3F4BD8}.ri{fill:#3F4BD8;fill-opacity:.17}.si{stroke:#3F4BD8;stroke-opacity:.26}.pi{fill:#3F4BD8;fill-opacity:.095;stroke:#3F4BD8;stroke-opacity:.28;stroke-width:.9}.fc{fill:#076E84}.rc{fill:#076E84;fill-opacity:.17}.sc{stroke:#076E84;stroke-opacity:.26}.pc{fill:#076E84;fill-opacity:.095;stroke:#076E84;stroke-opacity:.28;stroke-width:.9}.fv{fill:#6D28D9}.rv{fill:#6D28D9;fill-opacity:.17}.sv{stroke:#6D28D9;stroke-opacity:.26}.pv{fill:#6D28D9;fill-opacity:.095;stroke:#6D28D9;stroke-opacity:.28;stroke-width:.9}.fo{fill:#0C6E36}.ro{fill:#0C6E36;fill-opacity:.17}.so{stroke:#0C6E36;stroke-opacity:.26}.po{fill:#0C6E36;fill-opacity:.095;stroke:#0C6E36;stroke-opacity:.28;stroke-width:.9}.fg{fill:#8A4F10}.rg{fill:#8A4F10;fill-opacity:.17}.sg{stroke:#8A4F10;stroke-opacity:.26}.pg{fill:#8A4F10;fill-opacity:.095;stroke:#8A4F10;stroke-opacity:.28;stroke-width:.9}.fu{fill:#555B68}.ru{fill:#555B68;fill-opacity:.17}.su{stroke:#555B68;stroke-opacity:.26}.pu{fill:#555B68;fill-opacity:.095;stroke:#555B68;stroke-opacity:.28;stroke-width:.9}.fa0{fill:#4D525E;opacity:.72}</style>
+<defs>
+<clipPath id="cl"><rect x=".75" y=".75" width="1198.5" height="782.5" rx="18"/></clipPath>
+<path id="st" d="M0-3.3L.8-.8 3.3 0 .8.8 0 3.3-.8.8-3.3 0-.8-.8z"/>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FCFBF9"/><stop offset="52%" stop-color="#ECEAE6"/><stop offset="100%" stop-color="#E2E0DB"/></linearGradient>
+<radialGradient id="lp" cx=".93" cy=".01" r=".56"><stop offset="0%" stop-color="#8A4F10" stop-opacity=".085"/><stop offset="100%" stop-color="#8A4F10" stop-opacity="0"/></radialGradient>
+<radialGradient id="co" cx=".06" cy=".22" r=".5"><stop offset="0%" stop-color="#3F4BD8" stop-opacity=".055"/><stop offset="100%" stop-color="#3F4BD8" stop-opacity="0"/></radialGradient>
+<linearGradient id="pr" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#3F4BD8" stop-opacity=".04"/><stop offset="26%" stop-color="#3F4BD8" stop-opacity=".62"/><stop offset="52%" stop-color="#076E84" stop-opacity=".42"/><stop offset="80%" stop-color="#8A4F10" stop-opacity=".62"/><stop offset="100%" stop-color="#8A4F10" stop-opacity=".04"/></linearGradient>
+<linearGradient id="lg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FDFCFA" stop-opacity=".94"/><stop offset="100%" stop-color="#F6F4F0" stop-opacity=".88"/></linearGradient>
+<linearGradient id="cg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFF"/><stop offset="100%" stop-color="#FAF9F6"/></linearGradient>
+<linearGradient id="sm" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#4956E8"/><stop offset="50%" stop-color="#3F4BD8"/><stop offset="100%" stop-color="#076E84"/></linearGradient>
+<linearGradient id="ss" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#D48F32"/><stop offset="100%" stop-color="#8A4F10"/></linearGradient>
+<linearGradient id="or" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#3F4BD8" stop-opacity=".55"/><stop offset="50%" stop-color="#076E84" stop-opacity=".24"/><stop offset="100%" stop-color="#8A4F10" stop-opacity=".55"/></linearGradient>
+<marker id="ar" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1.5 1.8L8.5 5 1.5 8.2 3 5z" fill="#4D525E" fill-opacity=".72"/></marker>
+<marker id="ag" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1.5 1.8L8.5 5 1.5 8.2 3 5z" fill="#8A4F10"/></marker>
+<marker id="ao" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1.5 1.8L8.5 5 1.5 8.2 3 5z" fill="#0C6E36"/></marker>
+</defs>
+<g clip-path="url(#cl)">
+<rect width="1200" height="784" fill="url(#bg)"/>
+<rect width="1200" height="784" fill="url(#lp)"/>
+<rect width="1200" height="784" fill="url(#co)"/>
+<path d="M120 84v664M240 84v664M360 84v664M480 84v664M600 84v664M720 84v664M840 84v664M960 84v664M1080 84v664M36 160h1128M36 280h1128M36 400h1128M36 520h1128M36 640h1128" fill="none" stroke="#14161C" stroke-opacity=".042" stroke-width=".8"/>
+<rect y=".75" width="1200" height="1.5" fill="url(#pr)"/>
+<path d="M16 26V16h10M1174 16h10v10M16 758v10h10M1174 768h10v-10" fill="none" stroke="#14161C" stroke-opacity=".18" stroke-width="1"/>
+<g transform="translate(36 22)">
+<rect width="46" height="46" rx="12" fill="url(#cg)" stroke="url(#or)" stroke-width="1.2"/>
+<g transform="translate(6.5 6.5) scale(.0645)"><g transform="translate(.8 32.9)"><path d="m246.3 328.1-17.8 41.2c-6.4 14.8-26.9 14.8-33.3 0l-17.8-41.2c-14.9-34.2-41.8-61.4-75.3-76.3l-48.8-21.6c-14.7-6.5-14.7-27.9 0-34.4l47.2-21c34.4-15.3 61.7-43.5 76.4-78.8l18-43.7c6.3-15.2 27.3-15.2 33.6 0l18 43.7c14.7 35.3 42 63.6 76.4 78.8l47.2 21c14.7 6.5 14.7 27.9 0 34.4l-48.8 21.6c-33.5 14.8-60.4 42.1-75.3 76.2z" fill="url(#sm)" transform="translate(0 35)"/><path d="m402.2 449.3-5.3 12.2c-3.5 7.9-14.4 7.9-17.9 0l-5.3-12.2c-8.4-19.3-23.6-34.6-42.4-43l-15.4-6.9c-7.9-3.5-7.9-14.9 0-18.4l14.5-6.5c19.4-8.6 34.8-24.5 43.1-44.5l5.4-13.1c3.4-8.1 14.6-8.1 18 0l5.4 13.1c8.3 19.9 23.7 35.8 43.1 44.5l14.5 6.5c7.9 3.5 7.9 14.9 0 18.4l-15.4 6.9c-19 8.3-34.1 23.7-42.5 43z" fill="url(#ss)" transform="matrix(.95 0 0 .95 22 -278)"/></g></g>
+</g>
+<text class="s" x="96" y="44" font-size="22" font-weight="700" letter-spacing="-.45" fill="#15171C">AstrBot-Iris System Architecture</text>
+<text class="s" x="96" y="65" font-size="12" fill="#484D59">Five-layer design · Memory provenance · Isolated user data · Automated prebuilt release</text>
+<g transform="translate(888 30)">
+<rect width="276" height="28" rx="14" fill="url(#cg)" stroke="#14161C" stroke-opacity=".18" stroke-width="1"/>
+<circle class="ro" cx="15" cy="14" r="6.7"/><circle class="fo" cx="15" cy="14" r="3.2"/>
+<text class="m" x="28" y="17.8" font-size="9.4" font-weight="600" letter-spacing=".4" fill="#484D59">CORE v4.29.4  ·  PYTHON ≥3.12  ·  AGPL-3.0</text>
+</g>
+<line x1="36" y1="84" x2="1164" y2="84" stroke="url(#pr)" stroke-width="1"/>
+<rect class="ly" x="36" y="98" width="1128" height="116" rx="14"/><path class="vn si" d="M44 110h-4v4M40 198v4h4M1152 110h4v4M40 116v80M38 156h4"/><circle class="fi" cx="40" cy="116" r="1.4"/><circle class="fi" cx="40" cy="196" r="1.4"/><use class="fi" href="#st" x="55" y="126"/><text class="m ln fi" x="63" y="130">01</text><text class="s lt" x="52" y="150">UI &amp; Entry</text><text class="m lu" x="52" y="167">FRONTEND &amp; CHANNELS</text><rect class="ly" x="36" y="238" width="1128" height="126" rx="14"/><path class="vn sc" d="M44 250h-4v4M40 348v4h4M1152 250h4v4M40 256v90M38 301h4"/><circle class="fc" cx="40" cy="256" r="1.4"/><circle class="fc" cx="40" cy="346" r="1.4"/><use class="fc" href="#st" x="55" y="266"/><text class="m ln fc" x="63" y="270">02</text><text class="s lt" x="52" y="290">Iris Core</text><text class="m lu" x="52" y="307">CUSTOMIZED CORE</text><rect class="ly" x="36" y="392" width="1128" height="112" rx="14"/><path class="vn sv" d="M44 404h-4v4M40 488v4h4M1152 404h4v4M40 410v76M38 448h4"/><circle class="fv" cx="40" cy="410" r="1.4"/><circle class="fv" cx="40" cy="486" r="1.4"/><use class="fv" href="#st" x="55" y="420"/><text class="m ln fv" x="63" y="424">03</text><text class="s lt" x="52" y="444">Plugins</text><text class="m lu" x="52" y="461">BUNDLED ECOSYSTEM</text><rect class="lsf" x="36" y="520" width="1128" height="98" rx="14"/><line x1="56" y1="520.9" x2="1144" y2="520.9" stroke="#0C6E36" stroke-opacity=".34" stroke-width="1"/><path class="vn so" d="M44 532h-4v4M40 602v4h4M1152 532h4v4M40 538v62M38 569h4"/><circle class="fo" cx="40" cy="538" r="1.4"/><circle class="fo" cx="40" cy="600" r="1.4"/><use class="fo" href="#st" x="55" y="548"/><text class="m ln fo" x="63" y="552">04</text><text class="s lt" x="52" y="572">Data Zone</text><text class="m lu" x="52" y="589">ISOLATED &amp; SAFE</text><rect class="ly" x="36" y="646" width="1128" height="96" rx="14"/><path class="vn sg" d="M44 658h-4v4M40 726v4h4M1152 658h4v4M40 664v60M38 694h4"/><circle class="fg" cx="40" cy="664" r="1.4"/><circle class="fg" cx="40" cy="724" r="1.4"/><use class="fg" href="#st" x="55" y="674"/><text class="m ln fg" x="63" y="678">05</text><text class="s lt" x="52" y="698">CI / Release</text><text class="m lu" x="52" y="715">UPDATE PIPELINE</text>
+<path d="M156 114v84M156 254v94M156 408v80M156 536v66M156 662v64" fill="none" stroke="#14161C" stroke-opacity=".08" stroke-width="1"/>
+<path d="M180 200.8h290M508 200.8h290M836 200.8h290M180 350.8h211M425 350.8h211M670 350.8h211M915 350.8h211M180 490.8h260M472 490.8h270M774 490.8h236M1042 490.8h84M180 606.8h211M425 606.8h211M670 606.8h211M915 606.8h211M180 728.8h204M427 728.8h204M674 728.8h204M921 728.8h204" fill="none" stroke="#14161C" stroke-opacity=".085" stroke-width="1.2"/>
+<rect class="cd" x="170" y="112" width="310" height="88" rx="10"/><circle class="ri" cx="186" cy="128" r="6.3"/><circle class="fi" cx="186" cy="128" r="3"/><text class="s ct" x="197" y="132.5" font-size="13">Dashboard Iris Theme</text><rect class="wl" x="182" y="140" width="286" height="19" rx="5"/><rect class="fi" x="183" y="144" width="2" height="11" rx="1" opacity=".72"/><text class="m fi" x="191" y="152.8" font-size="9.3">dashboard/  →  iris.css</text><text class="s d" x="183" y="175">Titanium Daylight &amp; Obsidian Dark</text><text class="s d" x="183" y="191.5">Tokens synced from design/tokens.json</text><rect class="cd" x="498" y="112" width="310" height="88" rx="10"/><circle class="rc" cx="514" cy="128" r="6.3"/><circle class="fc" cx="514" cy="128" r="3"/><text class="s ct" x="525" y="132.5" font-size="13">Companion UI Console</text><rect class="wl" x="510" y="140" width="286" height="19" rx="5"/><rect class="fc" x="511" y="144" width="2" height="11" rx="1" opacity=".72"/><text class="m fc" x="519" y="152.8" font-size="9.3">companion-ui/  (Vue 3)</text><text class="s d" x="511" y="175">Shared Desk · Subconscious MRI</text><text class="s d" x="511" y="191.5">Model Routing · Astrolabe · Diaries</text><rect class="cd" x="826" y="112" width="310" height="88" rx="10"/><circle class="ri" cx="842" cy="128" r="6.3"/><circle class="fi" cx="842" cy="128" r="3"/><text class="s ct" x="853" y="132.5" font-size="13">Multi-Platform Adapters</text><rect class="wl" x="838" y="140" width="286" height="19" rx="5"/><rect class="fi" x="839" y="144" width="2" height="11" rx="1" opacity=".72"/><text class="m fi" x="847" y="152.8" font-size="9.3">astrbot/core/platform/</text><text class="s d" x="839" y="175">QQ (aiocqhttp / Official) · Telegram</text><text class="s d" x="839" y="191.5">Discord · Lark · DingTalk · WebChat</text>
+<use class="fa0" href="#st" x="325" y="214"/><line class="fa" x1="325" y1="217" x2="325" y2="233"/><use class="fa0" href="#st" x="653" y="214"/><line class="fa" x1="653" y1="217" x2="653" y2="233"/><use class="fa0" href="#st" x="1085" y="214"/><line class="fa" x1="1085" y1="217" x2="1085" y2="233"/>
+<rect class="fp si" x="413" y="217.5" width="152" height="17" rx="8.5"/><circle class="fi" cx="423" cy="226" r="2"/><text class="m fl fi" x="493" y="229.3">HTTP / WebSocket API</text>
+<rect class="fp sc" x="774" y="217.5" width="188" height="17" rx="8.5"/><circle class="fc" cx="784" cy="226" r="2"/><text class="m fl fc" x="872" y="229.3">Unified Message Event Bus</text>
+<rect class="cd" x="170" y="252" width="231" height="98" rx="10"/><circle class="ri" cx="186" cy="268" r="6.3"/><circle class="fi" cx="186" cy="268" r="3"/><text class="s ct" x="197" y="272.5" font-size="11.9">Memory &amp; Provenance</text><rect class="wl" x="182" y="280" width="207" height="19" rx="5"/><rect class="fi" x="183" y="284" width="2" height="11" rx="1" opacity=".72"/><text class="m fi" x="191" y="292.8" font-size="8.5">authority.py · evidence.py</text><text class="s d" x="183" y="315">desk_lineage.py source tracking</text><text class="s d" x="183" y="331.5">Core memory &amp; hybrid recall</text><rect class="cd" x="415" y="252" width="231" height="98" rx="10"/><circle class="rc" cx="431" cy="268" r="6.3"/><circle class="fc" cx="431" cy="268" r="3"/><text class="s ct" x="442" y="272.5" font-size="11.9">Context Compaction</text><rect class="wl" x="427" y="280" width="207" height="19" rx="5"/><rect class="fc" x="428" y="284" width="2" height="11" rx="1" opacity=".72"/><text class="m fc" x="436" y="292.8" font-size="8.5">consolidation.py · retained_*</text><text class="s d" x="428" y="315">Lossless scoped snapshot index</text><text class="s d" x="428" y="331.5">vector_index.py · C/C++ kernels</text><rect class="cd" x="660" y="252" width="231" height="98" rx="10"/><circle class="rg" cx="676" cy="268" r="6.3"/><circle class="fg" cx="676" cy="268" r="3"/><text class="s ct" x="687" y="272.5" font-size="11.9">Affect &amp; Proactive Life</text><rect class="wl" x="672" y="280" width="207" height="19" rx="5"/><rect class="fg" x="673" y="284" width="2" height="11" rx="1" opacity=".72"/><text class="m fg" x="681" y="292.8" font-size="8.5">affect.py · life.py · diary.py</text><text class="s d" x="673" y="315">proactive_schedule.py wake loop</text><text class="s d" x="673" y="331.5">Diaries, reflections &amp; astrolabe</text><rect class="cd" x="905" y="252" width="231" height="98" rx="10"/><circle class="ro" cx="921" cy="268" r="6.3"/><circle class="fo" cx="921" cy="268" r="3"/><text class="s ct" x="932" y="272.5" font-size="11.9">Model Routing &amp; 429</text><rect class="wl" x="917" y="280" width="207" height="19" rx="5"/><rect class="fo" x="918" y="284" width="2" height="11" rx="1" opacity=".72"/><text class="m fo" x="926" y="292.8" font-size="8.5">model_routes.py · participation</text><text class="s d" x="918" y="315">Per-task model slot assignments</text><text class="s d" x="918" y="331.5">429 cooldown &amp; fallback routing</text>
+<use class="fa0" href="#st" x="311" y="364"/><line class="fa" x1="311" y1="367" x2="311" y2="387"/><use class="fa0" href="#st" x="883" y="364"/><line class="fa" x1="883" y1="367" x2="883" y2="387"/>
+<rect class="fp sv" x="464" y="369.5" width="266" height="17" rx="8.5"/><circle class="fv" cx="474" cy="378" r="2"/><text class="m fl fv" x="601" y="381.3">Plugin Lifecycle &amp; companion_hooks.py</text>
+<rect class="cd" x="170" y="406" width="280" height="84" rx="10"/><circle class="rv" cx="185" cy="422.5" r="5.9"/><circle class="fv" cx="185" cy="422.5" r="2.8"/><text class="s ct" x="195" y="426.5" font-size="10.8">astrbot_plugin_cat_companion</text><rect class="pv" x="378" y="414.5" width="62" height="17" rx="8.5"/><text class="m bp fv" x="409" y="425.9" letter-spacing=".4">BUILT-IN</text><rect class="wl" x="182" y="434" width="256" height="19" rx="5"/><rect class="fv" x="183" y="438" width="2" height="11" rx="1" opacity=".72"/><text class="m fv" x="191" y="446.8" font-size="8.6">Custom · Prebuilt views</text><text class="s d" x="183" y="469">Companion state · Shared Desk · MRI</text><text class="s d" x="183" y="485.5">desk_mri_api.py · desk_capsules.py</text><rect class="cd" x="462" y="406" width="290" height="84" rx="10"/><circle class="rc" cx="477" cy="422.5" r="5.9"/><circle class="fc" cx="477" cy="422.5" r="2.8"/><text class="s ct" x="487" y="426.5" font-size="9.8">astrbot_plugin_qq_profile_fetcher</text><rect class="pc" x="680" y="414.5" width="62" height="17" rx="8.5"/><text class="m bp fc" x="711" y="425.9" letter-spacing=".4">BUILT-IN</text><rect class="wl" x="474" y="434" width="266" height="19" rx="5"/><rect class="fc" x="475" y="438" width="2" height="11" rx="1" opacity=".72"/><text class="m fc" x="483" y="446.8" font-size="8.6">Custom · Helper plugin</text><text class="s d" x="475" y="469">QQ profile &amp; card data helper</text><text class="s d" x="475" y="485.5">Lightweight &amp; decoupled module</text><rect class="cd" x="764" y="406" width="256" height="84" rx="10"/><circle class="ri" cx="779" cy="422.5" r="5.9"/><circle class="fi" cx="779" cy="422.5" r="2.8"/><text class="s ct" x="789" y="426.5" font-size="10.4">astrbot_plugin_angel_eye</text><rect class="pi" x="946" y="414.5" width="64" height="17" rx="8.5"/><text class="m bp fi" x="978" y="425.9" letter-spacing=".4">UPSTREAM</text><rect class="wl" x="776" y="434" width="232" height="19" rx="5"/><rect class="fi" x="777" y="438" width="2" height="11" rx="1" opacity=".72"/><text class="m fi" x="785" y="446.8" font-size="8.6">Upstream · AGPL-3.0</text><text class="s d" x="777" y="469">Preserves original license &amp; credits</text><text class="s d" x="777" y="485.5" font-size="9.8">kawayiYokami/astrbot_plugin_angel_eye</text><rect class="co" x="1032" y="406" width="104" height="84" rx="10"/><circle class="ru" cx="1047" cy="422.5" r="5.9"/><circle class="fu" cx="1047" cy="422.5" r="2.8"/><text class="s ct" x="1057" y="426.5" font-size="10.6">Optional</text><rect class="wl" x="1044" y="434" width="80" height="19" rx="5"/><rect class="fu" x="1045" y="438" width="2" height="11" rx="1" opacity=".72"/><text class="m fu" x="1053" y="446.8" font-size="8.2">Self-install</text><text class="s d" x="1045" y="469">Market</text><text class="s d" x="1045" y="485.5">listen_music</text>
+<use class="fo" href="#st" x="285" y="504"/><line class="fo2" x1="285" y1="507" x2="285" y2="517"/><use class="fo" href="#st" x="530" y="504"/><line class="fo2" x1="530" y1="507" x2="530" y2="517"/><use class="fo" href="#st" x="775" y="504"/><line class="fo2" x1="775" y1="507" x2="775" y2="517"/>
+<g transform="translate(856 525)">
+<rect class="po" width="280" height="18" rx="9"/>
+<path d="M13 4.5l5 1.8v3.5c0 2.8-2.2 4.5-5 5.3-2.8-.8-5-2.5-5-5.3V6.3z" fill="#0C6E36" fill-opacity=".28" stroke="#0C6E36" stroke-width="1"/>
+<text class="s fo" x="24" y="12.2" font-size="9.2" font-weight="600">Protected: first 3 items never overwritten</text>
+</g>
+<rect class="cdo" x="170" y="544" width="231" height="62" rx="10"/><circle class="ro" cx="186" cy="563" r="6.7"/><circle class="fo" cx="186" cy="563" r="3.2"/><text class="m ct" x="196" y="566.8" font-size="10.2">data/cmd_config.json</text><text class="s d" x="184" y="589">API keys &amp; instance config</text><rect class="po" x="347" y="576.5" width="44" height="17" rx="8.5"/><text class="m bp fo" x="369" y="587.9" letter-spacing=".4">SAFE</text><rect class="cdo" x="415" y="544" width="231" height="62" rx="10"/><circle class="ro" cx="431" cy="563" r="6.7"/><circle class="fo" cx="431" cy="563" r="3.2"/><text class="m ct" x="441" y="566.8" font-size="10.2">data/data_v4.db</text><text class="s d" x="429" y="589">Chats, memory &amp; vectors</text><rect class="po" x="592" y="576.5" width="44" height="17" rx="8.5"/><text class="m bp fo" x="614" y="587.9" letter-spacing=".4">SAFE</text><rect class="cdo" x="660" y="544" width="231" height="62" rx="10"/><circle class="ro" cx="676" cy="563" r="6.7"/><circle class="fo" cx="676" cy="563" r="3.2"/><text class="m ct" x="686" y="566.8" font-size="10.2">data/companion_soul/</text><text class="s d" x="674" y="589">Persona soul &amp; long state</text><rect class="po" x="837" y="576.5" width="44" height="17" rx="8.5"/><text class="m bp fo" x="859" y="587.9" letter-spacing=".4">SAFE</text><rect class="cdg2" x="905" y="544" width="231" height="62" rx="10"/><circle class="rg" cx="921" cy="563" r="6.7"/><circle class="fg" cx="921" cy="563" r="3.2"/><text class="m ct" x="931" y="566.8" font-size="10.2">data/dist/</text><text class="s d" x="919" y="589">Prebuilt WebUI dir</text><rect class="pg" x="1052" y="576.5" width="74" height="17" rx="8.5"/><text class="m bp fg" x="1089" y="587.9" letter-spacing=".4">ATOMIC SYNC</text>
+<use class="fg" href="#st" x="1021" y="660"/><path d="M1021 656.5V611" fill="none" stroke="#8A4F10" stroke-width="1.65" stroke-dasharray="3.5 2.5" marker-end="url(#ag)"/>
+<rect class="fp sg" x="1048" y="624.5" width="80" height="17" rx="8.5"/><circle class="fg" cx="1058" cy="633" r="2"/><text class="m fl fg" x="1092" y="636.3">dist only</text>
+<rect class="cdg" x="170" y="660" width="224" height="68" rx="10"/><text class="s lt" x="182" y="683.5" font-size="12.2">main branch</text><rect class="pg" x="320" y="670.5" width="64" height="17" rx="8.5"/><text class="m bp fg" x="352" y="681.9" letter-spacing=".4">Push main</text><text class="m" x="182" y="709" font-size="8.6" fill="#484D59">dashboard/ + companion-ui/ + astrbot/</text><use class="fg" href="#st" x="394" y="694"/><line class="ag" x1="398" y1="694" x2="411" y2="694"/><rect class="cdg" x="417" y="660" width="224" height="68" rx="10"/><text class="s lt" x="429" y="683.5" font-size="12.2">GitHub Actions</text><rect class="pg" x="563" y="670.5" width="68" height="17" rx="8.5"/><text class="m bp fg" x="597" y="681.9" letter-spacing=".4">Auto Build</text><text class="m" x="429" y="709" font-size="8.6" fill="#484D59">pnpm build · build.mjs · zip dist</text><use class="fg" href="#st" x="641" y="694"/><line class="ag" x1="645" y1="694" x2="658" y2="694"/><rect class="cdg" x="664" y="660" width="224" height="68" rx="10"/><text class="s lt" x="676" y="683.5" font-size="12.2">release &amp; latest</text><rect class="pg" x="810" y="670.5" width="68" height="17" rx="8.5"/><text class="m bp fg" x="844" y="681.9" letter-spacing=".4">Distribute</text><text class="m" x="676" y="709" font-size="8.6" fill="#484D59">Prebuilt branch + Rolling Release</text><use class="fg" href="#st" x="888" y="694"/><line class="ag" x1="892" y1="694" x2="905" y2="694"/><rect class="cdg2" x="911" y="660" width="224" height="68" rx="10"/><text class="s lt" x="923" y="683.5" font-size="12.2">update.ps1 / .sh</text><rect class="pg" x="1047" y="670.5" width="78" height="17" rx="8.5"/><text class="m bp fg" x="1086" y="681.9" letter-spacing=".4">1-Click Sync</text><text class="m" x="923" y="709" font-size="8.6" fill="#484D59">git pull --ff-only · swap data/dist</text>
+<path d="M24 2.2h1152M46 23h26M904 30.9h244M56 98.9h1088M56 238.9h1088M56 392.9h1088M56 646.9h1088M182 112.9h286M510 112.9h286M838 112.9h286M182 252.9h207M427 252.9h207M672 252.9h207M917 252.9h207M182 406.9h256M474 406.9h266M776 406.9h232M1044 406.9h80M182 544.9h207M427 544.9h207M672 544.9h207M917 544.9h207M182 660.9h200M429 660.9h200M676 660.9h200M923 660.9h200" fill="none" stroke="#FFF" stroke-opacity=".95" stroke-width=".9"/>
+<line x1="38" y1="762" x2="62" y2="762" stroke="#4D525E" stroke-opacity=".72" stroke-width="1.4" stroke-dasharray="2.5 2" marker-end="url(#ar)"/><text class="s" x="70" y="765.5" font-size="10.4" fill="#555B68">Runtime data &amp; call flow</text>
+<rect x="235" y="756" width="18" height="12" rx="3" class="lsf"/><text class="s" x="261" y="765.5" font-size="10.4" fill="#555B68">Isolated zone (never overwritten)</text>
+<line x1="495" y1="762" x2="519" y2="762" stroke="#8A4F10" stroke-width="1.4" stroke-dasharray="3.5 2.5" marker-end="url(#ag)"/><text class="s" x="527" y="765.5" font-size="10.4" fill="#555B68">CI/CD prebuilt release &amp; sync</text>
+<text class="m" x="1164" y="765.5" text-anchor="end" font-size="9.4" letter-spacing=".4" fill="#555B68">AstrBot-Iris · Titanium &amp; Obsidian Design System</text>
+</g>
+<rect x=".75" y=".75" width="1198.5" height="782.5" rx="18" fill="none" stroke="#14161C" stroke-opacity=".18" stroke-width="1.25"/>
 </svg>
