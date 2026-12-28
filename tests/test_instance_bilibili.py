@@ -14,7 +14,20 @@ from astrbot.core.external_parser.bilibili import BilibiliError, BilibiliProtoco
 from astrbot.core.external_parser.failures import failure_message, media_error_code
 from astrbot.core.external_parser.service import HostParser
 from astrbot.core.source_images import ResourceSizeError
-from data.plugins.astrbot_plugin_listen_music.core import accounts, bilibili
+
+try:
+    from data.plugins.astrbot_plugin_listen_music.core import accounts, bilibili
+
+    _HAS_LISTEN_MUSIC = True
+except ModuleNotFoundError:
+    accounts = None  # type: ignore[assignment]
+    bilibili = None  # type: ignore[assignment]
+    _HAS_LISTEN_MUSIC = False
+
+_REQUIRE_LISTEN_MUSIC = pytest.mark.skipif(
+    not _HAS_LISTEN_MUSIC,
+    reason="requires optional plugin astrbot_plugin_listen_music",
+)
 
 
 @pytest.fixture
@@ -52,6 +65,7 @@ def music_service(context, poll=None):
     )
 
 
+@_REQUIRE_LISTEN_MUSIC
 @pytest.mark.asyncio
 async def test_shared_account_both_directions_logout_and_reload(
     instance, tmp_path, monkeypatch
@@ -156,6 +170,7 @@ async def test_shared_account_both_directions_logout_and_reload(
         await parser.close()
 
 
+@_REQUIRE_LISTEN_MUSIC
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["json", "text", "config"])
 async def test_legacy_session_never_returns_after_logout(instance, tmp_path, source):
@@ -180,6 +195,7 @@ async def test_legacy_session_never_returns_after_logout(instance, tmp_path, sou
     assert not (await owner.snapshot("bilibili", "SESSDATA=legacy")).entries
 
 
+@_REQUIRE_LISTEN_MUSIC
 @pytest.mark.asyncio
 async def test_music_qr_cannot_replace_a_more_recent_chat_login(instance):
     owner = cookies.ParserCookies.for_context(instance)
@@ -201,6 +217,7 @@ async def test_music_qr_cannot_replace_a_more_recent_chat_login(instance):
     assert music.cookies() == {"SESSDATA": "new"}
 
 
+@_REQUIRE_LISTEN_MUSIC
 @pytest.mark.asyncio
 async def test_access_change_and_disk_failure_keep_the_previous_account(
     instance, tmp_path, monkeypatch
@@ -227,6 +244,7 @@ async def test_access_change_and_disk_failure_keep_the_previous_account(
     assert not list(tmp_path.rglob("*.tmp"))
 
 
+@_REQUIRE_LISTEN_MUSIC
 @pytest.mark.asyncio
 async def test_corrupt_file_does_not_resurrect_parser_session(instance):
     owner = cookies.ParserCookies.for_context(instance)
@@ -239,6 +257,7 @@ async def test_corrupt_file_does_not_resurrect_parser_session(instance):
     assert status["account"]["state"] == "anonymous"
 
 
+@_REQUIRE_LISTEN_MUSIC
 @pytest.mark.asyncio
 async def test_shared_cookie_scope_omits_cdn_and_refresh_token():
     session = MagicMock()
@@ -450,6 +469,7 @@ async def test_guest_and_account_preview_have_separate_explanations():
     )
 
 
+@_REQUIRE_LISTEN_MUSIC
 @pytest.mark.asyncio
 async def test_windows_replace_race_accepts_only_identical_complete_payload(
     instance, monkeypatch

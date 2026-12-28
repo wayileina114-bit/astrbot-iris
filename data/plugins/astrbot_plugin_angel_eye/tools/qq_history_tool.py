@@ -179,18 +179,22 @@ class QQHistorySearchTool(FunctionTool):
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
-            result = await self.history_service.get_messages(
-                bot=bot,
-                group_id=group_id,
-                hours=hours,
-                count=count,
-                filter_user_ids=merged_user_ids,
-                keywords=merged_keywords,
-                start_time=parsed_start,
-                end_time=parsed_end,
-                limit=limit,
-                slice_expr=slice,
-            )
+            try:
+                result = await self.history_service.get_messages(
+                    bot=bot,
+                    group_id=group_id,
+                    hours=hours,
+                    count=count,
+                    filter_user_ids=merged_user_ids,
+                    keywords=merged_keywords,
+                    start_time=parsed_start,
+                    end_time=parsed_end,
+                    limit=limit,
+                    slice_expr=slice,
+                )
+            except ValueError as exc:
+                logger.warning("AngelEye[QQHistorySearchTool]: 查询参数校验失败: %s", exc)
+                return "查询聊天记录失败，请检查时间范围、切片格式等查询条件。"
         except ClientError:
             # 网络重试到上限仍失败：整体失败，不给半份结果。
             return "网络通讯不佳，请稍后再试。"
