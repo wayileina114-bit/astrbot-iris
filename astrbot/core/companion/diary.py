@@ -291,43 +291,34 @@ def _parse_desk_hub_state(raw: str, persona_id: str):
     return revoked, validated, True
 
 
-def _life_fact_source_ref(
-    event_store, persona_id: str, event_id: str
-) -> str | bool | None:
-    """Resolve a life_facts row's source_ref in VitalityEventStore.
-
-    Returns:
-        The row's source_ref string (possibly empty) when present, False when
-        confirmed missing or unreadable, or None when the store/table is absent.
-    """
+def _life_fact_source_refs(event_store, persona_id, event_ids):
+    """Read original bindings as a batch, preserving absent vs invalid records."""
     db_path = getattr(event_store, "db_path", None)
-    if db_path is None or not persona_id or not event_id:
-        return None
-    path = Path(db_path)
-    if not path.is_file():
-        return None
+    if db_path is None or not persona_id or not Path(db_path).is_file():
+        return dict.fromkeys(event_ids)
     try:
-        with closing(
-            sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-        ) as conn:
-            conn.execute("PRAGMA busy_timeout = 5000")
-            row = conn.execute(
-                "SELECT kind, source_ref FROM life_facts WHERE persona_id=? AND event_id=? LIMIT 1",
-                (persona_id, event_id),
-            ).fetchone()
-            if row is None:
-                return False
-            row_kind, source_ref = row
-            prefix = event_id.partition(":")[0]
-            if prefix and row_kind != prefix:
-                return False
-            return str(source_ref or "").strip()
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            result = dict.fromkeys(event_ids, False)
+            conn.execute("BEGIN")
+            for start in range(0, len(event_ids), 400):
+                batch = event_ids[start : start + 400]
+                slots = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    "SELECT event_id, kind, source_ref FROM life_facts "
+                    f"WHERE persona_id=? AND event_id IN ({slots})",
+                    (persona_id, *batch),
+                )
+                for fid, kind, ref in rows:
+                    if kind == fid.partition(":")[0]:
+                        result[fid] = str(ref or "").strip()
+            return result
     except sqlite3.OperationalError as exc:
         if "no such table: life_facts" in str(exc):
-            return None
-        return False
+            return dict.fromkeys(event_ids)
+        return dict.fromkeys(event_ids, False)
     except (OSError, sqlite3.Error):
-        return False
+        return dict.fromkeys(event_ids, False)
 
 
 async def _external_refs_valid(session, scope: str, raw_refs) -> bool:
@@ -362,6 +353,31 @@ async def _external_refs_valid(session, scope: str, raw_refs) -> bool:
             if ext is None or not ext.allowed or (rev and ext.revision != rev):
                 return False
     return True
+
+
+def _validation_rows(session, category):
+    """Use only the source manager's pinned, read-only transaction."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from astrbot.core.source_manager import SourceManager
+
+    if (
+        not isinstance(session, AsyncSession)
+        or "source_validation_read_snapshot" not in session.info
+    ):
+        return None
+    return SourceManager.source_validation_rows(session, category)
+
+
+def _projection_revision(session, row):
+    """Return raw decoded fields. Callers still validate every visibility rule."""
+    cache = _validation_rows(session, "derived_memory_decoded")
+    if cache is None:
+        return json.loads(row.payload), json.loads(row.source_refs)
+    key = row.domain, row.kind, row.entry_id, row.revision
+    if key not in cache:
+        cache[key] = json.loads(row.payload), json.loads(row.source_refs)
+    return cache[key]
 
 
 async def _prime_projection_sources(session, domain, scope, identities):
@@ -407,7 +423,10 @@ async def _prime_projection_sources(session, domain, scope, identities):
                 continue
             pinned.append(record)
             try:
-                refs = json.loads(record.source_refs)
+                if _validation_rows(session, "derived_memory_decoded") is None:
+                    refs = json.loads(record.source_refs)
+                else:
+                    _, refs = _projection_revision(session, record)
             except (TypeError, ValueError):
                 continue
             if isinstance(refs, list):
@@ -416,6 +435,9 @@ async def _prime_projection_sources(session, domain, scope, identities):
                     for ref in refs
                     if isinstance(ref, dict) and isinstance(ref.get("message_id"), str)
                 )
+    shared = _validation_rows(session, "native")
+    if shared:
+        native = {sid for sid in native if (scope, sid) not in shared}
     ids = sorted(native | set(identities))
     for start in range(0, len(ids), 400):
         pinned.extend(
@@ -444,11 +466,60 @@ class DiaryRead:
         self.dream_seconds = 0.0
         self.lookup_finished = None
 
+    async def prime_diary_dreams(self, session, domain, persona_id, records, store):
+        """Batch the first ancestry frontier only. Never infer a valid parent."""
+        ids = set()
+        for head, _, payload, _ in records:
+            if head.domain != domain or payload.get("sensitivity") == "restricted":
+                continue
+            facts = payload.get("vitality_fact_ids")
+            if isinstance(facts, list) and all(isinstance(x, str) and x for x in facts):
+                ids.update(x[6:] for x in facts if x.startswith("dream:") and x[6:])
+        if len(ids) < 2:
+            return
+        # Legacy stores only provide an unfiltered latest-page listing.
+        # Preserve the per-diary lookup in that case.
+        import inspect
+
+        try:
+            targeted = (
+                "dream_ids" in inspect.signature(store.list_dream_cards).parameters
+            )
+        except (AttributeError, TypeError, ValueError):
+            return
+        if not targeted:
+            return
+        scope = _domain_scope(domain)
+        if not scope:
+            return
+        dreams = await self.load_dreams(domain, persona_id, ids, store)
+        await self.prime(
+            session,
+            domain,
+            scope,
+            [
+                sid
+                for key in ids
+                if isinstance(
+                    (links := dreams.get(key, {}).get("source_memory_ids")), list
+                )
+                for sid in links
+                if isinstance(sid, str) and not sid.startswith("desk_note:")
+            ],
+        )
+
     async def load_dreams(self, domain, persona_id, ids, store):
         import inspect
 
-        cache = self.dreams.setdefault((domain, id(store)), {})
-        missing = sorted(set(ids).difference(cache))
+        cache = self.dreams.setdefault((domain, persona_id, id(store)), {})
+        # A prefetched card must still be live when its first consumer runs.
+        requested = set(ids)
+        now = time.time()
+        for key in requested.intersection(cache):
+            expiry = cache[key].get("expires_at")
+            if isinstance(expiry, (int, float)) and expiry <= now:
+                del cache[key]
+        missing = sorted(requested.difference(cache))
         if not missing:
             return cache
         started = time.perf_counter()
@@ -495,7 +566,7 @@ class DiaryRead:
             (scope, row.source_id) for row in pinned if isinstance(row, SourceHead)
         )
 
-    async def prime_refs(self, session, scope, refs):
+    async def prime_refs(self, session, scope, refs, *, shared=None):
         from sqlalchemy.ext.asyncio import AsyncSession
 
         if not isinstance(session, AsyncSession) or not scope:
@@ -507,6 +578,7 @@ class DiaryRead:
                 if isinstance(r, dict)
                 and isinstance(r.get("message_id"), str)
                 and (scope, r["message_id"]) not in self.native
+                and (not shared or (scope, r["message_id"]) not in shared)
             }
         )
         for start in range(0, len(ids), 400):
@@ -606,8 +678,7 @@ async def _dream_sources_valid(
             if rev_row is None:
                 return False
             try:
-                mem_payload = json.loads(rev_row.payload)
-                mem_refs = json.loads(rev_row.source_refs)
+                mem_payload, mem_refs = _projection_revision(session, rev_row)
             except (TypeError, ValueError):
                 return False
             if (
@@ -2371,6 +2442,27 @@ async def _sources_valid(
                 [fid[6:] for fid in fact_ids if fid.startswith("dream:")],
                 resolved_soul,
             )
+        if needs_desk and resolved_events is not None and persona_id:
+            events_db = getattr(resolved_events, "db_path", None)
+            events_key = (
+                str(Path(events_db).resolve())
+                if events_db is not None
+                else id(resolved_events)
+            )
+            missing = sorted(
+                {
+                    key
+                    for key in fact_ids
+                    if key.startswith(desk_prefixes)
+                    and (events_key, persona_id, key) not in read.life_facts
+                }
+            )
+            if missing:
+                facts = await asyncio.to_thread(
+                    _life_fact_source_refs, resolved_events, persona_id, missing
+                )
+                for key in missing:
+                    read.life_facts[events_key, persona_id, key] = facts[key]
         for fid in fact_ids:
             if fid.startswith(desk_prefixes):
                 suffix = fid.partition(":")[2]
@@ -2378,20 +2470,7 @@ async def _sources_valid(
                     return False
                 note_id = suffix
                 if resolved_events is not None and persona_id:
-                    events_db = getattr(resolved_events, "db_path", None)
-                    events_key = (
-                        str(Path(events_db).resolve())
-                        if events_db is not None
-                        else id(resolved_events)
-                    )
-                    fact_key = (events_key, persona_id, fid)
-                    if fact_key in read.life_facts:
-                        fact_ref = read.life_facts[fact_key]
-                    else:
-                        fact_ref = await asyncio.to_thread(
-                            _life_fact_source_ref, resolved_events, persona_id, fid
-                        )
-                        read.life_facts[fact_key] = fact_ref
+                    fact_ref = read.life_facts[events_key, persona_id, fid]
                     if fact_ref is False:
                         return False
                     if isinstance(fact_ref, str) and fact_ref:
@@ -2461,7 +2540,8 @@ async def _sources_valid(
         ):
             return False
         return await _validate_vitality_bindings()
-    await read.prime_refs(session, scope, refs)
+    shared = _validation_rows(session, "native")
+    await read.prime_refs(session, scope, refs, shared=shared)
     for ref in refs:
         if (
             not isinstance(ref, dict)
@@ -2469,7 +2549,12 @@ async def _sources_valid(
             or "revision" not in ref
         ):
             return False
-        source = await session.get(SourceHead, (scope, ref["message_id"]))
+        key = scope, ref["message_id"]
+        if shared and key in shared:
+            raw = shared[key]
+            source = raw[0] if raw else None
+        else:
+            source = await session.get(SourceHead, key)
         if (
             source is None
             or not source.allowed

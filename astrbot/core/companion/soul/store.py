@@ -18,6 +18,7 @@ from time import perf_counter as _perf_counter
 from typing import TypeVar
 
 from astrbot.core.companion.desk_io import desk_read
+from astrbot.core.companion.projection_timing import current_timing
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 T = TypeVar("T")
@@ -345,6 +346,9 @@ class SoulStateStore:
             return result
         finally:
             sample["worker"] = (_perf_counter() - started) * 1000
+            if op == "read" and (timing := current_timing()):
+                timing.values["soul_queue_ms"] += sample["queue"]
+                timing.values["soul_worker_ms"] += sample["worker"]
             reason = sample.pop("fallback", None)
             with self._io_lock:
                 counters = self._io_counters[op]
@@ -494,6 +498,7 @@ class SoulStateStore:
 
     async def read_owner_desk_snapshot(
         self, persona_id: str, *, inbox_limit: int, read_ritual_limits: Callable,
+        observatory: bool = False,
     ) -> dict:
         """Project one authorized desk request on one snapshot, without retaining rows.
 
@@ -516,8 +521,12 @@ class SoulStateStore:
                     _ARC_ROWS.format(allowed="'public_life','owner_private'"),
                     (persona_id, now), None,
                 ),
-                "dreams": rows(_DREAM_ROWS + _DREAM_ORDER, (persona_id, now, 3)),
-                "genes": rows(
+                "dreams": []
+                if observatory
+                else rows(_DREAM_ROWS + _DREAM_ORDER, (persona_id, now, 3)),
+                "genes": []
+                if observatory
+                else rows(
                     _GENE_ROWS + " AND suppressed=0 ORDER BY weight DESC, tag LIMIT 24",
                     (persona_id,), "public_life",
                 ),

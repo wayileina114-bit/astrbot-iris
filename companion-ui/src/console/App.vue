@@ -315,23 +315,101 @@ function parseHash() {
 // A single navigation owns its reads. Preload during the outgoing animation,
 // then hand each promise to the entering view exactly once.
 let generation = 0;
+let writes = 0;
+let launcherHidden = false;
+let sleepTimer: number | undefined;
+const pageHidden = ref(document.hidden);
+const sleeping = ref(document.hidden);
 const scopeGeneration = ref(0);
-let stopRevocations: (() => void) | undefined;
+let revocations: ReturnType<typeof watchDeskRevocations> | undefined;
+const awaitingScope = ref(false);
 function startRevocations() {
-  stopRevocations?.();
+  revocations?.stop();
   if (!bridge.value || !bridgeReady.value || isDisposed) return;
-  stopRevocations = watchDeskRevocations(bridge.value, () => {
+  revocations = watchDeskRevocations(bridge.value, () => {
     document.dispatchEvent(new CustomEvent('iris:source-revoked', {
       detail: { reason: 'desk_scope_withdrawn' },
     }));
-  });
+  }, hidden => {
+    if (launcherHidden === hidden) return;
+    launcherHidden = hidden;
+    syncVisibility();
+    if (!pageHidden.value && awaitingScope.value) void revocations?.verifyWake();
+  }, finishWake);
 }
 const invalidations = ['iris:auth-changed', 'iris:session-reset', 'iris:source-revoked'];
-function invalidateScope(event: Event) {
+function clearPage() {
   generation += 1;
   dialUpdating.value = false;
   dialStale.value = false;
   lastMood = -Infinity;
+  deskPreviews.clear();
+  snapshots.clear();
+  entering.clear();
+  refreshing.value = false;
+  statusData.value = null;
+  deskData.value = null;
+  lifeSnippet.value = null;
+  toast.value = null;
+  paletteOpen.value = false;
+}
+
+// Keep only the latest anonymous local measurements, never page contents.
+let wakeStarted: number | undefined;
+function measureStage(stage: string, started: number) {
+  const name = 'companion.' + stage;
+  try {
+    performance.clearMeasures(name);
+    performance.measure(name, { start: started, end: performance.now() });
+  } catch {
+    // A WebView without User Timing Level 3 must still recover normally.
+  }
+}
+
+function syncVisibility() {
+  pageHidden.value = document.hidden || launcherHidden;
+  if (!bridgeReady.value && initErrorKind.value === 'unauthorized') return;
+  if (pageHidden.value) {
+    wakeStarted = undefined;
+    snapshots.clear();
+    revocations?.cancelWake();
+    awaitingScope.value = true;
+    if (sleepTimer !== undefined || sleeping.value) return;
+    sleepTimer = window.setTimeout(() => {
+      sleepTimer = undefined;
+      // Leave editors and transactions intact. Scoped desk notes live above
+      // the stage and are restored only after a fresh matching desk read.
+      if (isDisposed || !(document.hidden || launcherHidden) || writes ||
+          instrument.value === 'rack' || document.querySelector('[data-keep-mounted]')) return;
+      sleeping.value = true;
+      clearPage();
+      syncSpotlightListener();
+      pushHeaderSlot();
+      bridge.value?.updatePresence?.({ active: false, text: '', tone: 'idle',
+        route: '/plugin-view/astrbot_plugin_cat_companion/companion' });
+    }, 60_000);
+    return;
+  }
+  if (awaitingScope.value) wakeStarted ??= performance.now();
+  window.clearTimeout(sleepTimer);
+  sleepTimer = undefined;
+}
+
+function finishWake() {
+  if (isDisposed || document.hidden || launcherHidden || !bridgeReady.value) return;
+  awaitingScope.value = false;
+  const started = wakeStarted;
+  wakeStarted = undefined;
+  if (started !== undefined) measureStage('wake.verify', started);
+  if (!sleeping.value) return;
+  sleeping.value = false;
+  syncSpotlightListener();
+  void updatePage(false);
+  void nextTick(updateNavIndicator);
+}
+
+function invalidateScope(event: Event) {
+  clearPage();
   scopeGeneration.value += 1;
   const detail = (event as CustomEvent).detail;
   const reason = detail?.reason;
@@ -344,18 +422,15 @@ function invalidateScope(event: Event) {
   } else {
     deskDrafts.clear();
   }
-  deskPreviews.clear();
-  snapshots.clear();
-  entering.clear();
-  refreshing.value = false;
-  statusData.value = null;
-  deskData.value = null;
-  lifeSnippet.value = null;
-  toast.value = null;
-  paletteOpen.value = false;
   if (event.type === 'iris:session-reset' || reason === 'bridge_http_401' || reason === 'http_401') {
-    stopRevocations?.();
+    revocations?.stop();
     bridgeReady.value = false;
+    launcherHidden = false;
+    window.clearTimeout(sleepTimer);
+    sleepTimer = undefined;
+    pageHidden.value = document.hidden;
+    sleeping.value = false;
+    awaitingScope.value = false;
     initError.value = '登录状态已失效';
     initErrorKind.value = 'unauthorized';
     bridge.value?.updatePresence?.({
@@ -369,6 +444,8 @@ function invalidateScope(event: Event) {
   if (event.type === 'iris:auth-changed' && reason === 'context_identity_changed' && initError.value === '登录状态已失效') {
     bridgeReady.value = true;
     initError.value = '';
+    initErrorKind.value = 'error';
+    syncVisibility();
   }
   if (event.type === 'iris:auth-changed') startRevocations();
   if (bridgeReady.value) void updatePage(false);
@@ -401,7 +478,7 @@ function pushHeaderSlot() {
 }
 
 function pushPresence() {
-  if (!bridge.value?.updatePresence || !bridgeReady.value) return;
+  if (sleeping.value || !bridge.value?.updatePresence || !bridgeReady.value) return;
   const live = deskData.value?.presence?.status === 'live';
   const moodLabel = deskData.value?.cat_posture?.label || deskData.value?.cat_posture?.mood_tag || '';
   const activity = lifeSnippet.value?.state?.current_activity || '';
@@ -441,10 +518,15 @@ function navigationBridge(raw: PluginBridge): PluginBridge {
       const first = entering.get(key);
       entering.delete(key);
       if (first) return first as Promise<T>;
-      if (!snapshotPaths.has(path) || params) return raw.apiGet<T>(path, params);
+      // An in-flight read belongs to this bridge only. No completed results
+      // survive, and parameterized summaries can never satisfy a full read.
+      const summary = (path === 'page/desk/state' && params?.projection === 'observatory') ||
+        (path === 'page/life/overview' && params?.limit === 12) ||
+        (path === 'page/status' && (params?.projection === 'summary' || params?.projection === 'health'));
+      if (!summary && (!snapshotPaths.has(path) || params)) return raw.apiGet<T>(path, params);
       const active = snapshots.get(key);
       if (active) return active as Promise<T>;
-      const pending = raw.apiGet<T>(path);
+      const pending = raw.apiGet<T>(path, params);
       snapshots.set(key, pending);
       const release = () => { if (snapshots.get(key) === pending) snapshots.delete(key); };
       void pending.then(release, release);
@@ -455,7 +537,9 @@ function navigationBridge(raw: PluginBridge): PluginBridge {
       snapshots.clear();
       const scope = scopeGeneration.value;
       const start = generation;
-      return raw.apiPost<T>(path, body).then(result => {
+      const pending = raw.apiPost<T>(path, body);
+      writes++;
+      return pending.then(result => {
         // The originating view may already be gone. Deliver only within
         // the original session and only after a confirmed mutation.
         if (!isDisposed && scope === scopeGeneration.value) {
@@ -473,6 +557,7 @@ function navigationBridge(raw: PluginBridge): PluginBridge {
         }
         return result;
       }).finally(() => {
+        writes--;
         if (scope !== scopeGeneration.value) return;
         snapshots.clear();
         for (const read of snapshotPaths) entering.delete(readKey(read));
@@ -496,13 +581,13 @@ const dialUpdating = ref(false);
 const dialStale = ref(false);
 let lastMood = -Infinity;
 async function syncDial() {
-  if (!bridge.value || !bridgeReady.value || instrument.value !== 'home' || document.hidden ||
+  if (!bridge.value || !bridgeReady.value || instrument.value !== 'home' || pageHidden.value ||
       refreshing.value || dialUpdating.value || performance.now() - lastMood < 5000) return;
   const seq = generation;
   dialUpdating.value = true;
   lastMood = performance.now();
   try {
-    const data = await bridge.value.apiGet<DeskState>('page/desk/state');
+    const data = await bridge.value.apiGet<DeskState>('page/desk/state', { projection: 'observatory', origin: 'astrolabe' });
     if (seq !== generation || instrument.value !== 'home') return;
     if (data?.ok) deskData.value = data;
     dialStale.value = !data?.ok;
@@ -514,7 +599,7 @@ async function syncDial() {
 }
 
 async function updatePage(manual: boolean) {
-  if (!bridge.value || !bridgeReady.value) return;
+  if (sleeping.value || !bridge.value || !bridgeReady.value) return;
   const api = bridge.value;
   const seq = ++generation;
   dialUpdating.value = false;
@@ -540,11 +625,20 @@ async function updatePage(manual: boolean) {
   }
   refreshing.value = true;
   const jobs: Promise<void>[] = [];
+  let needsHealth = false;
   if (home) {
-    jobs.push(api.apiGet<DeskState>('page/desk/state').then(data => {
+    const sent = performance.now();
+    jobs.push(api.apiGet<DeskState>('page/desk/state', { projection: 'observatory', origin: 'companion_home' }).then(data => {
       if (generation !== seq) return;
+      measureStage('home.request', sent);
       dialStale.value = !data?.ok;
-      if (data?.ok) { deskData.value = data; lastMood = performance.now(); }
+      if (data?.ok) {
+        deskData.value = data;
+        lastMood = performance.now();
+        void nextTick(() => {
+          if (seq === generation && !isDisposed) measureStage('home.dom', sent);
+        });
+      }
     }).catch(() => {
       if (generation === seq) { dialStale.value = true; showToast('warn', '书桌摘要读取失败'); }
     }));
@@ -560,21 +654,26 @@ async function updatePage(manual: boolean) {
       statusData.value = data;
       initError.value = '';
       // Older hosts already returned full diagnostics in the first response.
-      if (!home || data.records?.derived_index_health) return;
-      void api.apiGet<StatusPayload>('page/status', { projection: 'health' }).then(report => {
-        if (seq === generation && report?.records?.derived_index_health) {
-          statusData.value = { ...data, records: { ...data.records,
-            derived_index_health: report.records.derived_index_health } };
-        }
-      }).catch(() => {
-        if (seq === generation) showToast('warn', '健康检查暂不可用');
-      });
+      needsHealth = home && !data.records?.derived_index_health;
     }).catch(() => {
       if (generation === seq && statusData.value === null) initError.value = '状态读取失败';
     }));
   }
   await Promise.allSettled(jobs);
-  if (generation === seq) refreshing.value = false;
+  if (generation !== seq || isDisposed) return;
+  refreshing.value = false;
+  if (!needsHealth) return;
+  // Let Vue publish the visible results before requesting background diagnostics.
+  await nextTick();
+  if (generation !== seq || isDisposed || sleeping.value) return;
+  void api.apiGet<StatusPayload>('page/status', { projection: 'health' }).then(report => {
+    if (seq === generation && statusData.value && report?.records?.derived_index_health) {
+      statusData.value = { ...statusData.value, records: { ...statusData.value.records,
+        derived_index_health: report.records.derived_index_health } };
+    }
+  }).catch(() => {
+    if (seq === generation) showToast('warn', '健康检查暂不可用');
+  });
 }
 
 function refreshGlobal() {
@@ -651,8 +750,10 @@ function updateNavIndicator() {
   }
 }
 
-watch(instrument, (val) => {
-  document.body.dataset.instrument = val;
+watch([instrument, pageHidden], ([val, hidden]) => {
+  // The aurora is a body pseudo-element outside the Vue stage.
+  if (hidden) delete document.body.dataset.instrument;
+  else document.body.dataset.instrument = val;
   pushHeaderSlot();
 }, { immediate: true });
 
@@ -686,7 +787,7 @@ const spotCoarseMq = typeof window !== 'undefined' && typeof window.matchMedia =
 let spotListening = false;
 
 function shouldTrackSpotlight(): boolean {
-  return !spotReducedMq?.matches && !spotCoarseMq?.matches;
+  return !sleeping.value && !spotReducedMq?.matches && !spotCoarseMq?.matches;
 }
 
 function onGlobalPointerMove(e: PointerEvent) {
@@ -696,6 +797,7 @@ function onGlobalPointerMove(e: PointerEvent) {
   spotRaf = requestAnimationFrame(() => {
     spotRaf = 0;
     const ev = lastSpotEvent;
+    lastSpotEvent = null;
     if (!ev) return;
     const el = (ev.target as HTMLElement | null)?.closest('.od-spot, .ps-tile, .dk-card, .mb-tile, .mri-card') as HTMLElement | null;
     if (!el) return;
@@ -723,6 +825,8 @@ function syncSpotlightListener() {
 
 onMounted(async () => {
   parseInitialRoute();
+  document.addEventListener('visibilitychange', syncVisibility);
+  syncVisibility();
   window.addEventListener('hashchange', parseHash);
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('resize', updateNavIndicator);
@@ -795,7 +899,9 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   isDisposed = true;
-  stopRevocations?.();
+  document.removeEventListener('visibilitychange', syncVisibility);
+  window.clearTimeout(sleepTimer);
+  revocations?.stop();
   generation += 1;
   snapshots.clear();
   entering.clear();
@@ -823,7 +929,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="nso-root">
+  <div v-if="!sleeping" v-show="!awaitingScope" class="nso-root">
     <!-- Single 44px In-Flow Instrument Bar (hidden when Dashboard hosts the Bridge v2 Header Slot) -->
     <header v-if="!hostHeaderActive" class="nso-topbar">
       <button
@@ -893,10 +999,11 @@ onBeforeUnmount(() => {
         <span>{{ initError }}</span>
       </div>
 
-      <Transition name="nso-view">
+      <Transition v-if="!initError || initErrorKind !== 'unauthorized'" name="nso-view">
         <ObservatoryStageView
           v-if="instrument === 'home'"
           key="home"
+          :backgrounded="pageHidden"
           :theme="theme"
           :status="statusData"
           :desk="deskData"

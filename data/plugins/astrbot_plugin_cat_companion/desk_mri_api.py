@@ -23,13 +23,14 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import aclosing, asynccontextmanager, closing, contextmanager, suppress
 from dataclasses import asdict, astuple, dataclass
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from math import ceil, hypot, isfinite
 from pathlib import Path
+from time import perf_counter, thread_time
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -37,6 +38,7 @@ from zoneinfo import ZoneInfo
 from astrbot.api.web import json_response, request
 from astrbot.core.companion.diary import _owner_ids_from_config
 from astrbot.core.companion.life import read_owner_activity_card
+from astrbot.core.companion.projection_timing import current_timing, measure_projection
 from astrbot.core.companion.soul.mood_physics import (
     MoodVector,
     describe_cat_posture,
@@ -154,6 +156,61 @@ NODE_COLORS = {
     "dream": "#a99cff",
     "mood": "#7be0bd",
 }
+
+
+def _launcher_window_probe() -> Callable[[], bool | None] | None:
+    """Locate only the Windows Launcher that started this instance.
+
+    Returns:
+        A cheap hidden-state reader, or None when the owner is ambiguous.
+        A stale handle also returns None so the UI can fall back to the DOM.
+    """
+    if os.name != "nt":
+        return None
+
+    import ctypes
+    from ctypes import wintypes
+
+    import psutil
+
+    try:
+        # The venv redirector may sit between Python and the launcher.
+        parent = psutil.Process().parent()
+        if parent and parent.name().lower() in {"python.exe", "pythonw.exe"}:
+            parent = parent.parent()
+        if not parent or parent.name().lower() != "astrbot-launcher.exe":
+            return None
+        user = ctypes.WinDLL("user32")
+        find = user.FindWindowExW
+        find.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+        ]
+        find.restype = wintypes.HWND
+        owner = user.GetWindowThreadProcessId
+        owner.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        visible = user.IsWindowVisible
+        visible.argtypes = [wintypes.HWND]
+        pid = wintypes.DWORD()
+        window = cursor = None
+        while cursor := find(None, cursor, "Tauri Window", None):
+            if owner(cursor, ctypes.byref(pid)) and pid.value == parent.pid:
+                if window is not None:
+                    return None
+                window = cursor
+        if window is None:
+            return None
+    except (OSError, psutil.Error):
+        return None
+
+    def hidden() -> bool | None:
+        if not owner(window, ctypes.byref(pid)) or pid.value != parent.pid:
+            return None
+        return not visible(window)
+
+    return hidden
 
 
 class _LiveEventBus:
@@ -953,6 +1010,69 @@ _DESK_REF_NAMESPACES = frozenset({"", "desk", "desk_note", "desk_context", "comp
 _NATIVE_REF_NAMESPACES = frozenset({"qq", "native", "platform_message", "aiocqhttp", "message"})
 
 
+def _owner_inbox_row(row):
+    return (
+        isinstance(row, dict)
+        and row.get("sender_role", "owner") in {"owner", "", None}
+        and row.get("kind") not in {"cat_reply", "dream_card", "ritual_card"}
+    )
+
+
+def _badge_needs_rem(state, candidates):
+    """Prove REM cannot affect unread notes or their replies, or use full checks.
+
+    Traverse a superset across all cards, including legacy and unscoped edges.
+    The actual visibility graph still checks scope, revisions and revocation.
+    Unknown shapes and truncation can change which replies count.
+    """
+    rows = state.get("items") or ()
+    if len(rows) > MAX_ITEMS:
+        return True
+    cards = {}
+    pending = list(candidates)
+    for item in rows:
+        if not isinstance(item, dict):
+            return True
+        key = item.get("id")
+        payload = item.get("payload") or {}
+        if (
+            not isinstance(key, str)
+            or not key
+            or key in cards
+            or not isinstance(payload, dict)
+        ):
+            return True
+        cards[key] = item
+        if (
+            item.get("kind") == "cat_reply"
+            and str(payload.get("reply_to")) in candidates
+        ):
+            pending.append(key)
+    visited = set()
+    while pending:
+        key = pending.pop()
+        if not isinstance(key, str) or not key:
+            return True
+        if key in visited:
+            continue
+        visited.add(key)
+        item = cards.get(key)
+        if item is None:
+            continue
+        if item.get("kind") == "dream_card":
+            return True
+        payload = item.get("payload") or {}
+        if payload.get("reply_to"):
+            pending.append(payload["reply_to"])
+        for source in (item, payload):
+            refs = source.get("source_refs") or ()
+            if not isinstance(refs, (list, tuple)):
+                return True
+            for ref in refs:
+                pending.append(ref.get("source_id") if isinstance(ref, dict) else ref)
+    return False
+
+
 def _visible_desk_items(
     state: Mapping[str, Any],
     persona_id: str,
@@ -1666,8 +1786,9 @@ def _trace_slow_projection(
     req_id: str | None = None,
     outcome: str = "ok",
     exc_type: str | None = None,
+    precise: bool = False,
 ):
-    finished = asyncio.get_running_loop().time()
+    finished = perf_counter() if precise else asyncio.get_running_loop().time()
     total = finished - started
     safe_outcome = outcome if outcome in {"ok", "cancelled", "error"} else "error"
     safe_origin = _normalize_projection_origin(origin)
@@ -1718,10 +1839,10 @@ class _ProjectionSpan:
     exc_type: str | None = None
 
     def mark_loaded(self, at: float | None = None) -> None:
-        self.loaded = asyncio.get_running_loop().time() if at is None else at
+        self.loaded = perf_counter() if at is None else at
 
     def mark_verified(self, at: float | None = None) -> None:
-        self.verified = asyncio.get_running_loop().time() if at is None else at
+        self.verified = perf_counter() if at is None else at
 
 
 @contextmanager
@@ -1739,28 +1860,44 @@ def _trace_projection_span(
             if isinstance(req_id, str) and re.fullmatch(r"[0-9a-f]{8}", req_id)
             else _new_projection_req_id()
         ),
-        started=asyncio.get_running_loop().time(),
+        started=perf_counter(),
     )
-    try:
-        yield span
-    except asyncio.CancelledError:
-        span.outcome = "cancelled"
-        raise
-    except BaseException as exc:
-        span.outcome = "error"
-        span.exc_type = type(exc).__name__
-        raise
-    finally:
-        _trace_slow_projection(
-            span.page,
-            span.started,
-            span.loaded,
-            span.verified,
-            origin=span.origin,
-            req_id=span.req_id,
-            outcome=span.outcome,
-            exc_type=span.exc_type,
-        )
+    with measure_projection(span.req_id) as metrics:
+        try:
+            yield span
+        except asyncio.CancelledError:
+            span.outcome = "cancelled"
+            raise
+        except BaseException as exc:
+            span.outcome = "error"
+            span.exc_type = type(exc).__name__
+            raise
+        finally:
+            if perf_counter() - span.started >= 0.3 or span.outcome != "ok":
+                metrics.values["loop_thread_cpu_ms"] = (
+                    thread_time() - metrics.cpu
+                ) * 1000
+                logger.info(
+                    "Projection breakdown: req_id=%s origin=%s page=%s metrics=%s",
+                    span.req_id,
+                    span.origin,
+                    span.page,
+                    {
+                        key: round(value, 2)
+                        for key, value in metrics.values.copy().items()
+                    },
+                )
+            _trace_slow_projection(
+                span.page,
+                span.started,
+                span.loaded,
+                span.verified,
+                origin=span.origin,
+                req_id=span.req_id,
+                outcome=span.outcome,
+                exc_type=span.exc_type,
+                precise=True,
+            )
 
 
 @dataclass
@@ -1854,6 +1991,8 @@ class DeskMriApiMixin:
             yield None
             return
         async with database.get_db() as session:
+            if timing := current_timing():
+                timing.observe_session(session)
             await session.execute(text("BEGIN"))
             sources = getattr(authority, "sources", None)
             if callable(getattr(sources, "share_source_validation_rows", None)):
@@ -1879,7 +2018,7 @@ class DeskMriApiMixin:
         if not callable(verifier):
             return set()
         try:
-            started = asyncio.get_running_loop().time()
+            started = perf_counter()
             now = _clock()["timestamp"]
             rows = await soul.store.list_dream_cards(
                 persona_id,
@@ -1887,7 +2026,7 @@ class DeskMriApiMixin:
                 limit=len(dream_ids),
                 dream_ids=dream_ids,
             )
-            loaded = asyncio.get_running_loop().time()
+            loaded = perf_counter()
             options = {}
             if read is not None:
                 from astrbot.core.companion.soul.service import SoulService
@@ -1905,13 +2044,14 @@ class DeskMriApiMixin:
                 context=handles["context"],
                 **options,
             )
-            finished = asyncio.get_running_loop().time()
+            finished = perf_counter()
             if finished - started >= 0.3:
                 logger.info(
-                    "Slow REM projection: requested=%d read=%dms verify=%dms",
+                    "Slow REM projection: requested=%d read=%dms verify=%dms req_id=%s",
                     len(dream_ids),
                     round((loaded - started) * 1000),
                     round((finished - loaded) * 1000),
+                    getattr(current_timing(), "request_id", "-"),
                 )
             return {row["dream_id"] for row in verified}
         except Exception as exc:
@@ -2345,7 +2485,10 @@ class DeskMriApiMixin:
             strict_rem: bool = False,
             created_at: float | None = None,
         ) -> bool:
-            from astrbot.core.companion.diary import _sources_valid
+            from astrbot.core.companion.diary import (
+                _projection_revision,
+                _sources_valid,
+            )
             from astrbot.core.db.po import (
                 CompanionHead,
                 CompanionRevision,
@@ -2404,8 +2547,7 @@ class DeskMriApiMixin:
                         return False
                     rev_created_at = rev_row.created_at
                     try:
-                        payload = json.loads(rev_row.payload)
-                        refs = json.loads(rev_row.source_refs)
+                        payload, refs = _projection_revision(session, rev_row)
                     except (TypeError, ValueError):
                         source_meta_cache[sid] = (False, None, True)
                         return False
@@ -2478,12 +2620,27 @@ class DeskMriApiMixin:
             if isinstance(session, AsyncSession) and not session.in_transaction():
                 await session.execute(text("BEGIN"))
             keys = set()
-            for source in [*dreams, *rows, *projected_nodes]:
+            # Only the REM source list is redundant. Additional source_refs,
+            # digest dependencies and node edges retain their own checks.
+            verified_ids = (
+                permitted & scoped_dreams
+                if snapshot is not None
+                and projection is not None
+                and projection[0] == owner_domain
+                else set()
+            )
+            for index, source in enumerate([*dreams, *rows, *projected_nodes]):
                 if not isinstance(source, Mapping):
                     continue
                 if source.get("type") == "memory" and source.get("id"):
                     keys.add(str(source["id"]))
                 for field in ("source_memory_ids", "memory_ids", "memory_refs", "source_refs"):
+                    if (
+                        field == "source_memory_ids"
+                        and index < len(dreams)
+                        and str(source.get("dream_id") or "") in verified_ids
+                    ):
+                        continue
                     refs = source.get(field)
                     if not isinstance(refs, list):
                         continue
@@ -2522,13 +2679,7 @@ class DeskMriApiMixin:
                     rejected_node_ids.add(did)
                     continue
                 mids = dream.get("source_memory_ids")
-                already_verified_rem = (
-                    snapshot is not None
-                    and projection is not None
-                    and projection[0] == owner_domain
-                    and did in scoped_dreams
-                    and did in permitted
-                )
+                already_verified_rem = did in verified_ids
                 if not already_verified_rem and isinstance(mids, list) and mids:
                     ok = await _source_ids_authorized(
                         session,
@@ -2873,32 +3024,45 @@ class DeskMriApiMixin:
             result.pop("source_refs", None)
         return _plain(result) or {}
 
-    async def _desk_state_data(self) -> dict[str, Any]:
+    async def _desk_state_data(self, *, observatory=False) -> dict[str, Any]:
         with _trace_projection_span(
             "desk", origin=_request_projection_origin()
         ) as span:
+            if observatory:
+                current_timing().values["observatory"] = 1
+                return await self._desk_state_data_impl(span, observatory=True)
             return await self._desk_state_data_impl(span)
 
     async def _desk_state_data_impl(
-        self, trace_span: _ProjectionSpan | None = None
+        self, trace_span: _ProjectionSpan | None = None, *, observatory=False
     ) -> dict[str, Any]:
-        started_at = (
-            trace_span.started
-            if trace_span is not None
-            else asyncio.get_running_loop().time()
-        )
+        started_at = trace_span.started if trace_span is not None else perf_counter()
         store, telemetry, cache = self._hub_paths()
         persona_id = self._persona_id()
         clock = _clock()
         owner_scope = self._desk_owner_scope()
+        timing = current_timing()
         snapshot = None
         if callable(getattr(store, "read_owner_desk_snapshot", None)):
+            from astrbot.core.companion.soul.store import SoulStateStore
+
+            options = {}
+            if (
+                observatory
+                and getattr(store.read_owner_desk_snapshot, "__func__", None)
+                is SoulStateStore.read_owner_desk_snapshot
+            ):
+                options["observatory"] = True
             snapshot = await self._maybe_store(
                 "read_owner_desk_snapshot", persona_id, inbox_limit=MAX_ITEMS,
                 read_ritual_limits=lambda conn: _connection_ritual_limits(
                     conn, owner_scope, persona_id, clock["timestamp"],
                 ),
+                **options,
             )
+        if timing:
+            timing.elapsed("soul_ms", started_at)
+            stage_start = perf_counter()
         # Keep the original independent projections for legacy or partial stores.
         from astrbot.core.companion.desk_sources import unique_owner_domain
 
@@ -2930,11 +3094,30 @@ class DeskMriApiMixin:
         polaroids = []
         polaroid_cards = []
         if snapshot is None:
-            arcs = await self._maybe_store("list_active_obsessions", persona_id, include_owner_private=True) or []
-            dreams = await self._maybe_store("list_dream_cards", persona_id, limit=3) or []
-            raw_genes = await self._maybe_store("list_aesthetic_genes", persona_id, include_suppressed=False) or []
+            arcs = (
+                await self._maybe_store(
+                    "list_active_obsessions", persona_id, include_owner_private=True
+                )
+                or []
+            )
+            dreams = (
+                []
+                if observatory
+                else await self._maybe_store("list_dream_cards", persona_id, limit=3)
+                or []
+            )
+            raw_genes = (
+                []
+                if observatory
+                else await self._maybe_store(
+                    "list_aesthetic_genes", persona_id, include_suppressed=False
+                )
+                or []
+            )
         else:
             arcs, dreams, raw_genes = snapshot["arcs"], snapshot["dreams"], snapshot["genes"]
+            if observatory:
+                dreams, raw_genes = [], []
         latest_arcs = sorted(arcs, key=lambda row: _number(row.get("stage_updated_at", row.get("started_at"))), reverse=True)
         dream_cards = []
         genes = [{"tag": _text(g.get("tag"), 60), "category": _text(g.get("category"), 40, "style"), "weight": round(_number(g.get("weight"), 1), 3)} for g in raw_genes[:24]]
@@ -2965,8 +3148,11 @@ class DeskMriApiMixin:
                             presence_live = True
                             presence["status"] = "live"
                             presence["sky_phase"] = sky["phase"]
-                for entry in life.get("entries", []):
-                    if entry.get("kind") not in {"create_art", "explore_pixiv"} or entry.get("outcome") != "completed":
+                for entry in () if observatory else life.get("entries", []):
+                    if (
+                        entry.get("kind") not in {"create_art", "explore_pixiv"}
+                        or entry.get("outcome") != "completed"
+                    ):
                         continue
                     entry_id = _text(entry.get("entry_id"), 80)
                     kind = entry["kind"]
@@ -2997,9 +3183,16 @@ class DeskMriApiMixin:
             [persona_id, *(value for key, value in presence.items() if key != "as_of")],
             ensure_ascii=False,
         ).encode()).hexdigest()
+        if timing:
+            timing.elapsed("life_ms", stage_start)
+            stage_start = perf_counter()
         # Project the authoritative desk last. Do not let a stale SQLite mirror
         # refill a card rejected by the owner or ancestry checks.
-        counters = await self._telemetry_values(telemetry, include_turn_mood=False)
+        counters = (
+            {}
+            if observatory
+            else await self._telemetry_values(telemetry, include_turn_mood=False)
+        )
         # Desk diagnostics are transport measurements, never a second mood
         # source. Do not expose private provider-specific fields to the bridge.
         telemetry_values = _desk_counters(counters)
@@ -3009,8 +3202,11 @@ class DeskMriApiMixin:
         else:
             objects, raw_inbox_rows = snapshot["objects"], snapshot["inbox"]
         io_snapshot = getattr(store, "io_snapshot", None)
-        if callable(io_snapshot):
+        if not observatory and callable(io_snapshot):
             telemetry_values["soul_io"] = io_snapshot()
+        if timing:
+            timing.elapsed("telemetry_ms", stage_start)
+            stage_start = perf_counter()
         state = await asyncio.to_thread(cache.load_readonly)
         ambient = state.get("ambient") if isinstance(state.get("ambient"), dict) else {}
         known_ids = {
@@ -3055,24 +3251,57 @@ class DeskMriApiMixin:
                 }
             )
             known_ids.add(row.get("object_id"))
-        loaded_at = asyncio.get_running_loop().time()
+        if timing:
+            timing.elapsed("hub_ms", stage_start)
+        loaded_at = perf_counter()
         if trace_span is not None:
             trace_span.mark_loaded(loaded_at)
         # An empty hub with no dreams has no REM or external roots. Avoid
         # opening a projection transaction or searching the diary twice.
+        candidates = set()
+        if observatory:
+            candidates = {
+                str(row.get("item_id") or "")
+                for row in raw_inbox_rows or ()
+                if _owner_inbox_row(row) and (row.get("status") or "unread") == "unread"
+            }
         if not state.get("items") and not dreams and origin:
             visible = {}
         else:
             async with self._projection_read(
                 persona_id, owner_scope
             ) as projection_read:
-                revoked_ext, projection = await self._projection_access(
-                    state, persona_id, owner_scope, dreams or (), read=projection_read
-                )
-                visible = _visible_desk_items(
-                    state, persona_id, owner_scope, revoked_external_refs=revoked_ext
-                )
-                if dreams:
+                if observatory and not candidates:
+                    visible = {}
+                else:
+                    if (
+                        observatory
+                        and projection_read is not None
+                        and not _badge_needs_rem(state, candidates)
+                    ):
+                        # Deny every unrelated REM card. Never grant from a preview.
+                        revoked_ext = await self._revoked_external_refs_for_state(
+                            state,
+                            persona_id,
+                            owner_scope,
+                            projection=(projection_read.domain, set()),
+                            projection_read=projection_read,
+                        )
+                    else:
+                        revoked_ext, projection = await self._projection_access(
+                            state,
+                            persona_id,
+                            owner_scope,
+                            dreams or (),
+                            read=projection_read,
+                        )
+                    visible = _visible_desk_items(
+                        state,
+                        persona_id,
+                        owner_scope,
+                        revoked_external_refs=revoked_ext,
+                    )
+                if not observatory and dreams:
                     dreams, _, _ = await self._filter_mri_artifacts(
                         persona_id,
                         owner_scope,
@@ -3094,17 +3323,20 @@ class DeskMriApiMixin:
             or unique_owner_domain(context, persona_id) != origin
         ):
             raise RuntimeError("Desk identity changed during projection")
-        verified_at = asyncio.get_running_loop().time()
+        verified_at = perf_counter()
         if trace_span is not None:
             trace_span.mark_verified(verified_at)
-        items = [self._item_public(item) for item in list(visible.values())[:MAX_ITEMS]]
+        items = [
+            self._item_public(item)
+            for item in list(visible.values())[:MAX_ITEMS]
+            if not observatory or item.get("kind") == "cat_reply"
+        ]
         inbox_available = isinstance(raw_inbox_rows, list)
         owner_inbox_rows = [
-            row for row in (raw_inbox_rows or [])
-            if isinstance(row, dict)
+            row
+            for row in (raw_inbox_rows or [])
+            if _owner_inbox_row(row)
             and (not known_ids or row.get("item_id") in visible)
-            and row.get("sender_role", "owner") in {"owner", "", None}
-            and row.get("kind") not in {"cat_reply", "dream_card", "ritual_card"}
         ]
         replied_item_ids = {
             str(item.get("payload", {}).get("reply_to"))
@@ -3132,6 +3364,23 @@ class DeskMriApiMixin:
                 unread_count += 1
             elif raw_status == "seen":
                 seen_count += 1
+        if observatory:
+            return {
+                "ok": True,
+                "presence": {
+                    "status": presence["status"],
+                    "activity_kind": current_activity,
+                },
+                "state_meta": _build_state_meta(raw_mood, current_activity, clock),
+                "sky_phase": sky,
+                "cat_posture": posture,
+                "mood": _plain(mood) if mood is not None else None,
+                "obsession": _obsession_projection(arcs[0]) if arcs else None,
+                "active_obsessions": [
+                    _obsession_projection(row) for row in latest_arcs[:3]
+                ],
+                "unread_inbox": unread_count if inbox_available else None,
+            }
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -3172,7 +3421,9 @@ class DeskMriApiMixin:
         }
         state_meta = _build_state_meta(raw_mood, current_activity, clock)
         if trace_span is None:
-            _trace_slow_projection("desk", started_at, loaded_at, verified_at)
+            _trace_slow_projection(
+                "desk", started_at, loaded_at, verified_at, precise=True
+            )
         return {
             "ok": True,
             "draft_scope": _ritual_digest(owner_scope, persona_id),
@@ -3527,6 +3778,18 @@ class DeskMriApiMixin:
             denied.headers.update(PULSE_HEADERS)
             return denied
         try:
+            if request.query.get("projection") == "observatory":
+                principal = request.username
+                data = await self._desk_state_data(observatory=True)
+                denied = self._desk_guard()
+                if denied is not None:
+                    denied.headers.update(PULSE_HEADERS)
+                    return denied
+                if principal != request.username:
+                    return json_response(
+                        {"state": "unavailable"}, status_code=409, headers=PULSE_HEADERS
+                    )
+                return json_response(data, headers=PULSE_HEADERS)
             return json_response(await self._desk_state_data(), headers=PULSE_HEADERS)
         except Exception:
             return json_response({"error": "desk state unavailable"}, status_code=503, headers=PULSE_HEADERS)
@@ -6200,11 +6463,7 @@ class DeskMriApiMixin:
             return await self._page_mri_snapshot_impl(span)
 
     async def _page_mri_snapshot_impl(self, trace_span: _ProjectionSpan | None = None):
-        started_at = (
-            trace_span.started
-            if trace_span is not None
-            else asyncio.get_running_loop().time()
-        )
+        started_at = trace_span.started if trace_span is not None else perf_counter()
         store, telemetry, cache = self._hub_paths()
         stats = await self._telemetry_values(telemetry, include_turn_mood=False)
         state = await asyncio.to_thread(cache.load_readonly)
@@ -6246,7 +6505,7 @@ class DeskMriApiMixin:
                     if isinstance(item, dict)
                 ]
         owner_scope = self._desk_owner_scope()
-        loaded_at = asyncio.get_running_loop().time()
+        loaded_at = perf_counter()
         if trace_span is not None:
             trace_span.mark_loaded(loaded_at)
         async with self._projection_read(persona_id, owner_scope) as projection_read:
@@ -6259,7 +6518,7 @@ class DeskMriApiMixin:
                 raw_projected_nodes,
                 snapshot=projection_read,
             )
-        verified_at = asyncio.get_running_loop().time()
+        verified_at = perf_counter()
         if trace_span is not None:
             trace_span.mark_verified(verified_at)
         recent_genes = sorted(genes, key=lambda row: max(_number(row.get("last_seen_ts")), _number(row.get("last_used_ts"))), reverse=True)
@@ -6410,7 +6669,9 @@ class DeskMriApiMixin:
             "ambient": {"enabled": (state.get("ambient") or {}).get("enabled") is True},
         }
         if trace_span is None:
-            _trace_slow_projection("mri", started_at, loaded_at, verified_at)
+            _trace_slow_projection(
+                "mri", started_at, loaded_at, verified_at, precise=True
+            )
         return json_response(snapshot, headers=HUB_HEADERS)
 
     async def page_mri_dream_now(self):
@@ -6648,6 +6909,15 @@ class DeskMriApiMixin:
             if request.query.get("watch") == "revocations"
             else None
         )
+        # WebView2 can report "visible" even after Tauri hides its parent.
+        # Only the local, authenticated desktop frame opts into this hint.
+        probe = None
+        if (
+            scope is not None
+            and request.query.get("launcher") == "1"
+            and self._is_localhost_request()
+        ):
+            probe = await asyncio.to_thread(_launcher_window_probe)
         entry = _LIVE_BUS.subscribe()
         if entry is None:
             return json_response({"error": "too many live listeners"}, status_code=429, headers=PULSE_HEADERS)
@@ -6660,20 +6930,39 @@ class DeskMriApiMixin:
                     # A full queue may drop individual events. Always compare
                     # the current marker, including on reconnect and heartbeat.
                     previous = None
+                    window_hidden = False
+                    check_window = probe
+                    next_check = 0.0
+                    heartbeat = time.monotonic() + 25.0
                     while True:
+                        now = time.monotonic()
+                        if check_window and now >= next_check:
+                            hidden = check_window()
+                            if hidden is None:
+                                check_window = None
+                            window_hidden = bool(hidden)
+                            next_check = now + (1.0 if window_hidden else 5.0)
                         current = _LIVE_BUS.revocation(scope)
-                        if current != previous:
-                            previous = current
-                            payload = json.dumps({"revocation": current})
-                            yield f"data: {payload}\n\n"
+                        if (current, window_hidden) != previous:
+                            previous = (current, window_hidden)
+                            payload: dict[str, str | bool] = {"revocation": current}
+                            if probe:
+                                payload["launcher_hidden"] = window_hidden
+                            yield f"data: {json.dumps(payload)}\n\n"
+                            heartbeat = now + 25.0
+                        elif now >= heartbeat:
+                            yield ": heartbeat\n\n"
+                            heartbeat = now + 25.0
+                        deadline = (
+                            min(next_check, heartbeat) if check_window else heartbeat
+                        )
                         try:
-                            if (
-                                await asyncio.wait_for(queue.get(), timeout=25.0)
-                                is None
-                            ):
+                            async with asyncio.timeout(deadline - time.monotonic()):
+                                event = await queue.get()
+                            if event is None:
                                 return
                         except TimeoutError:
-                            yield ": heartbeat\n\n"
+                            pass
                 hello = json.dumps({"topic": "hello", "revisions": _LIVE_BUS.snapshot()}, ensure_ascii=False)
                 yield f"event: hello\ndata: {hello}\n\n"
                 while True:

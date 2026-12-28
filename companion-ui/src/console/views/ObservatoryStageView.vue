@@ -9,6 +9,7 @@ import LifeAstrolabe from './LifeAstrolabe.vue';
 const empty: never[] = [];
 
 const props = defineProps<{
+  backgrounded: boolean;
   theme: ThemePolarity;
   updating: boolean;
   stale: boolean;
@@ -30,7 +31,7 @@ const clockText = ref(formatClockNow().slice(0, 5));
 let timer: ReturnType<typeof setTimeout> | undefined;
 function syncClock() {
   clearTimeout(timer);
-  if (document.hidden) return;
+  if (props.backgrounded) return;
   now.value = new Date();
   clockText.value = formatClockNow().slice(0, 5);
   timer = setTimeout(syncClock, 60_000 - Date.now() % 60_000);
@@ -83,6 +84,7 @@ let atmoRo: ResizeObserver | undefined;
 let atmoIo: IntersectionObserver | undefined;
 
 function drawAtmoFrame(tSec: number) {
+  if (props.backgrounded) return;
   const canvas = atmoCanvasRef.value;
   if (!canvas) return;
   const w = canvas.clientWidth;
@@ -209,7 +211,7 @@ function stopAtmo() {
 
 function tickAtmo(ts: number) {
   atmoRaf = null;
-  if (document.hidden || !heroInView || reducedMotion) return;
+  if (props.backgrounded || !heroInView || reducedMotion) return;
   if (!atmoStart) atmoStart = ts;
   drawAtmoFrame((ts - atmoStart) / 1000);
   atmoRaf = requestAnimationFrame(tickAtmo);
@@ -217,11 +219,12 @@ function tickAtmo(ts: number) {
 
 function syncAtmo() {
   stopAtmo();
+  if (props.backgrounded) return;
   if (reducedMotion) {
     drawAtmoFrame(1.4);
     return;
   }
-  if (!document.hidden && heroInView) {
+  if (heroInView) {
     atmoRaf = requestAnimationFrame(tickAtmo);
   }
 }
@@ -231,14 +234,13 @@ function onReducedMotionChange(ev: MediaQueryListEvent) {
   syncAtmo();
 }
 
-function onVisibilityChange() {
+watch(() => props.backgrounded, () => {
   syncClock();
   syncAtmo();
-}
+});
 
 onMounted(() => {
   syncClock();
-  document.addEventListener('visibilitychange', onVisibilityChange);
   reduceMotionMq?.addEventListener?.('change', onReducedMotionChange);
   if (heroRef.value && typeof ResizeObserver === 'function') {
     atmoRo = new ResizeObserver(() => drawAtmoFrame((performance.now() - (atmoStart || performance.now())) / 1000));
@@ -258,7 +260,6 @@ onBeforeUnmount(() => {
   stopAtmo();
   atmoRo?.disconnect();
   atmoIo?.disconnect();
-  document.removeEventListener('visibilitychange', onVisibilityChange);
   reduceMotionMq?.removeEventListener?.('change', onReducedMotionChange);
 });
 

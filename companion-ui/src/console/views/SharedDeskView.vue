@@ -930,7 +930,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="dk-shell" :class="{ 'is-drawer-open': sideOpen }">
+  <div class="dk-shell" :class="{ 'is-drawer-open': sideOpen }"
+    :data-keep-mounted="capsuleTitle || capsuleBody || (sideOpen && sideTab === 'compose') ||
+      (!desk?.draft_scope && (draft.text || draft.link || draft.reply)) ? '' : undefined">
     <!-- Desk Surface (always 100% breathing walnut width) -->
     <div class="dk-surface">
       <img :src="deskBg" alt="" class="dk-bg" aria-hidden="true" />

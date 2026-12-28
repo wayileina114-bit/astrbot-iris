@@ -10,10 +10,15 @@ function setup(document = {}, globals = {}) {
   const { descriptor } = parse(source);
   const ast = ts.createSourceFile("console.js", descriptor.script.content, ts.ScriptTarget.Latest, true);
   const definition = ast.statements.find(ts.isExportAssignment);
-  const context = vm.createContext({ document, translateConsole: (key) => key, ...globals });
+  const context = vm.createContext({
+    document, translateConsole: (key) => key, markRaw: value => value,
+    observeSession: () => ({ check: () => true, dispose() {} }),
+    window: { addEventListener() {}, removeEventListener() {} },
+    clearTimeout, cancelAnimationFrame() {}, ...globals,
+  });
   const component = vm.runInContext(`(${definition.expression.getText(ast)})`, context);
   const state = Object.assign(component.data(), component.methods, {
-    hideUserChat: false, $refs: {}, $emit() {},
+    active: true, hideUserChat: false, $refs: {}, $emit() {},
   });
   return { component, state };
 }
@@ -66,6 +71,15 @@ test("plugin options come from the retained log cache, not the installed plugin 
   assert.equal(options[0].title, "uninstalled");
 });
 
+function createDocumentFragment() {
+  return {
+    childNodes: [],
+    get childElementCount() { return this.childNodes.length; },
+    get firstElementChild() { return this.childNodes[0]; },
+    appendChild(node) { this.childNodes.push({ ...node, classList: { add() {} } }); },
+  };
+}
+
 test("new logs follow the bottom without interrupting reading older entries", () => {
   const term = {
     scrollHeight: 1000, scrollTop: 900, clientHeight: 100, entries: [],
@@ -76,7 +90,7 @@ test("new logs follow the bottom without interrupting reading older entries", ()
   };
   const { state } = setup({
     getElementById: () => term,
-    createDocumentFragment: () => ({ childNodes: [], appendChild(node) { this.childNodes.push(node); } }),
+    createDocumentFragment,
   });
   state.$refs.term = term;
   state.buildLogElement = (log) => log;
@@ -94,7 +108,7 @@ test("console instances render only into their own log containers", () => {
   const sharedTerm = { entries: [], appendChild(fragment) { this.entries.push(...fragment.childNodes); } };
   const document = {
     getElementById: () => sharedTerm,
-    createDocumentFragment: () => ({ childNodes: [], appendChild(node) { this.childNodes.push(node); } }),
+    createDocumentFragment,
   };
   const first = setup(document).state;
   const second = setup(document).state;
@@ -118,7 +132,7 @@ for (const pendingMethod of ["fetchLogHistory", "fetchPluginDisplayNames"]) {
     let listeners = 0;
     const { component, state } = setup({
       addEventListener() { listeners++; },
-      removeEventListener() {},
+      removeEventListener() { listeners--; },
     });
     state.workspaceMode = true;
     state.fetchLogHistory = async () => {};
@@ -159,4 +173,48 @@ test("a pending reconnect cannot open a stream after unmount", async () => {
   await reconnecting;
   assert.equal(connections, 1);
   assert.equal(state.eventSource, null);
+});
+
+test("closing the drawer cancels stale history, events and retries but retains filters", async () => {
+  const sources = [];
+  const timers = [];
+  const pending = [];
+  const document = { hidden: false };
+  const { state } = setup(document, {
+    console: { log() {}, warn() {} },
+    localStorage: { getItem: () => null },
+    logApi: { liveUrl: () => "/logs", history: () => new Promise(resolve => pending.push(resolve)) },
+    setTimeout(callback) { timers.push(callback); return timers.length; },
+    EventSourcePolyfill: function () {
+      sources.push(this);
+      this.close = () => { this.closed = true; };
+    },
+  });
+  const rendered = [];
+  state.processNewLogs = logs => rendered.push(...logs);
+  state.searchInput = "filter";
+  const pendingOpen = state.syncStream();
+  state.active = false;
+  await state.syncStream();
+  pending.shift()({ data: { data: { logs: ["old"] } } });
+  await pendingOpen;
+  assert.equal(sources.length, 0);
+  state.active = true;
+  const reopen = state.syncStream();
+  pending.shift()({ data: { data: { logs: ["fresh"] } } });
+  await reopen;
+  sources[0].onerror({});
+  state.active = false;
+  await state.syncStream();
+  await timers.pop()();
+  sources[0].onmessage({data: "{}", lastEventId: "obsolete"});
+  assert.deepEqual(rendered, ["fresh"]);
+  assert.equal(sources[0].closed, true);
+  assert.equal(state.lastEventId, null);
+  assert.equal(state.searchInput, "filter");
+  assert.equal(sources.length, 1);
+  document.hidden = true;
+  state.active = true;
+  await state.syncStream();
+  assert.equal(pending.length, 0);
 });

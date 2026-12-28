@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -39,6 +40,10 @@ from astrbot.core.image_protocol import (
     _upstream_error_detail,
 )
 from astrbot.core.provider.sources.qwen_audio_stt_api import ASRSubmissionRejected
+from astrbot.core.provider.sources.request_retry import (
+    PROVIDER_RATE_LIMIT_UNTIL,
+    provider_rate_limit_remaining,
+)
 from astrbot.core.source_audio import SourceAudio, _SpeechUnavailable
 from astrbot.core.source_images import SourceImages
 from astrbot.core.utils.shared_reads import SharedReads
@@ -51,6 +56,8 @@ GROUP_DOMAIN = '["onebot","bot","42","cat","GroupMessage","456"]'
 @pytest_asyncio.fixture
 async def life_context_factory(tmp_path, monkeypatch):
     databases = []
+    for route in ("primary-provider", "backup-provider"):
+        monkeypatch.setitem(PROVIDER_RATE_LIMIT_UNTIL, route, 0.0)
     monkeypatch.setattr(
         schedule_module, "load_life_persona", AsyncMock(return_value="Iris")
     )
@@ -315,6 +322,119 @@ async def test_f02_m39_plan_single_provider_bounded_invalid_json_retry_and_no_fa
         "current_activity", ""
     ) == ""
     schedule_fail._run_owner_share_if_ready.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["429", "all_cooled", "ready", "invalid_json"])
+async def test_planner_obeys_shared_chat_cooldown(life_context_factory, case):
+    from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+
+    context = await life_context_factory(
+        case, fallback_provider_ids=("backup-provider",)
+    )
+    schedule = _make_schedule(context)
+    primary, backup = "primary-provider", "backup-provider"
+    request = httpx.Request("POST", "https://example.invalid/")
+    response = httpx.Response(429, request=request, headers={"Retry-After": "120"})
+    error = httpx.HTTPStatusError("rate limited", request=request, response=response)
+    if case in ("all_cooled", "invalid_json"):
+        ToolLoopAgentRunner._mark_provider_rate_limited(backup, error)
+    if case == "all_cooled":
+        ToolLoopAgentRunner._mark_provider_rate_limited(primary, error)
+
+    calls = []
+
+    async def generate(**kwargs):
+        route = kwargs["chat_provider_id"]
+        assert kwargs["request_max_retries"] == 1
+        assert await kwargs["provider_guard"](context.get_provider_by_id(route))
+        calls.append(route)
+        if case == "429" and route == primary:
+            raise error
+        if case == "invalid_json" and len(calls) == 1:
+            return "invalid"
+        return '{"action":"stay_silent"}'
+
+    context.llm_generate = generate
+    outcome = await asyncio.wait_for(schedule.run_once(force=True), timeout=3)
+    if case == "all_cooled":
+        assert not calls and outcome == "error"
+        assert (await schedule._state())["next_think_at"] == NOW.timestamp() + 120
+        schedule._run_owner_share_if_ready.assert_not_awaited()
+        return
+
+    assert outcome == "stay_silent"
+    assert (
+        calls
+        == {
+            "429": [primary, backup],
+            "ready": [primary],
+            "invalid_json": [primary, primary],
+        }[case]
+    )
+    if case == "429":
+        assert 110 < provider_rate_limit_remaining(primary) <= 120
+        assert primary in ToolLoopAgentRunner._provider_rate_limit_until
+        calls.clear()
+        assert await schedule.run_once(force=True) == "stay_silent"
+        assert calls == [backup]
+
+
+@pytest.mark.asyncio
+async def test_planner_429_reaches_fallback_without_adapter_sleep(
+    life_context_factory, monkeypatch
+):
+    from astrbot.core.provider.entities import LLMResponse
+    from astrbot.core.provider.sources import openai_source
+    from astrbot.core.star.context import Context
+
+    primary, backup = "primary-provider", "backup-provider"
+    context = await life_context_factory("adapter", fallback_provider_ids=(backup,))
+    routes = {
+        pid: openai_source.ProviderOpenAIOfficial(
+            {
+                "id": pid,
+                "type": "openai_chat_completion",
+                "api_base": "https://example.invalid/v1",
+                "key": ["offline"],
+                "model": "offline",
+            },
+            {},
+        )
+        for pid in (primary, backup)
+    }
+    try:
+        request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        error = httpx.HTTPStatusError(
+            "rate limited",
+            request=request,
+            response=httpx.Response(
+                429, headers={"Retry-After": "120"}, request=request
+            ),
+        )
+        routes[primary]._query = AsyncMock(side_effect=error)
+        routes[backup]._query = AsyncMock(
+            return_value=LLMResponse(
+                role="assistant", completion_text='{"action":"stay_silent"}'
+            )
+        )
+        wait = AsyncMock(side_effect=AssertionError("unexpected adapter retry"))
+        monkeypatch.setattr(openai_source, "wait_for_provider_retry", wait)
+        context.provider_manager = SimpleNamespace(
+            get_provider_by_id=AsyncMock(side_effect=routes.get)
+        )
+        context.get_provider_by_id = routes.get
+        context.llm_generate = Context.llm_generate.__get__(context)
+
+        schedule = _make_schedule(context)
+        assert await asyncio.wait_for(schedule.run_once(force=True), 3) == "stay_silent"
+        wait.assert_not_awaited()
+        for route in routes.values():
+            route._query.assert_awaited_once()
+        assert 110 < provider_rate_limit_remaining(primary) <= 120
+    finally:
+        for route in routes.values():
+            await route.terminate()
 
 
 @pytest.mark.asyncio

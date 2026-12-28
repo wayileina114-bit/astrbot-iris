@@ -339,6 +339,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self._request_replay_enabled = False
         self.main_turn_timing: tuple[str, dict[str, float]] | None = None
         self._timing_tool_steps = 0
+        self._reset_attempt_counters()
+        self._search_url_tracker = self._create_search_url_tracker()
         self.streaming = streaming
         self.enforce_max_turns = enforce_max_turns
         self.llm_compress_instruction = llm_compress_instruction
@@ -369,17 +371,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
 
         self.provider = provider
         self._selected_chat_provider = provider
-        self.fallback_providers: list[Provider] = []
-        seen_provider_ids: set[str] = {str(provider.provider_config.get("id", ""))}
-        for fallback_provider in fallback_providers or []:
-            fallback_id = str(fallback_provider.provider_config.get("id", ""))
-            if fallback_provider is provider:
-                continue
-            if fallback_id and fallback_id in seen_provider_ids:
-                continue
-            self.fallback_providers.append(fallback_provider)
-            if fallback_id:
-                seen_provider_ids.add(fallback_id)
+        self.fallback_providers = list(fallback_providers or ())
         self.final_llm_resp = None
         self._state = AgentState.IDLE
         self.tool_executor = tool_executor
@@ -540,6 +532,66 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self.stats.start_time = time.time()
         self._invalid_reply_envelope_retries = 0
         self._in_invalid_envelope_retry = False
+
+    _ATTEMPT_COUNTER_NAMES = (
+        "upstream_attempts",
+        "initial_attempts",
+        "tool_continuation_attempts",
+        "fallback_switches",
+        "cooldown_skips",
+        "cancelled_after_submit",
+    )
+
+    def _reset_attempt_counters(self) -> None:
+        self._attempt_counters: dict[str, int] = dict.fromkeys(
+            self._ATTEMPT_COUNTER_NAMES, 0
+        )
+
+    def _ensure_attempt_counters(self) -> dict[str, int]:
+        counters = getattr(self, "_attempt_counters", None)
+        if counters is None:
+            self._reset_attempt_counters()
+            counters = self._attempt_counters
+        return counters
+
+    def _record_attempt_counter(self, name: str, delta: int = 1) -> None:
+        counters = self._ensure_attempt_counters()
+        counters[name] = counters.get(name, 0) + delta
+        main_timing = getattr(self, "main_turn_timing", None)
+        if main_timing is None:
+            return
+        run_context = getattr(self, "run_context", None)
+        event = getattr(getattr(run_context, "context", None), "event", None)
+        if event is None:
+            return
+        with suppress(Exception):
+            from astrbot.core.utils.turn_timing import get_turn_timing
+
+            carrier = get_turn_timing(event)
+            if (
+                carrier is not None
+                and carrier.enabled
+                and carrier.turn_id == main_timing[0]
+            ):
+                carrier.record_counter(f"model_{name}", delta)
+
+    @property
+    def request_attempt_summary(self) -> dict[str, int]:
+        """Return a read-only snapshot of upstream model request counters."""
+        return dict(self._ensure_attempt_counters())
+
+    @staticmethod
+    def _create_search_url_tracker() -> T.Any:
+        try:
+            from astrbot.core.agent.search_dedup import TurnSearchUrlTracker
+        except ImportError:
+            return None
+        return TurnSearchUrlTracker()
+
+    def _get_search_url_tracker(self) -> T.Any:
+        if not hasattr(self, "_search_url_tracker"):
+            self._search_url_tracker = self._create_search_url_tracker()
+        return self._search_url_tracker
 
     def _read_tool_hint(self) -> str:
         if self.read_tool is not None:
@@ -1068,18 +1120,31 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         media_projection_ms = 0.0
         main_timing = self.main_turn_timing
         provider_timing: dict[str, float] = {}
+        stream_final_received = False
 
         @contextmanager
         def capture_provider_timing(adapter_started, *, native_retry=False):
+            nonlocal provider_timing
+            attempt_bucket = (
+                "tool_continuation_attempts"
+                if getattr(self, "_timing_tool_steps", 0) > 0
+                else "initial_attempts"
+            )
+            self._record_attempt_counter("upstream_attempts")
+            self._record_attempt_counter(attempt_bucket)
             if main_timing is None:
-                yield
+                try:
+                    yield
+                except (asyncio.CancelledError, GeneratorExit):
+                    if not stream_final_received:
+                        self._record_attempt_counter("cancelled_after_submit")
+                    raise
                 return
             from astrbot.core.provider.sources.openai_source import (
                 chat_completion_timing,
             )
 
             # Detached transport callbacks must not update a later attempt.
-            nonlocal provider_timing
             provider_timing = {"adapter_started": adapter_started}
             from astrbot.core.utils.turn_timing import get_turn_timing
 
@@ -1092,7 +1157,9 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             try:
                 yield
             except (asyncio.CancelledError, GeneratorExit):
-                status = "cancelled"
+                if not stream_final_received:
+                    status = "cancelled"
+                    self._record_attempt_counter("cancelled_after_submit")
                 raise
             except BaseException:
                 status = "error"
@@ -1271,6 +1338,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 retry_timing = None
 
                 for force_fallback in (False, True):
+                    nonlocal stream_final_received
+                    stream_final_received = False
                     if force_fallback:
                         retry_started = time.monotonic()
                         prepared = await prepare_transport(force_fallback=True)
@@ -1296,6 +1365,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                     # queued chunks stable while prefetching the final.
                                     if response.is_chunk:
                                         response = copy.copy(response)
+                                    else:
+                                        stream_final_received = True
                                     yield response
                     except Exception as exc:
                         if not (native and first_response and media_rejected(exc)):
@@ -1572,6 +1643,19 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         *,
         cooldown_s: float | None = None,
     ) -> float:
+        if exc is not None and cooldown_s is None:
+            from astrbot.core.provider.sources.request_retry import (
+                mark_provider_rate_limited as _mark_shared_provider_rate_limited,
+            )
+
+            return _mark_shared_provider_rate_limited(
+                provider_id,
+                exc,
+                default_s=cls.RATE_LIMIT_COOLDOWN_DEFAULT_S,
+                min_s=cls.RATE_LIMIT_COOLDOWN_MIN_S,
+                max_s=cls.RATE_LIMIT_COOLDOWN_MAX_S,
+                table=cls._provider_rate_limit_until,
+            )
         return cls._rate_limit_registry.mark_rate_limited(
             provider_id,
             cooldown_s=cooldown_s,
@@ -1821,12 +1905,26 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             )
             return
 
-        raw_candidates = [self.provider, *self.fallback_providers]
-        primary_provider = raw_candidates[0]
+        # A tool step can leave self.provider bound to the previous fallback.
+        primary_provider = (
+            getattr(self, "_selected_chat_provider", None) or self.provider
+        )
+        raw_candidates: list[Provider] = []
+        seen_ids: set[str] = set()
+        seen_objects: set[int] = set()
+        for provider in (primary_provider, *self.fallback_providers):
+            pid = str(provider.provider_config.get("id") or "")
+            if id(provider) in seen_objects or (pid and pid in seen_ids):
+                continue
+            raw_candidates.append(provider)
+            seen_objects.add(id(provider))
+            if pid:
+                seen_ids.add(pid)
         candidates, primary_cooldown_remaining = self._order_candidates_for_rate_limit(
             raw_candidates
         )
         if primary_cooldown_remaining > 0 and candidates[0] is not primary_provider:
+            self._record_attempt_counter("cooldown_skips")
             logger.warning(
                 "Primary chat provider %s is in 429 cooldown (%.0fs remaining); "
                 "preferring fallback chat provider: %s",
@@ -1835,7 +1933,6 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 candidates[0].provider_config.get("id", "<unknown>"),
             )
         total_candidates = len(candidates)
-        bound_provider = primary_provider
         payload_override: dict[str, T.Any] | None = None
         last_exception: Exception | None = None
         last_err_response: LLMResponse | None = None
@@ -1847,17 +1944,20 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             is_last_candidate = idx == total_candidates - 1
             is_primary = candidate is primary_provider
             if idx > 0:
-                logger.warning(
-                    "Switched from %s to fallback chat provider: %s",
-                    self.provider.provider_config.get("id", "<unknown>"),
-                    candidate_id,
-                )
-            if candidate is not bound_provider:
+                self._record_attempt_counter("fallback_switches")
+                previous_id = candidates[idx - 1].provider_config.get("id")
+                if previous_id and candidate_id and previous_id != candidate_id:
+                    logger.warning(
+                        "Switched from %s to %s chat provider: %s",
+                        previous_id,
+                        "primary" if is_primary else "fallback",
+                        candidate_id,
+                    )
+            if not is_primary or candidate is not self.provider:
                 payload_override = await self._rebind_provider_override_for_candidate(
                     candidate,
                     is_primary=is_primary,
                 )
-                bound_provider = candidate
             self.provider = candidate
             has_stream_output = False
             stream_usage: TokenUsage | None = None
@@ -3683,6 +3783,14 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                 continue
 
                             result_parts: list[str] = []
+                            is_plain_text_result = all(
+                                isinstance(item, TextContent)
+                                or (
+                                    isinstance(item, EmbeddedResource)
+                                    and isinstance(item.resource, TextResourceContents)
+                                )
+                                for item in res.content
+                            )
                             native_sources = (
                                 res.content_sources
                                 if isinstance(res, HostToolResult)
@@ -3802,14 +3910,25 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                             "The tool has returned a data type that is not supported."
                                         )
                             if result_parts:
-                                inline_result = "\n\n".join(result_parts)
+                                raw_inline_result = "\n\n".join(result_parts)
+                                search_hint = ""
+                                if is_plain_text_result:
+                                    tracker = self._get_search_url_tracker()
+                                    if tracker is not None:
+                                        with suppress(Exception):
+                                            hint = tracker.observe_tool_result(
+                                                func_tool_name, raw_inline_result
+                                            )
+                                            if hint:
+                                                search_hint = f"\n\n{hint}"
                                 inline_result = await self._materialize_large_tool_result(
                                     tool_call_id=func_tool_id,
-                                    content=inline_result,
+                                    content=raw_inline_result,
                                 )
                                 _append_tool_call_result(
                                     func_tool_id,
                                     inline_result
+                                    + search_hint
                                     + self._build_repeated_tool_call_guidance(
                                         func_tool_name, tool_call_streak
                                     ),

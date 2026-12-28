@@ -53,6 +53,17 @@ test('logged-in dashboard requests keep credentials on their own origin', async 
   setupHttpClient()
   globalThis.fetch = window.fetch
 
+  await t.test('a late 401 cannot clear the next dashboard session', async () => {
+    const original = storage.get('token')
+    const adapter = async (config) => {
+      storage.set('token', 'replacement')
+      throw Object.assign(new Error('expired'), { config, response: { status: 401 } })
+    }
+    await assert.rejects(httpClient.get('/api/v1/test', { adapter }), /expired/)
+    assert.equal(storage.get('token'), 'replacement')
+    storage.set('token', original)
+  })
+
   await t.test(
     'sponsor loading uses the real auth wrapper without leaking a token and writes its cache',
     async () => {
