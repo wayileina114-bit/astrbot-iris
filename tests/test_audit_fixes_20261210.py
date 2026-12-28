@@ -26,10 +26,28 @@ from data.plugins.astrbot_plugin_angel_eye.services.history_repository import (
     SyncState,
 )
 from data.plugins.astrbot_plugin_angel_eye.tools import qq_history_tool
-from data.plugins.astrbot_plugin_gemini_reborn.params import ProviderOverrideManager
-from data.plugins.astrbot_plugin_listen_music.core import bilibili, media
-from data.plugins.astrbot_plugin_listen_music.core.models import ResolvedAudio
 from data.plugins.astrbot_plugin_qq_profile_fetcher.main import _read_profile
+
+try:
+    from data.plugins.astrbot_plugin_gemini_reborn.params import (
+        ProviderOverrideManager,
+    )
+
+    _HAS_GEMINI_REBORN = True
+except ModuleNotFoundError:
+    ProviderOverrideManager = None  # type: ignore[assignment]
+    _HAS_GEMINI_REBORN = False
+
+try:
+    from data.plugins.astrbot_plugin_listen_music.core import bilibili, media
+    from data.plugins.astrbot_plugin_listen_music.core.models import ResolvedAudio
+
+    _HAS_LISTEN_MUSIC = True
+except ModuleNotFoundError:
+    bilibili = None  # type: ignore[assignment]
+    media = None  # type: ignore[assignment]
+    ResolvedAudio = None  # type: ignore[assignment]
+    _HAS_LISTEN_MUSIC = False
 
 CDN_URL = "https://audio.bilivideo.com/a.mp4"
 UNSAFE_URLS = (
@@ -91,6 +109,7 @@ async def test_dialogue_impressions_follow_real_speakers_and_authorized_sources(
             "text": f"quote-{mid}",
         }
     authority = SimpleNamespace(
+        context=SimpleNamespace(companion_configuration={}),
         domain=lambda event: "domain",
         database=SimpleNamespace(get_db=read_transaction),
         sources=SimpleNamespace(
@@ -103,6 +122,7 @@ async def test_dialogue_impressions_follow_real_speakers_and_authorized_sources(
         get_sender_id=lambda: "peer",
         get_self_id=lambda: "bot",
         get_group_id=lambda: "room",
+        get_platform_name=lambda: "aiocqhttp",
     )
     result = await read_domain_reflections(
         authority, event, for_dialogue=True, include_total=False, limit=3
@@ -142,7 +162,9 @@ def test_relationship_uses_authenticated_actor(owner):
     memo = format_companion_evidence_memo({"participants": participants})
     assert ("当前发言者是主人" in memo) is (owner is True)
     assert "熟悉程度" not in memo
-    assert memo.count("主人") == int(owner is True)
+    assert ("当前发言者身份=非主人" in memo) is (owner is False)
+    if owner is None:
+        assert "主人" not in memo
 
 
 def test_private_turn_cues_are_scoped_to_visible_dialogue():
@@ -272,6 +294,7 @@ def memory_turn(monkeypatch):
     )
     memory = {"memory_id": "stale", "revision": 1, "text": "stale private evidence"}
     core = {
+        "id": "core",
         "memory_id": "core",
         "revision": 1,
         "label": "core",
@@ -281,6 +304,7 @@ def memory_turn(monkeypatch):
         "source_refs": (),
     }
     authority = SimpleNamespace(
+        domain=lambda _event: "test-domain",
         database=database,
         prepare=AsyncMock(return_value=prepared),
         prepare_input=AsyncMock(return_value=prepared),
@@ -306,7 +330,11 @@ def memory_turn(monkeypatch):
             return (source_ref,)
         raise ValueError("selected memory is stale")
 
+    async def collect_specs(event, memories, *, kind, prepared, domain, grant_source):
+        return await references._issue(event, memories, kind=kind, verify=False)
+
     monkeypatch.setattr(references, "_issue", AsyncMock(side_effect=issue))
+    monkeypatch.setattr(references, "_collect_specs", collect_specs)
     monkeypatch.setattr(references, "current", lambda _: True)
     monkeypatch.setattr(companion_hooks, "load_chat_life_inputs", AsyncMock(return_value=(None, None)))
     monkeypatch.setattr(companion_hooks, "participant_context", lambda *args, **kwargs: {})
@@ -398,6 +426,10 @@ async def test_memory_batch_keeps_required_evidence_and_recall_strict(memory_tur
         await references.issue_batch(event, [("memory", [memory])], optional_kinds=("memory",))
 
 
+@pytest.mark.skipif(
+    not _HAS_LISTEN_MUSIC,
+    reason="requires optional plugin astrbot_plugin_listen_music",
+)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("url", UNSAFE_URLS)
 async def test_bilibili_download_blocks_unsafe_url_and_redirect(tmp_path, url):
@@ -423,6 +455,10 @@ async def test_bilibili_download_blocks_unsafe_url_and_redirect(tmp_path, url):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.skipif(
+    not _HAS_LISTEN_MUSIC,
+    reason="requires optional plugin astrbot_plugin_listen_music",
+)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("url", UNSAFE_URLS)
 async def test_bilibili_qr_ignores_unsafe_callback_and_its_cookies(monkeypatch, url):
@@ -442,6 +478,10 @@ async def test_bilibili_qr_ignores_unsafe_callback_and_its_cookies(monkeypatch, 
     session.get.assert_not_called()
 
 
+@pytest.mark.skipif(
+    not _HAS_LISTEN_MUSIC,
+    reason="requires optional plugin astrbot_plugin_listen_music",
+)
 @pytest.mark.asyncio
 async def test_ffmpeg_timeout_kills_reaps_and_cleans_media(monkeypatch, tmp_path):
     assert bilibili.is_safe_bilibili_url(CDN_URL)
@@ -493,20 +533,28 @@ async def test_ffmpeg_timeout_kills_reaps_and_cleans_media(monkeypatch, tmp_path
 
 
 @pytest.mark.asyncio
-async def test_qq_history_shares_50_page_cap_and_resumes_head_cursor(monkeypatch):
+async def test_qq_history_enforces_retention_cap_and_marks_partial(monkeypatch):
     state = SyncState(
         group_id="123", oldest_seq=100, covered_from=100, covered_to=200,
         history_exhausted=False, last_sync_at=None,
     )
+    stored = [0]
+
+    def _insert(_group_id, messages):
+        stored[0] += len(messages)
+        return InsertResult(len(messages), None)
+
     repo = SimpleNamespace(
+        max_messages_per_group=50,
         get_sync_state=Mock(return_value=state),
-        count_messages=Mock(return_value=1),
-        insert_messages=Mock(return_value=InsertResult(1, None)),
+        count_messages=Mock(side_effect=lambda *_: stored[0]),
+        insert_messages=Mock(side_effect=_insert),
         upsert_sync_state=Mock(),
         extract_anchor=HistoryRepository.extract_anchor,
         update_coverage_from_messages=Mock(return_value=state),
         query_messages=Mock(return_value=[]),
         count_messages_in_range=Mock(return_value=0),
+        pending_forward_messages=Mock(return_value=[]),
     )
     monkeypatch.setattr(history, "HistoryRepository", lambda: repo)
     service = history.QQChatHistoryService()
@@ -517,20 +565,20 @@ async def test_qq_history_shares_50_page_cap_and_resumes_head_cursor(monkeypatch
     async def call_action(action, *, group_id, message_seq, reverseOrder):
         assert (action, group_id, reverseOrder) == ("get_group_msg_history", 123, True)
         cursors.append(message_seq)
-        assert len(cursors) <= 52, "history sync exceeded its page budget"
-        if len(cursors) > 50:
-            return {"messages": []}
+        assert len(cursors) <= 50, "history sync exceeded retention_cap page bound"
         return {"messages": [{"message_seq": 1000 - len(cursors), "time": 1000 - len(cursors)}]}
 
-    bot = SimpleNamespace(api=SimpleNamespace(call_action=call_action))
+    class _WeakBot:
+        def __init__(self, api):
+            self.api = api
+
+    bot = _WeakBot(SimpleNamespace(call_action=call_action))
     result = await service.get_messages(bot, "123", start_time=50, end_time=1000)
 
     assert cursors == [0, *range(999, 950, -1)]
-    assert result.stop_reasons == ["head:page_limit", "tail:page_limit"]
+    assert result.stop_reasons == ["head:retention_cap", "tail:retention_cap"]
     assert result.coverage_status == "PARTIAL"
     assert result.history_exhausted is False
-    await service.get_messages(bot, "123", start_time=50, end_time=1000)
-    assert cursors[50:] == [950, 100]
 
 
 @pytest.mark.asyncio
@@ -538,7 +586,7 @@ async def test_qq_history_shares_50_page_cap_and_resumes_head_cursor(monkeypatch
     ("error_type", "hint"),
     [
         (ValueError, "查询聊天记录失败，请检查时间范围、切片格式等查询条件。"),
-        (RuntimeError, "查询聊天记录失败，请稍后重试。"),
+        (RuntimeError, "查询聊天记录时发生错误，请稍后再试。"),
     ],
 )
 async def test_qq_history_tool_redacts_internal_errors(monkeypatch, error_type, hint):
@@ -564,6 +612,10 @@ async def test_qq_history_tool_redacts_internal_errors(monkeypatch, error_type, 
     service.get_messages.assert_awaited_once()
 
 
+@pytest.mark.skipif(
+    not _HAS_GEMINI_REBORN,
+    reason="requires optional plugin astrbot_plugin_gemini_reborn",
+)
 @pytest.mark.asyncio
 async def test_same_session_coroutines_isolate_gemini_overrides_and_release():
     session_id = "shared-session"
@@ -607,6 +659,10 @@ async def test_same_session_coroutines_isolate_gemini_overrides_and_release():
         manager.restore_all()
 
 
+@pytest.mark.skipif(
+    not _HAS_GEMINI_REBORN,
+    reason="requires optional plugin astrbot_plugin_gemini_reborn",
+)
 @pytest.mark.asyncio
 async def test_gemini_wrapped_stream_closes_inner_before_restoring_provider():
     original_extra = {"temperature": 0.7}

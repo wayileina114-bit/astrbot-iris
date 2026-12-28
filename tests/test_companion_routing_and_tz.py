@@ -526,8 +526,9 @@ def test_timezone_alignment_utc_vs_shanghai():
     assert day_key(ts, tz="UTC") == "2026-12-25"
     assert day_key(ts, tz="Asia/Shanghai") == "2026-12-26"
 
-    utc_state = MoodPhysicsEngine._owner_message_state(None, "hello", ts, tz="UTC")
-    sh_state = MoodPhysicsEngine._owner_message_state(None, "hello", ts, tz="Asia/Shanghai")
+    engine = MoodPhysicsEngine(SimpleNamespace())
+    utc_state = engine._owner_message_state(None, "hello", ts, tz="UTC")
+    sh_state = engine._owner_message_state(None, "hello", ts, tz="Asia/Shanghai")
     assert sh_state["owner_fatigue_est"] > utc_state["owner_fatigue_est"]
     assert sh_state["warmth"] > utc_state["warmth"]
 

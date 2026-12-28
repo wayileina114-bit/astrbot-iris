@@ -19,15 +19,20 @@ from astrbot.core.companion.soul.store import SoulStateStore
 from astrbot.core.companion.soul.vitality_events import VitalityEventStore
 from astrbot.core.provider.entities import ProviderRequest
 from data.plugins.astrbot_plugin_cat_companion import desk_mri_api
-from data.plugins.astrbot_plugin_listen_music.core.models import (
-    BilibiliCandidate,
-    LocalMedia,
+
+_listen_music_models = pytest.importorskip(
+    "data.plugins.astrbot_plugin_listen_music.core.models",
+    reason="requires optional plugin astrbot_plugin_listen_music",
 )
-from data.plugins.astrbot_plugin_listen_music.main import (
-    DeliveryResult,
-    ListenMusicPlugin,
-    _DeliveryMode,
+_listen_music_main = pytest.importorskip(
+    "data.plugins.astrbot_plugin_listen_music.main",
+    reason="requires optional plugin astrbot_plugin_listen_music",
 )
+BilibiliCandidate = _listen_music_models.BilibiliCandidate
+LocalMedia = _listen_music_models.LocalMedia
+DeliveryResult = _listen_music_main.DeliveryResult
+ListenMusicPlugin = _listen_music_main.ListenMusicPlugin
+_DeliveryMode = _listen_music_main._DeliveryMode
 from tests.iris_stage2.test_qq_turn import (
     GROUP_WIN,
     OWNER_DM,
@@ -61,7 +66,18 @@ async def test_same_title_different_versions_no_assumed_playback(tmp_path, monke
     event = SimpleNamespace(
         is_private_chat=lambda: True,
         get_sender_id=lambda: OWNER_ID,
+        get_self_id=lambda: "bot-1",
+        get_group_id=lambda: "",
         get_platform_name=lambda: "aiocqhttp",
+        message_obj=SimpleNamespace(
+            raw_message={
+                "sub_type": "friend",
+                "message_type": "private",
+                "post_type": "message",
+                "user_id": OWNER_ID,
+                "self_id": "bot-1",
+            }
+        ),
     )
     sent = []
 
