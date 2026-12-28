@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from openai import APIError
 
 from astrbot.core.provider.sources import request_retry
 
@@ -38,6 +39,70 @@ def _isolate_cooldown_state():
     request_retry.clear_all_rate_limit_cooldowns()
     yield
     request_retry.clear_all_rate_limit_cooldowns()
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"code": 429}, True),
+        ({"code": "429"}, True),
+        ({"type": "rate_limit_error"}, True),
+        ({"code": "rate_limit_exceeded"}, True),
+        ({"status": "RESOURCE_EXHAUSTED"}, True),
+        ({"error": {"status_code": "429"}}, True),
+        ({"message": "Google AI Studio: You exceeded your current quota."}, True),
+        ({"message": "Quota exceeded for metric: requests per minute"}, True),
+        ({"message": "Error code: 429"}, True),
+        ({"message": "Upstream returned status=429"}, True),
+        ("Upstream HTTP 429: Too Many Requests", True),
+        ({"message": "Request 429 failed with a network error"}, False),
+        ({"message": "Invalid input: 429 tokens", "param": "quota"}, False),
+        ({"code": "4290", "message": "Invalid code"}, False),
+        ({"message": "Error code: 4290"}, False),
+        ({"code": 403, "message": "Quota exceeded for metric: requests"}, False),
+        ({"message": "An error occurred during streaming"}, False),
+        ({"details": {"request_id": 429}, "input": "RESOURCE_EXHAUSTED"}, False),
+        ({"type": [], "code": {}, "error": None}, False),
+    ],
+)
+def test_stream_rate_limit_uses_error_fields_only(body, expected):
+    exc = APIError(
+        "An error occurred during streaming",
+        request=httpx.Request("POST", "https://example.invalid"),
+        body=body,
+    )
+    assert request_retry.is_rate_limit_error(exc) is expected
+
+
+def test_stream_rate_limit_does_not_override_unrelated_errors():
+    for exc in (
+        RuntimeError("HTTP 429: Too Many Requests"),
+        _http_error(400, "RESOURCE_EXHAUSTED"),
+        _http_error(503, "Upstream HTTP 429: Too Many Requests"),
+    ):
+        assert not request_retry.is_rate_limit_error(exc)
+
+
+def test_stream_daily_quota_preserves_reset_and_expiry(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(request_retry, "time", SimpleNamespace(monotonic=lambda: now))
+    exc = APIError(
+        "You exceeded your current quota.",
+        request=httpx.Request("POST", "https://example.invalid"),
+        body={
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {"quotaId": "GenerateRequestsPerDayPerProjectPerModel"},
+                {"retryDelay": "7200s"},
+            ],
+        },
+    )
+    assert request_retry.is_rate_limit_error(exc)
+    assert request_retry.mark_provider_rate_limited("stream", exc) == 7200
+    assert request_retry.provider_rate_limit_kind("stream") == "daily_quota"
+    now += 7200
+    assert request_retry.provider_rate_limit_remaining("stream") == 0
+    assert request_retry.provider_rate_limit_kind("stream") is None
 
 
 @pytest.mark.parametrize(

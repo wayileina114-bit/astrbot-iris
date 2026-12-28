@@ -76,6 +76,9 @@ from astrbot.core.provider.rate_limit_registry import (
     is_rate_limit_exception,
     is_rate_limit_text,
 )
+from astrbot.core.provider.sources.request_retry import (
+    is_rate_limit_error as _is_shared_rate_limit_error,
+)
 from astrbot.core.source_native_media import media_rejected
 from astrbot.core.utils.async_generator import iterate_in_task
 
@@ -1603,7 +1606,32 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
 
     @classmethod
     def _is_rate_limit_exception(cls, exc: BaseException) -> bool:
-        return is_rate_limit_exception(exc)
+        return is_rate_limit_exception(exc) or _is_shared_rate_limit_error(exc)
+
+    @classmethod
+    def _record_provider_request_error(
+        cls, provider_id: str, exc: Exception, *, tool_requery: bool = False
+    ) -> None:
+        """Record cooldown for future turns independently of replay eligibility.
+
+        Args:
+            provider_id: Active route, including a selected fallback.
+            exc: Failed request or stream. Never log the upstream body.
+            tool_requery: Whether the request was for tool parameters.
+        """
+        status = getattr(exc, "status_code", None) or getattr(
+            getattr(exc, "response", None), "status_code", None
+        )
+        detail = f" (status={status})" if isinstance(status, int) else ""
+        if cls._is_rate_limit_exception(exc):
+            duration = cls._mark_provider_rate_limited(provider_id, exc)
+            detail += f" rate_limit=True cooldown_s={duration:.0f}"
+        logger.warning(
+            "%s request error: %s%s",
+            "Tool re-query" if tool_requery else f"Chat Model {provider_id}",
+            type(exc).__name__,
+            detail,
+        )
 
     @staticmethod
     def _is_rate_limit_response(resp: LLMResponse) -> bool:
@@ -2113,17 +2141,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 if closing:
                     raise
                 last_exception = exc
-                status_code = getattr(exc, "status_code", None) or getattr(
-                    getattr(exc, "response", None), "status_code", None
-                )
-                if not has_stream_output and self._is_rate_limit_exception(exc):
-                    self._mark_provider_rate_limited(candidate_id, exc)
-                logger.warning(
-                    "Chat Model %s request error: %s%s",
-                    candidate_id,
-                    type(exc).__name__,
-                    f" (status={status_code})" if status_code is not None else "",
-                )
+                self._record_provider_request_error(candidate_id, exc)
                 error_usage = getattr(exc, "usage", None)
                 if has_stream_output or (
                     self.streaming
@@ -4153,15 +4171,10 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                         )
                         break
                     except Exception as exc:  # noqa: BLE001
-                        status_code = getattr(exc, "status_code", None) or getattr(
-                            getattr(exc, "response", None), "status_code", None
-                        )
-                        logger.warning(
-                            "Tool re-query request error: %s%s",
-                            type(exc).__name__,
-                            f" (status={status_code})"
-                            if status_code is not None
-                            else "",
+                        self._record_provider_request_error(
+                            self.provider.provider_config.get("id", "<unknown>"),
+                            exc,
+                            tool_requery=True,
                         )
                         usage = getattr(exc, "usage", None) or stream_usage
                         if usage is not None:

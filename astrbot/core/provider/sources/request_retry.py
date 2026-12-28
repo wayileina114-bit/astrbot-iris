@@ -50,6 +50,13 @@ _CUSTOM_RATE_LIMIT_KINDS: dict[int, dict[str, tuple[float, str]]] = {}
 _MAX_ERROR_TEXT_FRAGMENT_CHARS = 8192
 _MAX_ERROR_CHAIN_DEPTH = 5
 
+_STREAM_RATE_LIMIT_RE = re.compile(
+    r"(?i)(?:\bHTTP(?:/\d(?:\.\d)?)?\s+429\b|^429(?:\s*[:\-]|$)"
+    r"|\b(?:error code|status(?:[ _]code)?)\s*[:=]\s*429\b"
+    r"|\bRESOURCE_EXHAUSTED\b|\btoo many requests\b"
+    r"|\brate limit (?:exceeded|reached)\b"
+    r"|\byou exceeded your current quota\b|\bquota exceeded for (?:quota )?metric\b)"
+)
 _MINUTE_LIMIT_RE = re.compile(
     r"(?i)(?:\bper[\s_-]+minute\b|\brpm\b|\btpm\b|requests?perminute|tokens?perminute|每分钟)"
     r"|PerMinute"
@@ -341,9 +348,47 @@ def background_provider_call(provider_id: str) -> Iterator[None]:
 
 
 def is_rate_limit_error(error: BaseException) -> bool:
-    """Return True when ``error`` represents an HTTP 429 / RateLimitError."""
+    """Recognize HTTP 429 and equivalent errors inside a successful SSE response."""
     status_code = _get_status_code(error)
-    return status_code == 429 or type(error).__name__ == "RateLimitError"
+    if status_code == 429 or type(error).__name__ == "RateLimitError":
+        return True
+    if status_code is not None and status_code != 200:
+        return False
+
+    # The SDK raises APIError for an SSE error frame. Its code can be a
+    # string, and the frame may carry only a provider-specific diagnostic.
+    # Keep this separate from transport status so it cannot add HTTP retries.
+    if type(error).__name__ != "APIError":
+        return False
+    body = getattr(error, "body", None)
+    nested = body.get("error") if isinstance(body, dict) else None
+    messages = [body, nested]
+    limited = False
+    for source in (vars(error), body, nested):
+        if not isinstance(source, dict):
+            continue
+        messages.append(source.get("message"))
+        for key in ("code", "status", "status_code", "type"):
+            value = source.get(key)
+            if not isinstance(value, (str, int)):
+                continue
+            code = str(value).strip().lower()
+            if code in {
+                "429",
+                "resource_exhausted",
+                "rate_limit_exceeded",
+                "rate_limit_error",
+                "too_many_requests",
+                "insufficient_quota",
+            }:
+                limited = True
+            elif re.fullmatch(r"[45]\d\d", code):
+                return False
+    return limited or any(
+        _STREAM_RATE_LIMIT_RE.search(message[:_MAX_ERROR_TEXT_FRAGMENT_CHARS])
+        for message in messages
+        if isinstance(message, str)
+    )
 
 
 def is_daily_quota_exhausted_error(exc: BaseException) -> bool:
