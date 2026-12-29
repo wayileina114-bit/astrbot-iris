@@ -937,23 +937,37 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
             )
             assert await frame.evaluate("measured") == hidden
 
-            # 2) Return to MRI, start another animation, verify it settles with zero idle RAF loop
-            # under no-preference motion, and verify a backgrounded/scrolled-off canvas stops drawing.
+            # 2) Return to MRI under no-preference motion: calm ambient radar/comet animation
+            # continues past interactive settling at a throttled cadence (~30fps) instead of
+            # freezing after 1-2s, while blur and hidden/backgrounded states stop all work.
             await go(frame, "subconscious-mri")
             await frame.locator('button[title="缩小"]').click()
             await frame.wait_for_function(
                 "prev => measured.frames > prev.frames", arg=hidden
             )
             await page.wait_for_timeout(450)
-            settled = await frame.evaluate("measured")
+            running_a = await frame.evaluate("measured")
             await page.wait_for_timeout(350)
-            assert await frame.evaluate("measured") == settled
-
-            # Start a fresh zoom animation and immediately hide the iframe host (backgrounded/hidden).
-            await frame.locator('button[title="放大"]').click()
-            await frame.wait_for_function(
-                "prev => measured.frames > prev.frames", arg=settled
+            running_b = await frame.evaluate("measured")
+            frames_delta = running_b["frames"] - running_a["frames"]
+            paints_delta = running_b["paints"] - running_a["paints"]
+            assert paints_delta >= 4, f"Expected continuous ambient MRI animation, got {running_a} -> {running_b}"
+            assert paints_delta < frames_delta, (
+                f"Expected throttled ambient canvas paints (< frames), got paints={paints_delta}, frames={frames_delta}"
             )
+
+            # 3) Window blur pauses the ambient loop cleanly (0 frames/paints), focus resumes it.
+            await frame.evaluate("window.dispatchEvent(new Event('blur'))")
+            await page.wait_for_timeout(80)
+            blurred = await frame.evaluate("measured")
+            await page.wait_for_timeout(350)
+            assert await frame.evaluate("measured") == blurred
+            await frame.evaluate("window.dispatchEvent(new Event('focus'))")
+            await frame.wait_for_function(
+                "prev => measured.paints > prev.paints", arg=blurred
+            )
+
+            # 4) Hiding the iframe host (backgrounded/hidden) stops all RAF & canvas draws.
             await page.evaluate(
                 "document.querySelector('iframe').style.display = 'none'"
             )
@@ -963,6 +977,9 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
             assert await frame.evaluate("measured") == backgrounded
             await page.evaluate(
                 "document.querySelector('iframe').style.display = 'block'"
+            )
+            await frame.wait_for_function(
+                "prev => measured.paints > prev.paints", arg=backgrounded
             )
             await context.close()
 
