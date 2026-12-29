@@ -1,0 +1,341 @@
+From 580d23d3195a9867eb163776840e923fb5b2e1cc Mon Sep 17 00:00:00 2001
+From: wayileina114-bit <wayileina114-bit@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 22:34:31 +0800
+Subject: [PATCH] perf(windows): lower WebView2 memory target after tray hide
+ while keeping main document alive
+
+Hide the WebView2 controller when the main window is minimized/hidden to the
+Windows tray (including autostart hide) and switch ICoreWebView2_19 memory usage
+target level to LOW after 65 seconds of continuous hidden state, leaving time
+for the page's 60s cleanup timer without suspending scripts or disposing the
+controller. Restore NORMAL memory target and controller visibility when shown.
+---
+ src-tauri/Cargo.lock             |   1 +
+ src-tauri/Cargo.toml             |   1 +
+ src-tauri/src/lib.rs             |  22 +++-
+ src-tauri/src/setup.rs           |   7 +-
+ src-tauri/src/windows_webview.rs | 209 +++++++++++++++++++++++++++++++
+ 5 files changed, 237 insertions(+), 3 deletions(-)
+ create mode 100644 src-tauri/src/windows_webview.rs
+
+diff --git a/src-tauri/Cargo.lock b/src-tauri/Cargo.lock
+index 29a4fce..f758638 100644
+--- a/src-tauri/Cargo.lock
++++ b/src-tauri/Cargo.lock
+@@ -125,6 +125,7 @@ dependencies = [
+  "uuid",
+  "walkdir",
+  "webkit2gtk",
++ "webview2-com",
+  "windows",
+  "zip 9.0.5",
+ ]
+diff --git a/src-tauri/Cargo.toml b/src-tauri/Cargo.toml
+index 4e8c909..9c23f8a 100644
+--- a/src-tauri/Cargo.toml
++++ b/src-tauri/Cargo.toml
+@@ -71,6 +71,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
+ webkit2gtk = "2"
+ 
+ [target.'cfg(windows)'.dependencies]
++webview2-com = "0.38.2"
+ windows = { version = "0.61.2", features = [
+     "Win32_System_Threading",
+     "Win32_System_Console",
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 6996bed..ab0fb7f 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -19,6 +19,8 @@ mod tray;
+ mod utils;
+ mod validation;
+ mod webui_bridge;
++#[cfg(windows)]
++mod windows_webview;
+ 
+ use std::sync::RwLock;
+ use std::time::Duration;
+@@ -83,7 +85,7 @@ fn validate_window_state() {
+ /// when the app is re-activated.
+ fn show_or_recreate_main_window(app_handle: &tauri::AppHandle) {
+     if let Some(window) = app_handle.get_webview_window("main") {
+-        #[cfg(not(target_os = "macos"))]
++        #[cfg(not(any(target_os = "macos", windows)))]
+         let _ = window.unminimize();
+         show_main_window(&window);
+         return;
+@@ -108,6 +110,11 @@ fn show_main_window(window: &tauri::WebviewWindow) {
+ 
+     #[cfg(not(target_os = "macos"))]
+     {
++        #[cfg(windows)]
++        {
++            windows_webview::restore(window);
++            let _ = window.unminimize();
++        }
+         let _ = window.show();
+         let _ = window.set_focus();
+     }
+@@ -204,6 +211,10 @@ pub fn run() {
+         .manage(install_link::InstallLinkState::default())
+         .setup(|app| setup::on_setup(app))
+         .on_window_event(|window, event| {
++            #[cfg(windows)]
++            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
++                windows_webview::destroyed();
++            }
+             #[cfg(target_os = "macos")]
+             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                 macos_window::cancel_pending_hide();
+@@ -217,7 +228,14 @@ pub fn run() {
+                         macos_window::hide(window);
+                         return;
+                     }
+-                    let _ = window.hide();
++                    if window.hide().is_ok() {
++                        #[cfg(windows)]
++                        if window.label() == "main" {
++                            if let Some(main) = window.get_webview_window("main") {
++                                windows_webview::hidden(&main);
++                            }
++                        }
++                    }
+                 }
+             }
+         })
+diff --git a/src-tauri/src/setup.rs b/src-tauri/src/setup.rs
+index 74bd7b9..3033c0c 100644
+--- a/src-tauri/src/setup.rs
++++ b/src-tauri/src/setup.rs
+@@ -64,7 +64,12 @@ fn hide_window_for_autostart(app: &tauri::App) {
+         #[cfg(target_os = "macos")]
+         crate::macos_window::hide(&main_window.as_ref().window());
+ 
+-        #[cfg(not(target_os = "macos"))]
++        #[cfg(windows)]
++        if main_window.hide().is_ok() {
++            crate::windows_webview::hidden(&main_window);
++        }
++
++        #[cfg(not(any(target_os = "macos", windows)))]
+         let _ = main_window.hide();
+     }
+ }
+diff --git a/src-tauri/src/windows_webview.rs b/src-tauri/src/windows_webview.rs
+new file mode 100644
+index 0000000..06d4dfe
+--- /dev/null
++++ b/src-tauri/src/windows_webview.rs
+@@ -0,0 +1,209 @@
++//! Keep the main document alive while the native tray window is hidden.
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::time::Duration;
++
++use tauri::{Manager as _, WebviewWindow};
++use webview2_com::Microsoft::Web::WebView2::Win32::{
++    ICoreWebView2Controller, ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
++    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
++};
++use windows::core::{Interface as _, BOOL};
++
++// Leave the page's 60 s cleanup timer time to run. Never suspend scripts,
++// navigate away, or dispose the controller to reduce memory.
++const LOW_AFTER: Duration = Duration::from_secs(65);
++static MAIN: Lifecycle = Lifecycle::new();
++
++struct Lifecycle {
++    generation: AtomicU64,
++    low: AtomicBool,
++}
++
++impl Lifecycle {
++    const fn new() -> Self {
++        Self {
++            generation: AtomicU64::new(0),
++            low: AtomicBool::new(false),
++        }
++    }
++
++    fn advance(&self) -> u64 {
++        self.generation
++            .fetch_add(1, Ordering::SeqCst)
++            .wrapping_add(1)
++    }
++
++    fn current(&self, generation: u64) -> bool {
++        self.generation.load(Ordering::SeqCst) == generation
++    }
++
++    fn apply_low(&self, generation: u64, hidden: bool, lower: impl FnOnce() -> bool) {
++        if hidden && self.current(generation) && !self.low.load(Ordering::SeqCst) && lower() {
++            self.low.store(true, Ordering::SeqCst);
++        }
++    }
++
++    fn resume(&self, generation: u64, normal: impl FnOnce() -> bool, show: impl FnOnce()) {
++        if !self.current(generation) {
++            return;
++        }
++        if self.low.load(Ordering::SeqCst) && normal() {
++            self.low.store(false, Ordering::SeqCst);
++        }
++        // An unsupported memory hint must never prevent restoration.
++        show();
++    }
++}
++
++fn memory_target(controller: &ICoreWebView2Controller, low: bool) -> windows::core::Result<()> {
++    let level = if low {
++        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
++    } else {
++        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
++    };
++    // SAFETY: The controller and the optional interface stay on the UI thread.
++    unsafe {
++        controller
++            .CoreWebView2()?
++            .cast::<ICoreWebView2_19>()?
++            .SetMemoryUsageTargetLevel(level)
++    }
++}
++
++fn schedule_low(app: tauri::AppHandle, generation: u64) {
++    tauri::async_runtime::spawn(async move {
++        tokio::time::sleep(LOW_AFTER).await;
++        if !MAIN.current(generation) {
++            return;
++        }
++        let Some(window) = app.get_webview_window("main") else {
++            return;
++        };
++        let host = window.clone();
++        if let Err(error) = window.with_webview(move |view| {
++            let controller = view.controller();
++            let mut visible = BOOL::from(true);
++            // SAFETY: WebView2 writes to a local BOOL on its owning UI thread.
++            let hidden = matches!(host.is_visible(), Ok(false))
++                && unsafe { controller.IsVisible(&mut visible) }.is_ok()
++                && !visible.as_bool();
++            MAIN.apply_low(generation, hidden, || {
++                if let Err(error) = memory_target(&controller, true) {
++                    log::debug!("WebView2 Low target unavailable: {error}");
++                    return false;
++                }
++                true
++            });
++        }) {
++            log::debug!("Unable to dispatch WebView2 Low target: {error}");
++        }
++    });
++}
++
++pub(super) fn destroyed() {
++    MAIN.advance();
++    MAIN.low.store(false, Ordering::SeqCst);
++}
++
++pub(super) fn hidden(window: &WebviewWindow) {
++    let generation = MAIN.advance();
++    let host = window.clone();
++    if let Err(error) = window.with_webview(move |view| {
++        if !MAIN.current(generation) || !matches!(host.is_visible(), Ok(false)) {
++            return;
++        }
++        // SAFETY: Tauri supplies the live controller on its owning UI thread.
++        if let Err(error) = unsafe { view.controller().SetIsVisible(false) } {
++            log::warn!("Unable to hide WebView2: {error}");
++        } else {
++            schedule_low(host.app_handle().clone(), generation);
++        }
++    }) {
++        log::warn!("Unable to dispatch WebView2 hide: {error}");
++    }
++}
++
++pub(super) fn restore(window: &WebviewWindow) {
++    let generation = MAIN.advance();
++    if let Err(error) = window.with_webview(move |view| {
++        let controller = view.controller();
++        MAIN.resume(
++            generation,
++            || {
++                if let Err(error) = memory_target(&controller, false) {
++                    log::warn!("Unable to restore WebView2 Normal target: {error}");
++                    return false;
++                }
++                true
++            },
++            || {
++                // SAFETY: This callback runs on the controller's owning UI thread.
++                if let Err(error) = unsafe { controller.SetIsVisible(true) } {
++                    log::warn!("Unable to show WebView2: {error}");
++                }
++            },
++        );
++    }) {
++        log::warn!("Unable to dispatch WebView2 restore: {error}");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Lifecycle, LOW_AFTER};
++    use std::cell::{Cell, RefCell};
++
++    #[test]
++    fn low_requires_continuous_hidden_window_and_controller() {
++        assert_eq!(LOW_AFTER.as_secs(), 65);
++        let state = Lifecycle::new();
++        let first = state.advance();
++        let shown = state.advance();
++        let second = state.advance();
++        let unexpected = Cell::new(false);
++        let rejected = || {
++            unexpected.set(true);
++            false
++        };
++        state.apply_low(first, true, rejected);
++        state.resume(shown, rejected, || unexpected.set(true));
++        state.apply_low(second, false, rejected);
++        let calls = RefCell::new(Vec::new());
++        state.apply_low(second, true, || {
++            calls.borrow_mut().push("low");
++            true
++        });
++        state.apply_low(second, true, rejected);
++        assert!(!unexpected.get());
++        state.resume(
++            state.advance(),
++            || {
++                calls.borrow_mut().push("normal");
++                true
++            },
++            || calls.borrow_mut().push("show"),
++        );
++        assert_eq!(*calls.borrow(), ["low", "normal", "show"]);
++    }
++
++    #[test]
++    fn unsupported_or_failed_memory_hint_does_not_block_show() {
++        let state = Lifecycle::new();
++        let mut shows = 0;
++        state.apply_low(state.advance(), true, || false);
++        let mut normal_calls = 0;
++        state.resume(
++            state.advance(),
++            || {
++                normal_calls += 1;
++                true
++            },
++            || shows += 1,
++        );
++        assert_eq!(normal_calls, 0);
++        state.apply_low(state.advance(), true, || true);
++        state.resume(state.advance(), || false, || shows += 1);
++        state.resume(state.advance(), || true, || shows += 1);
++        assert_eq!(shows, 3);
++    }
++}
+-- 
+2.56.1.windows.2
+
