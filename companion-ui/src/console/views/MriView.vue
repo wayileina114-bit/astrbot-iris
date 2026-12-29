@@ -31,6 +31,7 @@ import MicroVial from '@shared/components/MicroVial.vue';
 import Sparkline from '@shared/components/Sparkline.vue';
 
 const props = defineProps<{
+  backgrounded?: boolean;
   bridge: PluginBridge | null;
   bridgeReady: boolean;
   theme: ThemePolarity;
@@ -222,10 +223,14 @@ const mriReduceMq = typeof window !== 'undefined' && typeof window.matchMedia ==
   : null;
 let mriReducedMotion = Boolean(mriReduceMq?.matches);
 let mriInView = true;
+let windowBlurred = false;
 let mriIo: IntersectionObserver | undefined;
 let animRaf: number | null = null;
 let animElapsedMs = 0;
 let lastAnimFrameMs: number | null = null;
+let lastDrawMs = 0;
+let forceDraw = false;
+const AMBIENT_FRAME_MS = 32;
 
 function getSpring(id: string): SpringOffset {
   let s = springOffsets.get(id);
@@ -259,9 +264,23 @@ function hasActiveSprings(): boolean {
   return false;
 }
 
-function needsAnimLoop(): boolean {
-  if (document.hidden || !mriInView || mriReducedMotion) return false;
+function hasInteractiveMotion(): boolean {
   return shockwaves.length > 0 || hasActiveSprings();
+}
+
+function hasAmbientMotion(): boolean {
+  return visibleNodes.value.length > 0;
+}
+
+function needsAnimLoop(): boolean {
+  if (document.hidden || props.backgrounded || !mriInView || mriReducedMotion || windowBlurred) {
+    return false;
+  }
+  const canvas = canvasRef.value;
+  if (!canvas || canvas.clientWidth <= 0 || canvas.clientHeight <= 0) {
+    return false;
+  }
+  return hasInteractiveMotion() || hasAmbientMotion();
 }
 
 function stopAnimLoop() {
@@ -302,8 +321,17 @@ function tickAnim(ts: number) {
     animElapsedMs += Math.min(50, Math.max(0, ts - lastAnimFrameMs));
   }
   lastAnimFrameMs = ts;
-  stepPhysics(ts);
-  draw(ts);
+  const interactive = hasInteractiveMotion();
+  if (interactive) {
+    stepPhysics(ts);
+  }
+  if (interactive || forceDraw || lastDrawMs === 0 || ts - lastDrawMs >= AMBIENT_FRAME_MS) {
+    forceDraw = false;
+    lastDrawMs = ts;
+    if (panAnimId === null) {
+      draw(ts);
+    }
+  }
   if (needsAnimLoop()) {
     animRaf = requestAnimationFrame(tickAnim);
   } else {
@@ -314,9 +342,12 @@ function tickAnim(ts: number) {
 function ensureAnimLoop() {
   if (animRaf !== null) return;
   if (!needsAnimLoop()) {
-    scheduleDraw();
+    if (!document.hidden && !props.backgrounded && mriInView) {
+      scheduleDraw();
+    }
     return;
   }
+  lastDrawMs = 0;
   animRaf = requestAnimationFrame(tickAnim);
 }
 let rafId: number | null = null;
@@ -699,6 +730,14 @@ function nodeRadius(n: MriNode) {
 }
 
 function scheduleDraw() {
+  const canvas = canvasRef.value;
+  if (document.hidden || props.backgrounded || !canvas || canvas.clientWidth <= 0 || canvas.clientHeight <= 0) {
+    return;
+  }
+  if (animRaf !== null) {
+    forceDraw = true;
+    return;
+  }
   if (rafId !== null) return;
   rafId = requestAnimationFrame(() => {
     rafId = null;
@@ -1270,6 +1309,10 @@ function hitTest(clientX: number, clientY: number): MriNode | null {
 function onPointerDown(e: PointerEvent) {
   stopHover();
   stopPanAnim();
+  if (windowBlurred && !document.hidden && !props.backgrounded) {
+    windowBlurred = false;
+    ensureAnimLoop();
+  }
   const hit = hitTest(e.clientX, e.clientY);
   if (hit) {
     const neighborIds: string[] = [];
@@ -1353,7 +1396,10 @@ function onPointerMove(e: PointerEvent) {
     if (nextId !== hoveredId.value) {
       hoveredId.value = nextId;
       if (rafId === null && animRaf === null) draw();
-      else ensureAnimLoop();
+      else {
+        forceDraw = true;
+        ensureAnimLoop();
+      }
     }
   });
 }
@@ -1536,11 +1582,13 @@ async function load() {
           if (matchedFocusNode) {
             focusNodeOnCanvas(matchedFocusNode.id, true);
           } else {
-            scheduleDraw();
+            forceDraw = true;
+            ensureAnimLoop();
           }
           emit('focusConsumed');
         } else {
-          scheduleDraw();
+          forceDraw = true;
+          ensureAnimLoop();
         }
       }
     } else {
@@ -1687,7 +1735,19 @@ function jumpNodeRoute(screen: ScreenId, node?: MriNode | null) {
   }
 }
 
-watch([visibleNodes, () => props.theme, drawerOpen], () => scheduleDraw());
+watch([visibleNodes, () => props.theme, drawerOpen], () => {
+  if (needsAnimLoop()) {
+    forceDraw = true;
+    ensureAnimLoop();
+  } else {
+    stopAnimLoop();
+    scheduleDraw();
+  }
+});
+watch(() => props.backgrounded, (hidden) => {
+  if (hidden) stopAnimLoop();
+  else ensureAnimLoop();
+});
 watch(() => props.refreshNonce, () => { void load(); });
 watch(() => props.bridgeReady, (ready) => { if (ready) void load(); });
 watch(() => props.focusNodeId, (rawId) => {
@@ -1720,8 +1780,18 @@ function onFullscreenChange() {
 }
 
 function onMriVisibility() {
-  if (document.hidden) stopAnimLoop();
+  if (document.hidden || props.backgrounded) stopAnimLoop();
   else if (needsAnimLoop()) ensureAnimLoop();
+}
+
+function onMriWindowBlur() {
+  windowBlurred = true;
+  stopAnimLoop();
+}
+
+function onMriWindowFocus() {
+  windowBlurred = false;
+  ensureAnimLoop();
 }
 
 function onMriReducedMotion(ev: MediaQueryListEvent) {
@@ -1739,7 +1809,15 @@ function onMriReducedMotion(ev: MediaQueryListEvent) {
 onMounted(() => {
   if (props.bridgeReady) void load();
   if (canvasRef.value && typeof ResizeObserver === 'function') {
-    ro = new ResizeObserver(() => scheduleDraw());
+    ro = new ResizeObserver(() => {
+      if (needsAnimLoop()) {
+        forceDraw = true;
+        ensureAnimLoop();
+      } else {
+        stopAnimLoop();
+        scheduleDraw();
+      }
+    });
     ro.observe(canvasRef.value);
   }
   if (canvasRef.value && typeof IntersectionObserver === 'function') {
@@ -1751,6 +1829,8 @@ onMounted(() => {
     mriIo.observe(canvasRef.value);
   }
   document.addEventListener('visibilitychange', onMriVisibility);
+  window.addEventListener('blur', onMriWindowBlur);
+  window.addEventListener('focus', onMriWindowFocus);
   mriReduceMq?.addEventListener?.('change', onMriReducedMotion);
   window.addEventListener('keydown', exitExpanded, true);
   document.addEventListener('fullscreenchange', onFullscreenChange);
@@ -1765,6 +1845,8 @@ onBeforeUnmount(() => {
   ro?.disconnect();
   mriIo?.disconnect();
   document.removeEventListener('visibilitychange', onMriVisibility);
+  window.removeEventListener('blur', onMriWindowBlur);
+  window.removeEventListener('focus', onMriWindowFocus);
   mriReduceMq?.removeEventListener?.('change', onMriReducedMotion);
   window.removeEventListener('keydown', exitExpanded, true);
   document.removeEventListener('fullscreenchange', onFullscreenChange);

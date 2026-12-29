@@ -1149,6 +1149,7 @@ onBeforeUnmount(() => {
       <MriView
         v-else-if="instrument === 'mri'"
         key="mri"
+        :backgrounded="pageHidden"
         :bridge="bridge"
         :bridge-ready="bridgeReady"
         :theme="theme"

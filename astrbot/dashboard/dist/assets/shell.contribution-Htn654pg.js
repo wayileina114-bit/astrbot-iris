@@ -1,1 +1,0 @@
-import{P as r}from"./index-D-kOCxt8.js";import{r as e}from"./_.contribution-D-Am2gNA.js";import"./editor.api-DndYuI3d.js";e({id:"shell",extensions:[".sh",".bash"],aliases:["Shell","sh"],loader:()=>r(()=>import("./shell-CX-rkNHf.js"),[])});

@@ -1,0 +1,1 @@
+import o from"./CodeBlockNode-DIXcZyMx.js";import"./index-BfuMOXVj.js";import"./index-Cahmyy3g.js";import"./safeRaf-DGuzXxDK.js";import"./CodeBlockShell.vue_vue_type_style_index_0_lang-BzvWBpft.js";o.install=t=>{t.component(o.__name,o)};export{o as default};

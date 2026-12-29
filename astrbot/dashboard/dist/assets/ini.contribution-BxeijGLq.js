@@ -1,1 +1,0 @@
-import{P as i}from"./index-D-kOCxt8.js";import{r}from"./_.contribution-D-Am2gNA.js";import"./editor.api-DndYuI3d.js";r({id:"ini",extensions:[".ini",".properties",".gitconfig"],filenames:["config",".gitattributes",".gitconfig",".editorconfig"],aliases:["Ini","ini"],loader:()=>i(()=>import("./ini-Drc7WvVn.js"),[])});
