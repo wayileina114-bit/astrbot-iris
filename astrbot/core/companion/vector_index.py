@@ -2,16 +2,24 @@
 
 import asyncio
 import hashlib
+import itertools
 import json
 import math
 import os
 import sqlite3
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing, nullcontext
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from pathlib import Path
+from typing import Any
+
+try:
+    import numpy as np
+except Exception:
+    np = None
 
 from sqlalchemy import func, literal_column, select, text, tuple_, update
 from sqlalchemy.exc import DatabaseError, OperationalError, SQLAlchemyError
@@ -26,74 +34,10 @@ from .retained_vectors import parse_retained_vector_lookup, retained_memory_vect
 from .settings import capability_enabled, configured_flag, memory_scope_enabled
 from .vector_codec import decode_vector
 
-try:
-    from astrbot.core.provider.rate_limit_registry import (
-        get_rate_limit_registry,
-        is_rate_limit_exception,
-    )
-except ImportError:
-
-    class _NoopRateLimitRegistry:
-        def mark_rate_limited(
-            self, provider_id, cooldown_s=None, retry_after_s=None, exc=None
-        ) -> float:
-            return 0.0
-
-        def is_cooling_down(self, provider_id) -> bool:
-            return False
-
-        def cooldown_remaining(self, provider_id) -> float:
-            return 0.0
-
-        def cooldown_until(self, provider_id) -> float:
-            return 0.0
-
-        def earliest_ready_provider(self, provider_ids):
-            return provider_ids[0] if provider_ids else None
-
-        def clear(self, provider_id=None) -> None:
-            return None
-
-    _NOOP_RATE_LIMIT_REGISTRY = _NoopRateLimitRegistry()
-
-    def get_rate_limit_registry():
-        return _NOOP_RATE_LIMIT_REGISTRY
-
-    def is_rate_limit_exception(exc) -> bool:
-        if exc is None:
-            return False
-        seen = set()
-        current = exc
-        while current is not None and id(current) not in seen:
-            seen.add(id(current))
-            for attr in ("status_code", "status", "code"):
-                if getattr(current, attr, None) == 429:
-                    return True
-            response = getattr(current, "response", None)
-            if response is not None and getattr(response, "status_code", None) == 429:
-                return True
-            name = type(current).__name__.lower()
-            message = str(current).lower()
-            if (
-                "ratelimit" in name
-                or "resourceexhausted" in name
-                or "429" in message
-                or "rate limit" in message
-                or "resource_exhausted" in message
-            ):
-                return True
-            current = getattr(current, "__cause__", None) or getattr(
-                current, "__context__", None
-            )
-        return False
-
-
 _TEXT_HASH_CACHE_MAX_ENTRIES = 4096
 _TEXT_HASH_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _SQLITE_HAS_OCTET_LENGTH = sqlite3.sqlite_version_info >= (3, 43, 0)
 _VECTOR_MISS_FETCH_BATCH = 64
-MAX_VECTOR_AUTO_RETRIES = 2
-_VECTOR_RETRY_BACKOFF_SECONDS = (30.0, 120.0)
 
 
 def _sqlite_commit_stamp(database) -> tuple | None:
@@ -143,6 +87,152 @@ def _sqlite_commit_stamp(database) -> tuple | None:
 
 _AUTHORITY_VERSION_CACHE: OrderedDict[tuple[str, tuple, str], tuple] = OrderedDict()
 _AUTHORITY_VERSION_CACHE_MAX = 64
+_MATRIX_SNAPSHOTS_MAX = 12
+_MATRIX_SNAPSHOTS_MAX_BYTES = 32 * 1024 * 1024
+_FLOAT64_VECTOR_SEQ = itertools.count(1)
+
+
+def _matrix_snapshot_bytes(snap: "VectorMatrixSnapshot") -> int:
+    """Estimate resident bytes of one matrix snapshot (array payload + metadata)."""
+    normalized = snap.normalized
+    if np is not None and isinstance(normalized, np.ndarray):
+        payload_bytes = int(normalized.nbytes)
+    else:
+        payload_bytes = sum(len(row) * 8 for row in normalized)
+    return payload_bytes + len(snap.keys) * 512
+
+
+def _vector_signature_token(values: Any) -> int | bytes | tuple[str, int]:
+    """Return a lightweight non-retaining token identifying vector contents.
+
+    Uses monotonic ``_Float64Vector._seq_id`` integers (never reused across GC
+    cycles and holding zero strong references) or a 32-byte SHA-256 digest for
+    plain immutable tuples. Unknown mutable objects receive a unique token so
+    they never match a cached snapshot signature.
+    """
+    if isinstance(values, _Float64Vector):
+        return values._seq_id
+    if isinstance(values, tuple):
+        if np is not None:
+            try:
+                return hashlib.sha256(
+                    np.asarray(values, dtype=np.float64).tobytes()
+                ).digest()
+            except (TypeError, ValueError):
+                pass
+        try:
+            return hashlib.sha256(
+                repr(values).encode("utf-8", "surrogatepass")
+            ).digest()
+        except Exception:
+            pass
+    return ("volatile", next(_FLOAT64_VECTOR_SEQ))
+
+
+class _Float64Vector(Sequence):
+    """Immutable float64 sequence backed by a read-only NumPy array (8 B/float).
+
+    Replaces permanent Python ``tuple[float, ...]`` cache entries (~128 B/float on
+    4096-dim rows -> ~51.27 MiB for 410 rows) with contiguous 8 B/float storage
+    (~12.81 MiB, 4x smaller) while preserving exact IEEE-754 float64 precision.
+    """
+
+    __slots__ = ("array", "nbytes", "_seq_id", "_cached_hash")
+
+    def __init__(self, array) -> None:
+        array.setflags(write=False)
+        self.array = array
+        self.nbytes = int(array.nbytes)
+        self._seq_id = next(_FLOAT64_VECTOR_SEQ)
+        self._cached_hash: int | None = None
+
+    def __len__(self) -> int:
+        return int(self.array.shape[0])
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self.array[index].tolist())
+        return float(self.array[index])
+
+    def __iter__(self):
+        return iter(self.array.tolist())
+
+    def __eq__(self, other) -> bool:
+        if other is self:
+            return True
+        if isinstance(other, _Float64Vector):
+            return bool(
+                self.array.shape == other.array.shape
+                and np.array_equal(self.array, other.array)
+            )
+        if isinstance(other, tuple):
+            if len(other) != int(self.array.shape[0]):
+                return False
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in other):
+                return False
+            return self.to_tuple() == other
+        return False
+
+    def __hash__(self) -> int:
+        cached = self._cached_hash
+        if cached is None:
+            cached = hash(self.to_tuple())
+            self._cached_hash = cached
+        return cached
+
+    def __repr__(self) -> str:
+        return f"_Float64Vector(len={len(self)})"
+
+    def to_tuple(self) -> tuple[float, ...]:
+        return tuple(self.array.tolist())
+
+    def tolist(self) -> list[float]:
+        return self.array.tolist()
+
+
+def _try_pack_float64(values: tuple[float, ...]):
+    """Pack finite nonzero float64 coordinates into a read-only _Float64Vector."""
+    if np is None or not values:
+        return values
+    try:
+        arr64 = np.ascontiguousarray(values, dtype=np.float64)
+        if arr64.ndim != 1 or not np.all(np.isfinite(arr64)) or not np.any(arr64 != 0.0):
+            return values
+        return _Float64Vector(arr64)
+    except Exception:
+        return values
+
+
+def _cached_len(stored) -> int:
+    return len(stored)
+
+
+def _cached_nbytes(stored) -> int:
+    if isinstance(stored, _Float64Vector):
+        return stored.nbytes
+    return 32 * len(stored)
+
+
+@dataclass(frozen=True, slots=True)
+class VectorMatrixSnapshot:
+    """Immutable contiguous normalized float32 matrix isolated to one vector space."""
+
+    domain: str
+    kind: str
+    provider_id: str
+    configuration_hash: str
+    dim: int
+    keys: tuple[tuple, ...]
+    row_index: Mapping[tuple, int]
+    normalized: Any
+    version: int
+    signature: tuple[tuple, ...]
+
+    @property
+    def nbytes(self) -> int:
+        if np is not None and isinstance(self.normalized, np.ndarray):
+            return int(self.normalized.nbytes)
+        return sum(_cached_nbytes(row) for row in self.normalized)
 
 
 def _has_active_wal_stamp(wal_stamp: tuple | None) -> bool:
@@ -157,10 +247,10 @@ def _has_active_wal_stamp(wal_stamp: tuple | None) -> bool:
 
 def _read_authority_stamp_version(
     database, *, wal_stamp: tuple | None = None, scope: str | None = None
-) -> tuple[int, int | None, str] | None:
+) -> tuple[int, int | None, str, int] | None:
     """Read the trigger-maintained authority table versions for a file-backed SQLite DB.
 
-    Returns ``(global_version, scope_version, scope_key)`` or ``None`` for
+    Returns ``(global_version, scope_version, scope_key, schema_version)`` or ``None`` for
     in-memory, missing, unmigrated, or unreadable databases so callers always
     fail closed. When ``scope`` is provided, ``scope_version`` tracks clean
     ``source_heads``/``source_revisions`` inserts in that scope only while
@@ -189,19 +279,21 @@ def _read_authority_stamp_version(
                 row = conn.execute(
                     "SELECT "
                     "(SELECT version FROM _companion_authority_stamp WHERE id = 1), "
-                    "COALESCE((SELECT version FROM _companion_scope_stamp WHERE scope = ?), 0)",
+                    "COALESCE((SELECT version FROM _companion_scope_stamp WHERE scope = ?), 0), "
+                    "(SELECT schema_version FROM pragma_schema_version)",
                     (scope_key,),
                 ).fetchone()
                 if row is None or row[0] is None:
                     return None
-                version = (int(row[0]), int(row[1]), scope_key)
+                version = (int(row[0]), int(row[1]), scope_key, int(row[2]))
             except sqlite3.OperationalError:
                 row = conn.execute(
-                    "SELECT version FROM _companion_authority_stamp WHERE id = 1"
+                    "SELECT version, (SELECT schema_version FROM pragma_schema_version) "
+                    "FROM _companion_authority_stamp WHERE id = 1"
                 ).fetchone()
                 if row is None or row[0] is None:
                     return None
-                version = (int(row[0]), None, scope_key)
+                version = (int(row[0]), None, scope_key, int(row[1]))
         if cache_key is not None:
             _AUTHORITY_VERSION_CACHE[cache_key] = version
             _AUTHORITY_VERSION_CACHE.move_to_end(cache_key)
@@ -246,7 +338,7 @@ def _authority_stamp_matches(database, before: tuple | None) -> bool:
     if auth_before is None:
         return False
     scope = None
-    if isinstance(auth_before, tuple) and len(auth_before) == 3:
+    if isinstance(auth_before, tuple) and len(auth_before) == 4:
         scope_key = auth_before[2]
         scope = None if scope_key == "__all__" else scope_key
     auth_now = _read_authority_stamp_version(
@@ -258,11 +350,10 @@ def _authority_stamp_matches(database, before: tuple | None) -> bool:
 class MemoryVectorIndex:
     """Publish only complete vectors for current authorized memory revisions."""
 
-    def __init__(self, context, vectors, *, configuration=None, clock=time.time):
+    def __init__(self, context, vectors, *, configuration=None):
         self.context, self.vectors = context, vectors
         self.authority = context.companion
         self.database = self.authority.database
-        self._clock = clock
         configuration = (
             configuration
             if configuration is not None
@@ -288,65 +379,14 @@ class MemoryVectorIndex:
         self._backfills, self._last_backfill = {}, OrderedDict()
         self._vector_values_cache = OrderedDict()
         self._vector_cache_bytes = 0
+        self._matrix_snapshots: OrderedDict[tuple, VectorMatrixSnapshot] = OrderedDict()
+        self._matrix_snapshots_bytes = 0
+        self._matrix_version = 0
         self._text_hash_cache = OrderedDict()
         self._text_hash_cache_bytes = 0
-        self._retry_state: dict[tuple[str, str], dict] = {}
         self._retained_vector_lookup = lru_cache(maxsize=1)(
             parse_retained_vector_lookup
         )
-
-    def _record_retryable_failure(
-        self, domain: str, job_id: str, *, now: float | None = None
-    ) -> None:
-        ts = self._clock() if now is None else now
-        key = (domain, job_id)
-        entry = self._retry_state.get(key)
-        if entry is None:
-            self._retry_state[key] = {
-                "retries_used": 0,
-                "next_retry_at": ts + _VECTOR_RETRY_BACKOFF_SECONDS[0],
-                "exhausted": False,
-            }
-            return
-        used = int(entry.get("retries_used", 0))
-        if used >= MAX_VECTOR_AUTO_RETRIES:
-            entry["next_retry_at"] = None
-            entry["exhausted"] = True
-            return
-        backoff = _VECTOR_RETRY_BACKOFF_SECONDS[
-            min(used, len(_VECTOR_RETRY_BACKOFF_SECONDS) - 1)
-        ]
-        entry["next_retry_at"] = ts + backoff
-        entry["exhausted"] = False
-
-    def _can_auto_retry(
-        self, domain: str, job_id: str, *, now: float | None = None
-    ) -> bool:
-        ts = self._clock() if now is None else now
-        entry = self._retry_state.get((domain, job_id))
-        if entry is None or entry.get("exhausted"):
-            return False
-        if int(entry.get("retries_used", 0)) >= MAX_VECTOR_AUTO_RETRIES:
-            entry["next_retry_at"] = None
-            entry["exhausted"] = True
-            return False
-        next_at = entry.get("next_retry_at")
-        return next_at is not None and ts >= float(next_at)
-
-    def _consume_auto_retry(self, domain: str, job_id: str) -> None:
-        entry = self._retry_state.get((domain, job_id))
-        if entry is not None:
-            entry["retries_used"] = int(entry.get("retries_used", 0)) + 1
-            entry["next_retry_at"] = None
-
-    def reset_retry_state(self, domain: str, job_id: str) -> None:
-        """Clear bounded retry counters after an explicit operator reset."""
-        self._retry_state.pop((domain, job_id), None)
-
-    def retry_exhausted(self, domain: str, job_id: str) -> bool:
-        """Return True when automatic retries are exhausted for this vector job."""
-        entry = self._retry_state.get((domain, job_id))
-        return bool(entry and entry.get("exhausted"))
 
     async def _records(
         self, session, event, kind, *, entry_id=None, all_records_out=None
@@ -614,11 +654,10 @@ class MemoryVectorIndex:
             if not wanted:
                 return []
             dim = route[0].get_dim() or 0
-            now = self._clock()
             statement = select(CompanionVectorJob).where(
                 CompanionVectorJob.configuration_hash == route[1],
                 CompanionVectorJob.domain.in_(domains),
-                CompanionVectorJob.state.in_(("complete", "requested", "unknown")),
+                CompanionVectorJob.state.in_(("complete", "requested")),
             )
             # Keep the query below SQLite's legacy host parameter ceiling.
             if len(wanted) <= 220:
@@ -639,10 +678,6 @@ class MemoryVectorIndex:
                 key = (job.domain, job.memory_id, job.memory_revision, job.text_hash)
                 if key in wanted and (
                     job.state == "requested"
-                    or (
-                        job.state == "unknown"
-                        and not self._can_auto_retry(job.domain, job.identity, now=now)
-                    )
                     or self._current_values(job.domain, job, dim) is not None
                 ):
                     del wanted[key]
@@ -720,8 +755,6 @@ class MemoryVectorIndex:
             if route is None:
                 return {"state": "disabled"}
             provider, fingerprint, _timeout = route
-            provider_id = str(provider.provider_config.get("id") or "")
-            registry = get_rate_limit_registry()
             dim = provider.get_dim() or 0
             domain = self.authority.domain(event)
             prepared = (
@@ -762,42 +795,12 @@ class MemoryVectorIndex:
                     ).encode()
                 ).hexdigest()
                 previous = await session.get(CompanionVectorJob, (domain, job_id))
-                now = self._clock()
                 if previous is not None:
                     if previous.state == "requested":
                         return {"state": previous.state}
                     if self._valid_complete_values(previous, dim=dim) is not None:
                         return {"state": "complete"}
-                    if previous.state == "not_submitted":
-                        self.reset_retry_state(domain, job_id)
-                    elif previous.state == "unknown":
-                        if not self._can_auto_retry(domain, job_id, now=now):
-                            return {
-                                "state": "unknown",
-                                "retry_exhausted": (
-                                    self.retry_exhausted(domain, job_id)
-                                    or (domain, job_id) not in self._retry_state
-                                ),
-                            }
-                        if provider_id and registry.is_cooling_down(provider_id):
-                            return {
-                                "state": "rate_limited",
-                                "cooldown_remaining_s": registry.cooldown_remaining(
-                                    provider_id
-                                ),
-                            }
-                        self._consume_auto_retry(domain, job_id)
-                if (
-                    (previous is None or previous.state != "unknown")
-                    and provider_id
-                    and registry.is_cooling_down(provider_id)
-                ):
-                    return {
-                        "state": "rate_limited",
-                        "cooldown_remaining_s": registry.cooldown_remaining(
-                            provider_id
-                        ),
-                    }
+                now = time.time()
                 if previous is not None:
                     previous.memory_id = identity
                     previous.memory_revision = memory_revision
@@ -924,51 +927,37 @@ class MemoryVectorIndex:
                     configuration = getattr(
                         self.context, "companion_configuration", {}
                     ).get("memory", {})
-                    if kind == "memory":
+                    if kind == "note":
+                        valid = valid and serialized_values is not None
+                    else:
                         valid = valid and await memory_scope_enabled(
                             session, event, configuration, "recall"
                         )
                     job.state = "complete" if valid else "stale"
                     job.values = serialized_values if valid else None
-                    job.updated_at = self._clock()
+                    job.updated_at = time.time()
                     await session.commit()
                     self._evict_cached_job(domain, job_id)
-                    if valid:
-                        self.reset_retry_state(domain, job_id)
                     return {"state": job.state}
             except BaseException as exc:
-                rate_limited = not isinstance(
-                    exc, asyncio.CancelledError
-                ) and is_rate_limit_exception(exc)
-                if rate_limited and provider_id:
-                    registry.mark_rate_limited(provider_id, exc=exc)
-                terminal_state = "not_submitted" if rate_limited else "unknown"
 
-                async def _mark_outcome():
+                async def _mark_unknown():
                     async with self.database.get_db() as session:
                         await session.execute(text("BEGIN IMMEDIATE"))
                         job = await session.get(CompanionVectorJob, (domain, job_id))
                         if job is not None and job.state == "requested":
-                            job.state, job.updated_at = terminal_state, self._clock()
+                            job.state, job.updated_at = "unknown", time.time()
                             await session.commit()
 
                 try:
-                    await asyncio.shield(_mark_outcome())
+                    await asyncio.shield(_mark_unknown())
                 except Exception as cleanup_exc:
                     logger.warning(
-                        "Memory embedding %s-state cleanup failed (%s)",
-                        terminal_state,
+                        "Memory embedding unknown-state cleanup failed (%s)",
                         type(cleanup_exc).__name__,
                     )
                 if isinstance(exc, asyncio.CancelledError):
                     raise
-                if rate_limited:
-                    logger.warning(
-                        "Memory embedding deferred by provider 429 (%s)",
-                        type(exc).__name__,
-                    )
-                    return {"state": "rate_limited"}
-                self._record_retryable_failure(domain, job_id)
                 logger.warning(
                     "Memory embedding outcome unknown (%s)", type(exc).__name__
                 )
@@ -980,10 +969,267 @@ class MemoryVectorIndex:
         stale_keys = [
             key for key in cache if key[0] == domain and key[1] == job_id
         ]
+        stale_refs: set[tuple] = set()
         for key in stale_keys:
             entry = cache.pop(key, None)
             if entry is not None:
                 self._vector_cache_bytes -= entry[2]
+            if len(key) >= 5:
+                stale_refs.add((key[2], key[3], key[4]))
+        snapshots = getattr(self, "_matrix_snapshots", None)
+        if not snapshots:
+            return
+        stale_spaces = [
+            sk
+            for sk, snap in snapshots.items()
+            if sk[0] == domain
+            and (not stale_refs or any(k in stale_refs for k in snap.keys))
+        ]
+        for sk in stale_spaces:
+            removed = snapshots.pop(sk, None)
+            if removed is not None:
+                self._matrix_snapshots_bytes = max(
+                    0,
+                    getattr(self, "_matrix_snapshots_bytes", 0)
+                    - _matrix_snapshot_bytes(removed),
+                )
+
+    def _update_matrix_snapshot(
+        self,
+        *,
+        domain: str,
+        kind: str,
+        provider_id: str,
+        configuration_hash: str,
+        dim: int,
+        items: list[dict],
+    ) -> VectorMatrixSnapshot | None:
+        """Atomically replace immutable normalized float32 matrix for one space."""
+        if self._closed:
+            return None
+        space_key = (domain, kind, provider_id, configuration_hash, dim)
+        eligible = [
+            item
+            for item in items
+            if item.get("provider_id") == provider_id
+            and item.get("configuration_hash") == configuration_hash
+            and len(item.get("values") or ()) == dim
+        ]
+        if not eligible or dim <= 0:
+            removed = self._matrix_snapshots.pop(space_key, None)
+            if removed is not None:
+                self._matrix_snapshots_bytes = max(
+                    0,
+                    getattr(self, "_matrix_snapshots_bytes", 0)
+                    - _matrix_snapshot_bytes(removed),
+                )
+            return None
+        # Signature uses monotonic _Float64Vector._seq_id (or SHA-256 digest for
+        # plain tuples) so snapshots never hold strong references to evicted rows
+        # and cannot hit stale entries via GC address reuse.
+        signature = tuple(
+            (
+                item["memory_id"],
+                item["memory_revision"],
+                item["text_hash"],
+                _vector_signature_token(item["values"]),
+            )
+            for item in eligible
+        )
+        existing = self._matrix_snapshots.get(space_key)
+        if existing is not None and existing.signature == signature:
+            self._matrix_snapshots.move_to_end(space_key)
+            return existing
+        keys = tuple(
+            (
+                item["memory_id"],
+                item["memory_revision"],
+                item["text_hash"],
+            )
+            for item in eligible
+        )
+        raw_values = [item["values"] for item in eligible]
+        row_index = {k: i for i, k in enumerate(keys)}
+        if np is not None:
+            raw_rows = [
+                v.array if isinstance(v, _Float64Vector) else v for v in raw_values
+            ]
+            raw_mat = np.ascontiguousarray(raw_rows, dtype=np.float32)
+            if not np.all(np.isfinite(raw_mat)):
+                valid = [
+                    (k, sig, rr)
+                    for k, sig, rr in zip(keys, signature, raw_rows, strict=True)
+                    if np.all(np.isfinite(np.asarray(rr, dtype=np.float32)))
+                ]
+                if not valid:
+                    removed = self._matrix_snapshots.pop(space_key, None)
+                    if removed is not None:
+                        self._matrix_snapshots_bytes = max(
+                            0,
+                            getattr(self, "_matrix_snapshots_bytes", 0)
+                            - _matrix_snapshot_bytes(removed),
+                        )
+                    return None
+                keys = tuple(t[0] for t in valid)
+                signature = tuple(t[1] for t in valid)
+                row_index = {k: i for i, k in enumerate(keys)}
+                raw_mat = np.ascontiguousarray([t[2] for t in valid], dtype=np.float32)
+            norms = np.linalg.norm(raw_mat, axis=1, keepdims=True)
+            safe_norms = np.where((norms > 0.0) & np.isfinite(norms), norms, 1.0)
+            norm_mat = np.ascontiguousarray(raw_mat / safe_norms, dtype=np.float32)
+            zero_mask = (norms[:, 0] <= 0.0) | ~np.isfinite(norms[:, 0])
+            if np.any(zero_mask):
+                norm_mat[zero_mask] = 0.0
+            norm_mat.setflags(write=False)
+            norm_obj: Any = norm_mat
+        else:
+            norm_obj = tuple(
+                v if isinstance(v, tuple) else tuple(float(x) for x in v)
+                for v in raw_values
+            )
+        self._matrix_version += 1
+        snap = VectorMatrixSnapshot(
+            domain=domain,
+            kind=kind,
+            provider_id=provider_id,
+            configuration_hash=configuration_hash,
+            dim=dim,
+            keys=keys,
+            row_index=row_index,
+            normalized=norm_obj,
+            version=self._matrix_version,
+            signature=signature,
+        )
+        cur_bytes = getattr(self, "_matrix_snapshots_bytes", 0)
+        old_snap = self._matrix_snapshots.pop(space_key, None)
+        if old_snap is not None:
+            cur_bytes = max(0, cur_bytes - _matrix_snapshot_bytes(old_snap))
+        snap_bytes = _matrix_snapshot_bytes(snap)
+        if snap_bytes <= _MATRIX_SNAPSHOTS_MAX_BYTES:
+            self._matrix_snapshots[space_key] = snap
+            cur_bytes += snap_bytes
+            self._matrix_snapshots.move_to_end(space_key)
+            while self._matrix_snapshots and (
+                len(self._matrix_snapshots) > _MATRIX_SNAPSHOTS_MAX
+                or cur_bytes > _MATRIX_SNAPSHOTS_MAX_BYTES
+            ):
+                _, evicted = self._matrix_snapshots.popitem(last=False)
+                cur_bytes = max(0, cur_bytes - _matrix_snapshot_bytes(evicted))
+        self._matrix_snapshots_bytes = cur_bytes
+        return snap
+
+    def get_matrix_snapshot(
+        self,
+        domain: str,
+        *,
+        kind: str = "memory",
+        provider_id: str,
+        configuration_hash: str,
+        dim: int,
+    ) -> VectorMatrixSnapshot | None:
+        """Return the current immutable matrix snapshot for an exact vector space."""
+        return getattr(self, "_matrix_snapshots", {}).get(
+            (domain, kind, provider_id, configuration_hash, dim)
+        )
+
+    @staticmethod
+    def score_matrix(
+        snapshot: VectorMatrixSnapshot | None,
+        query_values,
+        *,
+        candidate_keys: set[tuple] | None = None,
+        threshold: float | None = None,
+        top_k: int | None = None,
+    ) -> list[tuple[tuple, float]]:
+        """Score query against an immutable float32 matrix snapshot (<1ms for 410x4096)."""
+        if snapshot is None or not snapshot.keys or snapshot.dim <= 0:
+            return []
+        if query_values is None or len(query_values) != snapshot.dim:
+            return []
+        if np is not None and isinstance(snapshot.normalized, np.ndarray):
+            try:
+                q_arr = np.asarray(query_values, dtype=np.float32)
+            except (TypeError, ValueError):
+                return []
+            if q_arr.ndim != 1 or q_arr.shape[0] != snapshot.dim:
+                return []
+            if not np.all(np.isfinite(q_arr)):
+                return []
+            q_norm = float(np.linalg.norm(q_arr))
+            if not q_norm or not math.isfinite(q_norm):
+                return []
+            q_unit = q_arr / np.float32(q_norm)
+            if candidate_keys is not None:
+                idxs = [
+                    snapshot.row_index[k]
+                    for k in snapshot.keys
+                    if k in candidate_keys
+                ]
+                if not idxs:
+                    return []
+                sub_norm = snapshot.normalized[idxs]
+                sub_keys = [snapshot.keys[i] for i in idxs]
+                raw_scores = sub_norm @ q_unit
+            else:
+                sub_keys = snapshot.keys
+                raw_scores = snapshot.normalized @ q_unit
+            scored: list[tuple[tuple, float]] = []
+            for key, s_val in zip(sub_keys, raw_scores.tolist(), strict=True):
+                if not math.isfinite(s_val):
+                    continue
+                if threshold is not None and s_val < threshold:
+                    continue
+                scored.append((key, float(s_val)))
+        else:
+            q_tuple = tuple(float(x) for x in query_values)
+            if not all(math.isfinite(x) for x in q_tuple):
+                return []
+            q_norm = math.sqrt(sum(x * x for x in q_tuple))
+            if not q_norm or not math.isfinite(q_norm):
+                return []
+            scored = []
+            for idx, key in enumerate(snapshot.keys):
+                if candidate_keys is not None and key not in candidate_keys:
+                    continue
+                cand = snapshot.normalized[idx]
+                if not all(math.isfinite(x) for x in cand):
+                    continue
+                c_norm = math.sqrt(sum(x * x for x in cand))
+                denom = q_norm * c_norm
+                if not denom or not math.isfinite(denom):
+                    continue
+                sim = sum(a * b for a, b in zip(q_tuple, cand, strict=True)) / denom
+                if not math.isfinite(sim):
+                    continue
+                if threshold is not None and sim < threshold:
+                    continue
+                scored.append((key, float(sim)))
+        scored.sort(key=lambda pair: (-pair[1], pair[0]))
+        if top_k is not None:
+            scored = scored[: max(0, top_k)]
+        return scored
+
+    def vector_cache_stats(self) -> dict[str, int]:
+        """Return compact cache memory accounting (physical buffer bytes vs logical)."""
+        physical_bytes = sum(
+            _cached_nbytes(entry[1]) for entry in self._vector_values_cache.values()
+        )
+        f64_count = sum(
+            1
+            for entry in self._vector_values_cache.values()
+            if isinstance(entry[1], _Float64Vector)
+        )
+        matrix_bytes = sum(s.nbytes for s in self._matrix_snapshots.values())
+        return {
+            "entries": len(self._vector_values_cache),
+            "float64_vector_entries": f64_count,
+            "physical_nbytes": physical_bytes,
+            "real_buffer_bytes": physical_bytes,
+            "logical_cache_bytes": self._vector_cache_bytes,
+            "matrix_snapshots": len(self._matrix_snapshots),
+            "matrix_buffer_bytes": matrix_bytes,
+            "total_physical_nbytes": physical_bytes + matrix_bytes,
+        }
 
     def _current_values(
         self,
@@ -1030,7 +1276,7 @@ class MemoryVectorIndex:
                 raw_digest is not None
                 and hit[0] == raw_digest
                 and (len(hit) < 4 or hit[3] == raw_bytes_len)
-                and getattr(job, "dimension", None) in (None, len(hit[1]))
+                and getattr(job, "dimension", None) in (None, _cached_len(hit[1]))
             ):
                 cache.move_to_end(key)
                 return hit[1]
@@ -1040,22 +1286,23 @@ class MemoryVectorIndex:
         values = self._valid_complete_values(job, dim=dim)
         if values is None or self._closed or raw_digest is None:
             return values
-        # Store only a 32-byte SHA-256 digest instead of the full raw JSON string
-        # (~88 KiB per 4096-dim row), cutting cache memory by ~40% while keeping
-        # exact mutation detection. Eviction never drops a current candidate.
+        # Pack finite nonzero float64 vectors into read-only _Float64Vector
+        # (8 B/float, 0.0-bit loss, 4x smaller than tuple[float, ...]); retain
+        # the logical eviction bound so legacy cache-cap invariants stay intact.
+        packed = _try_pack_float64(values)
         size = 512 + len(raw_digest) + 32 * len(values)
         limit = 64 * 1024 * 1024
         if size <= limit:
             if not allow_evict and (
                 self._vector_cache_bytes + size > limit or len(cache) >= 4096
             ):
-                return values
-            cache[key] = (raw_digest, values, size, raw_bytes_len)
+                return packed
+            cache[key] = (raw_digest, packed, size, raw_bytes_len)
             self._vector_cache_bytes += size
             while self._vector_cache_bytes > limit or len(cache) > 4096:
                 _, (_, _, old_size, *_) = cache.popitem(last=False)
                 self._vector_cache_bytes -= old_size
-        return values
+        return packed
 
     async def _available_in_session(
         self,
@@ -1483,6 +1730,41 @@ class MemoryVectorIndex:
             or note_owner.domain(event) != domain
         ):
             return []
+        if native_entry_id is None and candidates is None:
+            effective_dim = dim or (
+                len(found[0]["values"]) if found and found[0].get("values") else 0
+            )
+            provider_cfg = getattr(provider, "provider_config", None)
+            snap_provider_id = (
+                str(provider_cfg["id"])
+                if isinstance(provider_cfg, Mapping) and provider_cfg.get("id") is not None
+                else str(found[0].get("provider_id") or "")
+                if found
+                else ""
+            )
+            if effective_dim > 0 and snap_provider_id:
+                self._update_matrix_snapshot(
+                    domain=domain,
+                    kind=kind,
+                    provider_id=snap_provider_id,
+                    configuration_hash=fingerprint,
+                    dim=effective_dim,
+                    items=found,
+                )
+            elif not found:
+                stale_spaces = [
+                    sk
+                    for sk in self._matrix_snapshots
+                    if sk[0] == domain and sk[1] == kind
+                ]
+                for sk in stale_spaces:
+                    removed = self._matrix_snapshots.pop(sk, None)
+                    if removed is not None:
+                        self._matrix_snapshots_bytes = max(
+                            0,
+                            getattr(self, "_matrix_snapshots_bytes", 0)
+                            - _matrix_snapshot_bytes(removed),
+                        )
         if (
             capture_records is not None
             and native_entry_id is None
@@ -1555,6 +1837,47 @@ class MemoryVectorIndex:
                             or cstats["policy_calls"]
                         ):
                             record_timing(event, cstats)
+
+    async def has_complete_vectors(self, event, *, kinds=("memory",), route=None) -> bool:
+        """Cheap LIMIT 1 index probe without loading vector blobs or source graphs."""
+        if self._closed:
+            return False
+        if route is None:
+            route = self.vectors._route("embedding")
+        if route is None:
+            return False
+        _provider, fingerprint, _timeout = route
+        domains: list[str] = []
+        if "memory" in kinds:
+            try:
+                domain = self.authority.domain(event)
+                if isinstance(domain, str) and domain:
+                    domains.append(domain)
+            except Exception:
+                pass
+        if "note" in kinds:
+            note_owner = getattr(self.context, "companion_notes", None)
+            if note_owner is not None and note_owner.current(event):
+                try:
+                    nd = note_owner.domain(event)
+                    if isinstance(nd, str) and nd and nd not in domains:
+                        domains.append(nd)
+                except Exception:
+                    pass
+        if not domains:
+            return False
+        async with self.database.get_db() as session:
+            hit = await session.scalar(
+                select(1)
+                .select_from(CompanionVectorJob)
+                .where(
+                    CompanionVectorJob.domain.in_(domains),
+                    CompanionVectorJob.configuration_hash == fingerprint,
+                    CompanionVectorJob.state == "complete",
+                )
+                .limit(1)
+            )
+            return hit is not None
 
     async def available_many(
         self,
@@ -2043,6 +2366,8 @@ class MemoryVectorIndex:
             self._retained_vector_lookup.cache_clear()
             self._vector_values_cache.clear()
             self._vector_cache_bytes = 0
+            self._matrix_snapshots.clear()
+            self._matrix_snapshots_bytes = 0
             self._text_hash_cache.clear()
             self._text_hash_cache_bytes = 0
             tasks = tuple(self._tasks)

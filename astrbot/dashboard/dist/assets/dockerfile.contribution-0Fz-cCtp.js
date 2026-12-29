@@ -1,0 +1,1 @@
+import{P as e}from"./index-D-kOCxt8.js";import{r}from"./_.contribution-D-Am2gNA.js";import"./editor.api-DndYuI3d.js";r({id:"dockerfile",extensions:[".dockerfile"],filenames:["Dockerfile"],aliases:["Dockerfile"],loader:()=>e(()=>import("./dockerfile-Zznr-cwX.js"),[])});

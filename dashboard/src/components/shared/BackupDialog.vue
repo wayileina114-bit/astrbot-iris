@@ -380,6 +380,7 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import { backupApi } from '@/api/v1'
+import { getToken } from '@/api/http'
 import { useChunkedUpload } from '@/composables/useChunkedUpload'
 import { useI18n } from '@/i18n/composables'
 import { askForConfirmation, useConfirmDialog } from '@/utils/confirmDialog'
@@ -705,7 +706,7 @@ const resetImport = async () => {
 // 下载备份（使用浏览器原生下载，可显示下载进度）
 const downloadBackup = (filename) => {
     // 获取 token 用于鉴权（因为浏览器原生下载无法携带 Authorization header）
-    const token = localStorage.getItem('token')
+    const token = getToken()
     if (!token) {
         alert(t('core.common.unauthorized'))
         return

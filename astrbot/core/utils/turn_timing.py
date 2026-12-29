@@ -12,6 +12,7 @@ All in-process durations use `time.monotonic_ns()`. Unentered stages remain
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -79,16 +80,29 @@ DETAIL_MILESTONE_NAMES: tuple[str, ...] = (
 _DETAIL_MILESTONE_NAME_SET: frozenset[str] = frozenset(DETAIL_MILESTONE_NAMES)
 
 _TRANSPORT_META_BOOL_KEYS: frozenset[str] = frozenset(
-    {"connection_reused", "has_proxy", "sampled"}
+    {
+        "connection_reused",
+        "has_proxy",
+        "sampled",
+        "prefix_hash_drift",
+        "prefix_cache_hit",
+        "wire_prefix_baseline",
+    }
 )
 _TRANSPORT_META_FLOAT_KEYS: frozenset[str] = frozenset(
     {"pool_wait_ms", "tls_ms", "request_send_ms", "headers_wait_ms"}
 )
 _TRANSPORT_META_INT_KEYS: frozenset[str] = frozenset(
-    {"sdk_max_retries", "stream_attempt"}
+    {
+        "sdk_max_retries",
+        "stream_attempt",
+        "wire_prefix_chars",
+        "cached_tokens",
+        "prompt_tokens",
+    }
 )
 _TRANSPORT_META_TAG_KEYS: frozenset[str] = frozenset(
-    {"http_proto", "retry_scope", "first_content_kind"}
+    {"http_proto", "retry_scope", "first_content_kind", "wire_prefix_hash"}
 )
 _VALID_RETRY_SCOPES: frozenset[str] = frozenset(
     {
@@ -1675,10 +1689,9 @@ class TurnTiming:
                         continue
                     val = round(max(0.0, float(raw)), 3)
                 elif key in _TRANSPORT_META_INT_KEYS:
-                    clean_int = _nonneg_int(raw)
-                    if clean_int is None:
+                    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
                         continue
-                    val = clean_int
+                    val = raw
                 elif key in _TRANSPORT_META_TAG_KEYS:
                     if not isinstance(raw, str):
                         continue
@@ -1703,6 +1716,54 @@ class TurnTiming:
                     self._transport_meta = meta
                 if overwrite or key not in meta:
                     meta[key] = val
+        except Exception:
+            return
+
+    def reset_transport_attempt(self) -> None:
+        """Clear per-attempt HTTP transport, first-content, and usage state.
+
+        Called before issuing a retry HTTP request so stale timings or partial
+        usage from a failed earlier attempt cannot bleed into the winning
+        attempt. Preserves ``t_wire`` and ``wire_prefix_*`` baseline state.
+        """
+        if not self.enabled:
+            return
+        try:
+            self.milestones_ns.pop("t_first_content", None)
+            detail = self._detail_milestones_ns
+            if detail is not None:
+                for key in (
+                    "t_pool_begin",
+                    "t_pool_ready",
+                    "t_connect_begin",
+                    "t_connect_end",
+                    "t_tls_begin",
+                    "t_tls_end",
+                    "t_request_sent",
+                    "t_headers",
+                    "t_first_byte",
+                    "t_first_reasoning",
+                    "t_first_text",
+                    "t_first_tool",
+                    "t_first_sendable",
+                    "t_first_send",
+                ):
+                    detail.pop(key, None)
+            meta = self._transport_meta
+            if meta is not None:
+                for key in (
+                    "pool_wait_ms",
+                    "tls_ms",
+                    "request_send_ms",
+                    "headers_wait_ms",
+                    "connection_reused",
+                    "http_proto",
+                    "cached_tokens",
+                    "prompt_tokens",
+                    "prefix_cache_hit",
+                    "first_content_kind",
+                ):
+                    meta.pop(key, None)
         except Exception:
             return
 
@@ -2315,6 +2376,35 @@ def begin_turn_timing(
         )
         if active and t_in_ns is not None:
             timing.mark("t_in", at_ns=t_in_ns, overwrite=True)
+        if active and event is not None:
+            get_extra = getattr(event, "get_extra", None)
+            if callable(get_extra):
+                adapter_convert_ms = get_extra("_adapter_convert_ms")
+                if (
+                    isinstance(adapter_convert_ms, (int, float))
+                    and not isinstance(adapter_convert_ms, bool)
+                    and math.isfinite(adapter_convert_ms)
+                    and 0 <= adapter_convert_ms < 86_400_000.0
+                ):
+                    convert_ns = int(adapter_convert_ms * 1_000_000)
+                    recv_ns = get_extra("_adapter_recv_ns")
+                    if (
+                        clock_ns is time.monotonic_ns
+                        and isinstance(recv_ns, int)
+                        and not isinstance(recv_ns, bool)
+                        and recv_ns > 0
+                    ):
+                        span_start_ns = recv_ns
+                        span_end_ns = recv_ns + convert_ns
+                    else:
+                        anchor_ns = t_in_ns if t_in_ns is not None else clock_ns()
+                        span_start_ns = anchor_ns - convert_ns
+                        span_end_ns = anchor_ns
+                    timing.record_span_duration(
+                        "adapter_convert",
+                        span_start_ns,
+                        span_end_ns,
+                    )
         if event is not None:
             attach_turn_timing(event, timing)
     except Exception:

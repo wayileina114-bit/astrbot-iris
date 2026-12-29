@@ -67,6 +67,25 @@
     "stillExporting": "仍在导出中。",
     "largeExport": "日志量大，导出仍在进行，请稍等。"
   },
+  "pulseBar": {
+    "coreOnline": "核心在线",
+    "coreError": "连接异常",
+    "pending": "待检测",
+    "cacheHit": "缓存 {pct}%",
+    "companionOnline": "在线陪伴",
+    "companionIdle": "安静守候",
+    "drawerAriaLabel": "实时控制台抽屉",
+    "drawerTitle": "实时控制台",
+    "fullConsole": "完整控制台",
+    "traceDiagnostics": "Trace 诊断",
+    "closeDrawer": "关闭控制台抽屉",
+    "closeDrawerTitle": "关闭控制台抽屉 (Esc)",
+    "barAriaLabel": "AstrBot 状态脉搏条",
+    "warnCount": "{count} 条告警",
+    "toggleDrawer": "切换实时控制台抽屉",
+    "toggleDrawerTitle": "切换实时控制台抽屉 (Ctrl+`)",
+    "consoleButton": "控制台"
+  },
   "debugHint": {
     "text": "Debug 日志需要在「配置文件 → 系统 → 控制台日志级别」中开启"
   }

@@ -27,14 +27,21 @@ new MutationObserver(()=>{
 """
 
 
-@pytest.mark.asyncio
-async def test_navigation_requests():
-    base = Path(
+def _resolve_console_dir() -> Path:
+    stage = os.getenv("COMPANION_UI_STAGE_DIR", "").strip()
+    if stage:
+        return (Path(stage) / "companion").resolve()
+    return Path(
         os.getenv(
             "IRIS_CONSOLE_DIR",
             "data/plugins/astrbot_plugin_cat_companion/views/companion",
         )
     ).resolve()
+
+
+@pytest.mark.asyncio
+async def test_navigation_requests():
+    base = _resolve_console_dir()
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         try:
@@ -82,23 +89,35 @@ async def test_navigation_requests():
                     new_calls = await page.evaluate(
                         "reads.slice(" + str(len(paths)) + ")"
                     )
-                    assert [r[0] for r in new_calls] == [
-                        "page/desk/state",
-                        "page/desk/capsules",
-                    ]
+                    assert [r[0] for r in new_calls] == ["page/desk/state"]
                     print(
                         "SWITCH_MS", new_calls[0][2] - await page.evaluate("window.t")
                     )
+                    # Lazy capsule loading: opening capsules tab fetches page/desk/capsules once!
+                    await page.locator(".dk-compose-trigger").click()
+                    await page.locator('#dk-stationery-drawer [role="tablist"] button:has-text("胶囊")').click()
+                    await page.wait_for_timeout(300)
+                    capsule_calls = await page.evaluate(
+                        "reads.filter(r => r[0] === 'page/desk/capsules').length"
+                    )
+                    assert capsule_calls == 1
+                    # Switching back to overview and returning to desk must NOT eagerly refetch capsules.
                     await page.keyboard.press("Alt+1")
                     await page.wait_for_timeout(600)
-                    await page.evaluate("held.shift()()")
-                    await page.wait_for_timeout(60)
-                    assert await page.evaluate("held.length===1")
-                    assert not await page.get_by_text("正常", exact=True).count()
-                    await page.evaluate("held.shift()()")
-                    await page.get_by_text("正常", exact=True).first.wait_for(
-                        timeout=1500
-                    )
+                    await page.keyboard.press("Alt+2")
+                    await page.wait_for_timeout(350)
+                    assert await page.evaluate(
+                        "reads.filter(r => r[0] === 'page/desk/capsules').length"
+                    ) == 1
+                    await page.keyboard.press("Alt+1")
+                    await page.wait_for_timeout(600)
+                    # Deduplicated in-flight health diagnostic settles cleanly without blocking first paint.
+                    assert await page.evaluate("held.length >= 1")
+                    await page.evaluate("while(held.length) held.shift()()")
+                    await page.wait_for_timeout(80)
+                    assert await page.evaluate("held.length === 0")
+                    assert "IRIS_BEACON" in await page.locator("body").inner_text()
+                    assert await page.get_by_title("刷新", exact=True).is_enabled()
                     await page.evaluate("""() => {
                         window.AstrBotPluginPage.apiGet = async () => new Promise(()=>{});
                         document.dispatchEvent(new CustomEvent('iris:auth-changed',{detail:{reason:'bridge_http_401'}}));
@@ -122,12 +141,7 @@ async def test_navigation_requests():
 
 @pytest.mark.asyncio
 async def test_host_bridge_late_identity_and_failure():
-    base = Path(
-        os.getenv(
-            "IRIS_CONSOLE_DIR",
-            "data/plugins/astrbot_plugin_cat_companion/views/companion",
-        )
-    ).resolve()
+    base = _resolve_console_dir()
     host = """<script>
     let account='first',blocked=null;
     const send=m=>document.querySelector('iframe').contentWindow.postMessage({channel:'astrbot-plugin-page',...m},location.origin);

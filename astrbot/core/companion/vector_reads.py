@@ -57,6 +57,59 @@ class _NumericProviderAdmissionChanged(ValueError):
     """The selected numeric provider changed before any external submission."""
 
 
+try:
+    import numpy as np
+except Exception:
+    np = None
+
+
+def to_readonly_f32_vector(values):
+    """Convert finite nonzero 1D coordinates to a read-only float32 array, or None."""
+    if np is None or not values:
+        return None
+    try:
+        arr = np.asarray(values, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)) or not np.any(arr != 0.0):
+        return None
+    arr = np.ascontiguousarray(arr, dtype=np.float32)
+    arr.setflags(write=False)
+    return arr
+
+
+def cosine_scores_f32(matrix_f32, query_values, *, normalized_matrix=None):
+    """Compute vectorized float32 cosine similarities; returns None if unavailable/invalid."""
+    if np is None or matrix_f32 is None or query_values is None:
+        return None
+    try:
+        mat = normalized_matrix if normalized_matrix is not None else matrix_f32
+        if not isinstance(mat, np.ndarray) or mat.ndim != 2 or mat.shape[0] == 0:
+            return None
+        q = np.asarray(query_values, dtype=np.float32)
+        if q.ndim != 1 or q.shape[0] != mat.shape[1] or not np.all(np.isfinite(q)):
+            return None
+        q_norm = float(np.linalg.norm(q))
+        if not q_norm or not math.isfinite(q_norm):
+            return None
+        q_unit = q / np.float32(q_norm)
+        if normalized_matrix is None:
+            if not np.all(np.isfinite(mat)):
+                return None
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            safe = np.where((norms > 0.0) & np.isfinite(norms), norms, 1.0)
+            normed = mat / safe
+            zero_mask = (norms[:, 0] <= 0.0) | ~np.isfinite(norms[:, 0])
+            if np.any(zero_mask):
+                normed[zero_mask] = 0.0
+            scores = normed @ q_unit
+        else:
+            scores = mat @ q_unit
+        return np.where(np.isfinite(scores), scores, np.float32("nan"))
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass(frozen=True)
 class QueryVector:
     """Immutable numeric result; it contains no memory candidates or access grants."""
@@ -397,6 +450,8 @@ class CompanionVectorReads:
                 raise ValueError("Numeric preparation source revision changed")
         if prepared.domain != domain:
             raise ValueError("Numeric preparation source domain changed")
+        # Delivery visibility and execution grants can change without a
+        # database commit. Reuse raw source rows, never an earlier verdict.
         async with authority._feedback_transaction(
             event, prepared, [], read_only=True, check_all_sources=True
         ):

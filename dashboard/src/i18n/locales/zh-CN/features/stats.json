@@ -46,7 +46,9 @@
   },
   "messageTrend": {
     "title": "消息趋势",
-    "totalMessages": "总消息数"
+    "totalMessages": "总消息数",
+    "totalMessagesCumulative": "总消息数（累计）",
+    "messageUnit": "条"
   },
   "platformRanking": {
     "title": "平台消息排名"
@@ -79,7 +81,8 @@
   },
   "chart": {
     "messages": "消息",
-    "others": "其他"
+    "others": "其他",
+    "defaultAriaLabel": "统计图表"
   },
   "units": {
     "tokens": "Tokens",

@@ -4,10 +4,10 @@ import { ref, defineAsyncComponent, onMounted, onBeforeUnmount, computed, watch 
 import { useDisplay } from "vuetify";
 import VerticalSidebarVue from "./vertical-sidebar/VerticalSidebar.vue";
 import VerticalHeaderVue from "./vertical-header/VerticalHeader.vue";
-import ReadmeDialog from "@/components/shared/ReadmeDialog.vue";
 import PulseBarDrawer from "@/components/shared/PulseBarDrawer.vue";
 import GlobalCommandPalette from "@/components/shared/GlobalCommandPalette.vue";
 import { useCustomizerStore } from "@/stores/customizer";
+import { useAuthStore } from "@/stores/auth";
 import { useRouterLoadingStore } from "@/stores/routerLoading";
 import { useCommonStore } from "@/stores/common";
 import { useMobileDrawerStore } from "@/stores/mobileDrawer";
@@ -15,13 +15,29 @@ import { statsApi } from "@/api/v1";
 import { useI18n } from "@/i18n/composables";
 
 const Chat = defineAsyncComponent(() => import("@/components/chat/Chat.vue"));
+const ReadmeDialog = defineAsyncComponent(
+  () => import("@/components/shared/ReadmeDialog.vue"),
+);
 
 const FIRST_NOTICE_SEEN_KEY = "astrbot:first_notice_seen:v1";
 
 const customizer = useCustomizerStore();
+const authStore = useAuthStore();
 const commonStore = useCommonStore();
 const mobileDrawer = useMobileDrawerStore();
-const { locale } = useI18n();
+const { t, locale } = useI18n();
+const storageNoticeDismissed = ref(false);
+const showStorageNotice = computed(
+  () => Boolean(authStore.storageUnavailable) && !storageNoticeDismissed.value,
+);
+watch(
+  () => authStore.storageUnavailable,
+  (unavailable) => {
+    if (!unavailable) {
+      storageNoticeDismissed.value = false;
+    }
+  },
+);
 const route = useRoute();
 const router = useRouter();
 // Only warm local route modules on deliberate hover or keyboard focus.
@@ -96,12 +112,20 @@ watch(
   { immediate: true },
 );
 
+let firstNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+let isLayoutUnmounted = false;
+
 onBeforeUnmount(() => {
+  isLayoutUnmounted = true;
   clearTimeout(warmTimer);
+  clearTimeout(firstNoticeTimer);
   cancelAnimationFrame(compactRaf);
 });
 
 const showFirstNoticeDialog = ref(false);
+const hasOpenedFirstNotice = ref(false);
+const firstNoticeContent = ref<string | undefined>(undefined);
+const firstNoticeLocale = ref("");
 
 watch(isCurrentChatRoute, (isChatRoute) => {
   if (isChatRoute) {
@@ -118,24 +142,44 @@ watch(
   { immediate: true },
 );
 
+const readFirstNoticeSeen = () => {
+  try {
+    return localStorage.getItem(FIRST_NOTICE_SEEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+
+const markFirstNoticeSeen = () => {
+  try {
+    localStorage.setItem(FIRST_NOTICE_SEEN_KEY, "1");
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+};
+
 const maybeShowFirstNotice = async () => {
-  if (localStorage.getItem(FIRST_NOTICE_SEEN_KEY) === "1") {
+  if (isLayoutUnmounted || readFirstNoticeSeen()) {
     return;
   }
 
+  const requestLocale = locale.value;
   try {
-    const response = await statsApi.firstNotice(locale.value);
-    if (response.data.status !== "ok") {
+    const response = await statsApi.firstNotice(requestLocale);
+    if (isLayoutUnmounted || response.data.status !== "ok") {
       return;
     }
 
     const content = response.data?.data?.content;
     if (typeof content === "string" && content.trim().length > 0) {
+      firstNoticeContent.value = content;
+      firstNoticeLocale.value = requestLocale;
+      hasOpenedFirstNotice.value = true;
       showFirstNoticeDialog.value = true;
       return;
     }
 
-    localStorage.setItem(FIRST_NOTICE_SEEN_KEY, "1");
+    markFirstNoticeSeen();
   } catch (error) {
     console.error("Failed to load first notice:", error);
   }
@@ -144,20 +188,16 @@ const maybeShowFirstNotice = async () => {
 const onFirstNoticeDialogUpdate = (visible: boolean) => {
   showFirstNoticeDialog.value = visible;
   if (!visible) {
-    localStorage.setItem(FIRST_NOTICE_SEEN_KEY, "1");
+    markFirstNoticeSeen();
   }
 };
 
 onMounted(() => {
-  setTimeout(async () => {
+  firstNoticeTimer = setTimeout(async () => {
+    firstNoticeTimer = undefined;
+    if (isLayoutUnmounted) return;
     try {
-      const response = await statsApi.version();
-      if (response.data.status === "ok") {
-        commonStore.setAstrBotVersion(
-          response.data.data?.version,
-          response.data.data?.dashboard_version,
-        );
-      }
+      await commonStore.fetchAstrBotVersion();
     } catch (error) {
       console.error("Failed to load version info:", error);
     }
@@ -189,6 +229,27 @@ onMounted(() => {
       />
       <VerticalSidebarVue v-if="showSidebar" />
       <VerticalHeaderVue />
+      <div
+        v-if="showStorageNotice"
+        class="storage-unavailable-banner"
+        role="status"
+        aria-live="polite"
+      >
+        <v-icon size="16" class="storage-unavailable-banner__icon">
+          mdi-information-outline
+        </v-icon>
+        <span class="storage-unavailable-banner__text">
+          {{ t("features.auth.storageUnavailableNotice") }}
+        </span>
+        <v-btn
+          icon="mdi-close"
+          size="x-small"
+          variant="text"
+          density="compact"
+          :aria-label="t('core.common.close')"
+          @click="storageNoticeDismissed = true"
+        />
+      </div>
       <v-main :class="{ 'chat-main': isCurrentChatRoute }">
         <v-container
           fluid
@@ -223,8 +284,11 @@ onMounted(() => {
       </v-main>
 
       <ReadmeDialog
+        v-if="hasOpenedFirstNotice"
         :show="showFirstNoticeDialog"
         mode="first-notice"
+        :initial-content="firstNoticeContent"
+        :initial-locale="firstNoticeLocale"
         @update:show="onFirstNoticeDialogUpdate"
       />
       <PulseBarDrawer />
@@ -236,6 +300,36 @@ onMounted(() => {
 <style scoped>
 .chat-main {
   padding-top: 0 !important;
+}
+
+.storage-unavailable-banner {
+  position: fixed;
+  top: calc(var(--astrbot-toolbar-height, 40px) + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2400;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(560px, calc(100vw - 24px));
+  padding: 6px 10px 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--v-theme-warning), 0.35);
+  background: rgba(var(--v-theme-surface), 0.94);
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 12.5px;
+  line-height: 1.4;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+  backdrop-filter: blur(10px);
+}
+
+.storage-unavailable-banner__icon {
+  color: rgb(var(--v-theme-warning));
+  flex-shrink: 0;
+}
+
+.storage-unavailable-banner__text {
+  min-width: 0;
 }
 
 /* The header takes its own row in the flow, so the content area owns the remaining

@@ -910,6 +910,16 @@ class MemoryReferences:
             if callable(source_validation_rows)
             else None
         )
+        inv_cache = (
+            source_validation_rows(session, "derivation_invalidation")
+            if callable(source_validation_rows)
+            else None
+        )
+        sref_cache = (
+            source_validation_rows(session, "replay_parsed_source_refs")
+            if callable(source_validation_rows)
+            else None
+        )
         missing_ids = (
             identities
             if head_cache is None
@@ -968,9 +978,21 @@ class MemoryReferences:
             head_revision, _allowed, head_payload, head_source_refs = head
             if not _revision_covers(head_revision, revision):
                 return False
-            if revision_invalidates(
-                head_payload, marker_revision=head_revision, ref_revision=revision
-            ):
+            if inv_cache is not None:
+                ikey = (domain, kind, identity, head_revision, revision)
+                head_invalidated = inv_cache.get(ikey)
+                if head_invalidated is None:
+                    head_invalidated = revision_invalidates(
+                        head_payload,
+                        marker_revision=head_revision,
+                        ref_revision=revision,
+                    )
+                    inv_cache[ikey] = head_invalidated
+            else:
+                head_invalidated = revision_invalidates(
+                    head_payload, marker_revision=head_revision, ref_revision=revision
+                )
+            if head_invalidated:
                 return False
             if head_revision == revision:
                 encoded_rows.append(head_source_refs)
@@ -979,11 +1001,6 @@ class MemoryReferences:
         if additive_pairs:
             additive_cache = (
                 source_validation_rows(session, "replay_additive_revisions")
-                if callable(source_validation_rows)
-                else None
-            )
-            inv_cache = (
-                source_validation_rows(session, "derivation_invalidation")
                 if callable(source_validation_rows)
                 else None
             )
@@ -1093,11 +1110,24 @@ class MemoryReferences:
         # Continuity lineage can cite native messages from its original Owner
         # DM scope, so preserve each reference's stored scope rather than
         # restricting the lookup to the current group window.
-        ref_keys = {
-            (ref.get("scope") or scope, ref["message_id"])
-            for row in encoded_rows
-            for ref in json.loads(row)
-        }
+        if sref_cache is not None:
+            ref_keys = set()
+            for row in encoded_rows:
+                parsed_refs = sref_cache.get(row)
+                if parsed_refs is None:
+                    parsed_refs = tuple(
+                        (ref.get("scope"), ref["message_id"])
+                        for ref in json.loads(row)
+                    )
+                    sref_cache[row] = parsed_refs
+                for ref_scope, msg_id in parsed_refs:
+                    ref_keys.add((ref_scope or scope, msg_id))
+        else:
+            ref_keys = {
+                (ref.get("scope") or scope, ref["message_id"])
+                for row in encoded_rows
+                for ref in json.loads(row)
+            }
         if ref_keys:
             source_validation_rows = getattr(
                 getattr(self, "sources", None), "source_validation_rows", None
@@ -1586,18 +1616,19 @@ class MemoryReferences:
                 statuses = await self._precheck_specs_in_session(
                     session, event, all_specs
                 )
-                if all(
-                    status == "duplicate" for status in statuses.values()
-                ) and not any(
-                    isinstance(item, SourceReference)
-                    for _, _, items in category_items
-                    if items
-                    for item in items
+                if (
+                    statuses
+                    and all(
+                        status in ("duplicate", "withdrawn")
+                        for status in statuses.values()
+                    )
+                    and any(status == "duplicate" for status in statuses.values())
                 ):
                     dup_refs = tuple(
                         dict.fromkeys(
                             self._spec_reference(scope, persona, spec)
                             for spec in all_specs
+                            if statuses.get(self._spec_key(event, spec)) == "duplicate"
                         )
                     )
                     prechecked_allowed = (
@@ -1635,6 +1666,7 @@ class MemoryReferences:
                 committed_new = {}
 
         observed_refs = {}
+        did_write = bool(committed_new)
         issued = []
         for kind, memories, items in category_items:
             if not items:
@@ -1660,6 +1692,7 @@ class MemoryReferences:
                     ):
                         ref = self._spec_reference(scope, persona, item)
                     else:
+                        did_write = True
                         observed = await self.sources.observe_external_source(
                             event,
                             NAMESPACE,
@@ -1688,7 +1721,12 @@ class MemoryReferences:
 
         references = tuple(ref for _, refs in issued for ref in refs)
         if references:
-            if prechecked_allowed is not None:
+            # Never reuse a pre-write authorization verdict across any write.
+            if (
+                not did_write
+                and prechecked_allowed is not None
+                and all(ref in prechecked_allowed for ref in references)
+            ):
                 allowed = prechecked_allowed
             else:
                 async with self.sources.database.get_db() as session:

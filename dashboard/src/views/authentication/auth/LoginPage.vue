@@ -3,13 +3,14 @@ import AuthLogin from '../authForms/AuthLogin.vue';
 import LanguageSwitcher from '@/components/shared/LanguageSwitcher.vue';
 import { computed, onMounted, ref } from 'vue';
 import { useAuthStore } from '@/stores/auth';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { useCustomizerStore } from "@/stores/customizer";
 import { useModuleI18n } from '@/i18n/composables';
 import { useTheme } from 'vuetify';
 import { authApi, publicApi, type PublicVersionData } from '@/api/v1';
 
 const cardVisible = ref(false);
+const route = useRoute();
 const router = useRouter();
 const authStore = useAuthStore();
 const customizer = useCustomizerStore();
@@ -129,14 +130,16 @@ onMounted(async () => {
       }
     });
 
-  // 检查用户是否已登录，如果已登录则重定向
+  // 检查用户是否已登录，如果已登录则按 §2.8 单跳优先级重定向
   if (authStore.has_token()) {
-    const onboardingCompleted = await authStore.checkOnboardingCompleted();
-    if (onboardingCompleted) {
-      router.push('/dashboard/default');
-    } else {
-      router.push('/welcome');
+    const queryRedirect =
+      (typeof route.query.redirect === 'string' ? route.query.redirect.trim() : '') ||
+      (new URLSearchParams(window.location.search).get('redirect') || '').trim();
+    if (queryRedirect) {
+      authStore.returnUrl = queryRedirect;
     }
+    const landing = await authStore.resolvePostAuthLandingRoute();
+    router.push(landing);
     return;
   }
 

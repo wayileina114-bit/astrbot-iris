@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -48,6 +49,39 @@ _OWNER_TURN_EXCLUSION_EXTRAS = (
 )
 
 
+_MAX_TURN_SOURCE_BUNDLES = 8
+
+
+@dataclass(slots=True)
+class TurnSourceCacheBundle:
+    """Immutable-identity container for stamp-pinned cross-session source caches.
+
+    On stamp/epoch mismatch or invalidation, replace the scope entry in
+    ``turn_ctx.source_cache_bundles`` with a fresh instance (or replace the
+    whole mapping on ``invalidate()``) instead of calling ``.clear()`` in place,
+    so in-flight coroutines holding an older bundle reference can never write
+    stale rows into a newer stamp's cache.
+    """
+
+    stamp: tuple | None = None
+    write_epoch: int = -1
+    db_id: int = 0
+    scope: str = ""
+    native_rows: dict[tuple[str, str], Any] = field(default_factory=dict, repr=False)
+    native_decoded: dict[tuple[str, str, str], Any] = field(
+        default_factory=dict, repr=False
+    )
+    external_rows: dict[tuple[str, str, str], Any] = field(
+        default_factory=dict, repr=False
+    )
+    external_decoded: dict[tuple[str, str, str, str], Any] = field(
+        default_factory=dict, repr=False
+    )
+    external_grants: dict[tuple[str, str, str, str, str], Any] = field(
+        default_factory=dict, repr=False
+    )
+
+
 @dataclass
 class CompanionTurnContext:
     """Single-turn verified identity, scope, and read-only metadata snapshot."""
@@ -78,13 +112,111 @@ class CompanionTurnContext:
     turn_view: Any = None
     preflight_history: Any = None
     owner_living_loaded: bool = False
-    source_cache_epoch: int = -1
-    source_native_rows: dict[tuple[str, str], Any] = field(
-        default_factory=dict, repr=False
+    source_cache_bundles: OrderedDict[tuple[int, str], TurnSourceCacheBundle] = field(
+        default_factory=OrderedDict, repr=False
     )
-    source_native_decoded: dict[tuple[str, str, str], Any] = field(
-        default_factory=dict, repr=False
+    _active_source_bundle_key: tuple[int, str] | None = field(
+        default=None, repr=False
     )
+    _default_source_bundle: TurnSourceCacheBundle | None = field(
+        default=None, repr=False
+    )
+
+    def get_source_cache_bundle(
+        self, bkey: tuple[int, str]
+    ) -> TurnSourceCacheBundle | None:
+        bundle = self.source_cache_bundles.get(bkey)
+        if bundle is not None:
+            self.source_cache_bundles.move_to_end(bkey)
+            self._active_source_bundle_key = bkey
+        return bundle
+
+    def set_source_cache_bundle(
+        self, bkey: tuple[int, str], bundle: TurnSourceCacheBundle
+    ) -> None:
+        self.source_cache_bundles[bkey] = bundle
+        self.source_cache_bundles.move_to_end(bkey)
+        while len(self.source_cache_bundles) > _MAX_TURN_SOURCE_BUNDLES:
+            evicted_key, _ = self.source_cache_bundles.popitem(last=False)
+            if self._active_source_bundle_key == evicted_key:
+                self._active_source_bundle_key = None
+        self._active_source_bundle_key = bkey
+
+    def is_current_source_bundle(
+        self, bkey: tuple[int, str], bundle: TurnSourceCacheBundle | None
+    ) -> bool:
+        return (
+            not self.invalidated
+            and bundle is not None
+            and self.source_cache_bundles.get(bkey) is bundle
+        )
+
+    @property
+    def source_cache_bundle(self) -> TurnSourceCacheBundle | None:
+        if self._active_source_bundle_key is not None:
+            active = self.source_cache_bundles.get(self._active_source_bundle_key)
+            if active is not None:
+                return active
+        if self.source_cache_bundles:
+            return next(reversed(self.source_cache_bundles.values()))
+        return self._default_source_bundle
+
+    @source_cache_bundle.setter
+    def source_cache_bundle(self, value: TurnSourceCacheBundle | None) -> None:
+        if value is None:
+            self.source_cache_bundles = OrderedDict()
+            self._active_source_bundle_key = None
+            self._default_source_bundle = None
+            return
+        if value.db_id and value.scope:
+            self.set_source_cache_bundle((value.db_id, value.scope), value)
+        else:
+            self._default_source_bundle = value
+
+    def _ensure_source_bundle(self) -> TurnSourceCacheBundle:
+        bundle = self.source_cache_bundle
+        if bundle is None:
+            bundle = TurnSourceCacheBundle()
+            self._default_source_bundle = bundle
+        return bundle
+
+    @property
+    def source_cache_epoch(self) -> int:
+        bundle = self.source_cache_bundle
+        return bundle.write_epoch if bundle is not None else -1
+
+    @source_cache_epoch.setter
+    def source_cache_epoch(self, value: int) -> None:
+        self._ensure_source_bundle().write_epoch = value
+
+    @property
+    def source_cache_stamp(self) -> tuple | None:
+        bundle = self.source_cache_bundle
+        return bundle.stamp if bundle is not None else None
+
+    @source_cache_stamp.setter
+    def source_cache_stamp(self, value: tuple | None) -> None:
+        self._ensure_source_bundle().stamp = value
+
+    @property
+    def source_native_rows(self) -> dict[tuple[str, str], Any]:
+        return self._ensure_source_bundle().native_rows
+
+    @property
+    def source_native_decoded(self) -> dict[tuple[str, str, str], Any]:
+        return self._ensure_source_bundle().native_decoded
+
+    @property
+    def source_external_rows(self) -> dict[tuple[str, str, str], Any]:
+        return self._ensure_source_bundle().external_rows
+
+    @property
+    def source_external_decoded(self) -> dict[tuple[str, str, str, str], Any]:
+        return self._ensure_source_bundle().external_decoded
+
+    @property
+    def source_external_grants(self) -> dict[tuple[str, str, str, str, str], Any]:
+        return self._ensure_source_bundle().external_grants
 
     def begin_mood_state_load(self) -> None:
         if self.invalidated or self.has_mood_state:
@@ -149,9 +281,9 @@ class CompanionTurnContext:
         self.turn_view = None
         self.preflight_history = None
         self.owner_living_loaded = False
-        self.source_cache_epoch = -1
-        self.source_native_rows.clear()
-        self.source_native_decoded.clear()
+        self.source_cache_bundles = OrderedDict()
+        self._active_source_bundle_key = None
+        self._default_source_bundle = None
         callbacks = tuple(self._invalidate_callbacks)
         self._invalidate_callbacks.clear()
         for callback in callbacks:
@@ -657,21 +789,26 @@ class SoulService:
         owner_private = scope == "owner_private"
         if scope not in {"owner_private", "public_group", "public_life"}:
             return {"allowed": False, "firewall": {"allowed": False, "decision": "deny", "reason": "unknown scope"}, "activated_nodes": [], "predicted_mode": "normal", "restraint_mode": "normal", "cache_prefix_stable": True, "read_only": True}
-        raw_digest = None
-        raw_arcs = []
-        raw_genes = []
-        conn = self.store.readonly_connection()
-        if conn is not None:
+        def _read_whatif_snapshot() -> tuple[dict | None, list[dict], list[dict]]:
+            digest_row = None
+            arcs_rows: list[dict] = []
+            genes_rows: list[dict] = []
+            conn = self.store.readonly_connection()
+            if conn is None:
+                return digest_row, arcs_rows, genes_rows
             try:
                 row = conn.execute("SELECT * FROM sleep_digests WHERE persona_id=? AND scope_tag=? ORDER BY built_at DESC LIMIT 1", (persona_id, scope)).fetchone()
-                raw_digest = dict(row) if row else None
+                digest_row = dict(row) if row else None
                 if owner_private:
-                    raw_arcs = [dict(row) for row in conn.execute("SELECT * FROM obsession_arcs WHERE persona_id=? AND expires_at>? AND stage NOT IN ('completed','abandoned') AND scope_tag='owner_private'", (persona_id, time.time())).fetchall()]
+                    arcs_rows = [dict(row) for row in conn.execute("SELECT * FROM obsession_arcs WHERE persona_id=? AND expires_at>? AND stage NOT IN ('completed','abandoned') AND scope_tag='owner_private'", (persona_id, time.time())).fetchall()]
                 else:
-                    raw_arcs = [dict(row) for row in conn.execute("SELECT * FROM obsession_arcs WHERE persona_id=? AND expires_at>? AND stage NOT IN ('completed','abandoned') AND scope_tag='public_life'", (persona_id, time.time())).fetchall()]
-                raw_genes = [dict(row) for row in conn.execute("SELECT * FROM aesthetic_ledger WHERE persona_id=? AND scope_tag='public_life' AND suppressed=0", (persona_id,)).fetchall()]
+                    arcs_rows = [dict(row) for row in conn.execute("SELECT * FROM obsession_arcs WHERE persona_id=? AND expires_at>? AND stage NOT IN ('completed','abandoned') AND scope_tag='public_life'", (persona_id, time.time())).fetchall()]
+                genes_rows = [dict(row) for row in conn.execute("SELECT * FROM aesthetic_ledger WHERE persona_id=? AND scope_tag='public_life' AND suppressed=0", (persona_id,)).fetchall()]
             finally:
                 conn.close()
+            return digest_row, arcs_rows, genes_rows
+
+        raw_digest, raw_arcs, raw_genes = await asyncio.to_thread(_read_whatif_snapshot)
         activated = [{"id": "mood", "type": "mood", "scope_tag": "owner_private" if owner_private else "public_life"}]
         if raw_digest:
             activated.append({"id": raw_digest["digest_hash"], "type": "memory", "scope_tag": raw_digest["scope_tag"]})
@@ -1724,12 +1861,9 @@ class SoulService:
         except Exception:
             pass
         try:
-            import sys
-            api_mod = sys.modules.get("data.plugins.astrbot_plugin_cat_companion.desk_mri_api")
-            bus = getattr(api_mod, "_LIVE_BUS", None) if api_mod is not None else None
-            if bus is not None:
-                bus.publish("mri")
-                bus.publish("desk")
+            from ..desk_mri_hooks import publish_desk_mri_events
+
+            publish_desk_mri_events("mri", "desk")
         except Exception:
             pass
 
@@ -1743,16 +1877,16 @@ class SoulService:
         ):
             return
         try:
-            from data.plugins.astrbot_plugin_cat_companion.desk_mri_api import (
-                auto_place_dream_on_desk,
-            )
+            from ..desk_mri_hooks import invoke_auto_place_dream_on_desk
 
             directory = (
                 None
                 if db_path is None or Path(db_path) == self.store.DEFAULT_PATH
                 else Path(db_path).parent
             )
-            await auto_place_dream_on_desk(self.store, persona_id, dream, directory=directory)
+            await invoke_auto_place_dream_on_desk(
+                self.store, persona_id, dream, directory=directory
+            )
         except Exception as exc:  # noqa: BLE001 - autonomous desk placement must remain fail-soft
             logger.debug("Autonomous dream desk placement skipped (%s)", type(exc).__name__)
 

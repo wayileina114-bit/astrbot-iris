@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import os
 import ssl
+import tempfile
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -109,6 +113,7 @@ class PluginService:
             EventType.OnPluginErrorEvent: "插件报错时",
         }
         self._logo_cache: dict[str, str] = {}
+        self._install_sources_lock = asyncio.Lock()
 
     @staticmethod
     def _payload(data: object) -> dict[str, Any]:
@@ -592,16 +597,17 @@ class PluginService:
             return
 
         registry_name = await self.resolve_registry_name(payload.get("registry_url"))
-        records = await self.get_plugin_install_sources()
-        records[plugin.root_dir_name] = self.build_install_source_record(
-            plugin,
-            payload,
-            fallback_method=fallback_method,
-            repo_url=repo_url,
-            download_url=download_url,
-            registry_name=registry_name,
-        )
-        await self.save_plugin_install_sources(records)
+        async with self._install_sources_lock:
+            records = await self.get_plugin_install_sources()
+            records[plugin.root_dir_name] = self.build_install_source_record(
+                plugin,
+                payload,
+                fallback_method=fallback_method,
+                repo_url=repo_url,
+                download_url=download_url,
+                registry_name=registry_name,
+            )
+            await self.save_plugin_install_sources(records)
 
     async def remove_plugin_install_source(self, root_dir_name: str | None) -> None:
         """Remove an installation source record.
@@ -611,11 +617,12 @@ class PluginService:
         """
         if not root_dir_name:
             return
-        records = await self.get_plugin_install_sources()
-        if root_dir_name not in records:
-            return
-        del records[root_dir_name]
-        await self.save_plugin_install_sources(records)
+        async with self._install_sources_lock:
+            records = await self.get_plugin_install_sources()
+            if root_dir_name not in records:
+                return
+            del records[root_dir_name]
+            await self.save_plugin_install_sources(records)
 
     @staticmethod
     def is_ghost_plugin(plugin: StarMetadata) -> bool:
@@ -1086,15 +1093,96 @@ class PluginService:
             ]
         return RegistrySource(urls=urls, cache_file=cache_file, md5_url=md5_url)
 
+    _PLUGIN_CACHE_LOCK = threading.Lock()
+    _PLUGIN_CACHE_WRITE_LOCK = threading.Lock()
+    _PLUGIN_CACHE_MEM: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+    _PLUGIN_CACHE_WRITE_GEN: dict[str, int] = {}
+
+    @staticmethod
+    def _cache_mem_key(cache_file: str) -> str:
+        return os.path.normcase(os.path.abspath(cache_file))
+
+    @staticmethod
+    def _clone_json_value(value: Any) -> Any:
+        if type(value) is dict:
+            return {
+                k: PluginService._clone_json_value(v) for k, v in value.items()
+            }
+        if type(value) is list:
+            return [PluginService._clone_json_value(item) for item in value]
+        if type(value) is tuple:
+            return tuple(PluginService._clone_json_value(item) for item in value)
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        return copy.deepcopy(value)
+
+    @classmethod
+    def _store_plugin_cache_mem_locked(
+        cls,
+        abs_path: str,
+        sig: tuple[int, int, int],
+        cache_data: dict[str, Any],
+    ) -> None:
+        if len(cls._PLUGIN_CACHE_MEM) >= 8 and abs_path not in cls._PLUGIN_CACHE_MEM:
+            cls._PLUGIN_CACHE_MEM.pop(next(iter(cls._PLUGIN_CACHE_MEM)))
+        cls._PLUGIN_CACHE_MEM[abs_path] = (sig, cache_data)
+
+    @classmethod
+    def _bump_write_gen_locked(cls, mem_key: str) -> None:
+        if len(cls._PLUGIN_CACHE_WRITE_GEN) >= 64 and mem_key not in cls._PLUGIN_CACHE_WRITE_GEN:
+            for stale_key in list(cls._PLUGIN_CACHE_WRITE_GEN):
+                if stale_key not in cls._PLUGIN_CACHE_MEM:
+                    cls._PLUGIN_CACHE_WRITE_GEN.pop(stale_key, None)
+                    if len(cls._PLUGIN_CACHE_WRITE_GEN) < 64:
+                        break
+        cls._PLUGIN_CACHE_WRITE_GEN[mem_key] = (
+            cls._PLUGIN_CACHE_WRITE_GEN.get(mem_key, 0) + 1
+        )
+
+    @classmethod
+    def _load_plugin_cache_entry(cls, cache_file: str) -> dict[str, Any] | None:
+        """Read and cache a plugin marketplace JSON file keyed by ``(ino, mtime_ns, size)``."""
+        abs_path = os.path.abspath(cache_file)
+        mem_key = cls._cache_mem_key(cache_file)
+        try:
+            st = os.stat(abs_path)
+        except OSError:
+            with cls._PLUGIN_CACHE_LOCK:
+                cls._PLUGIN_CACHE_MEM.pop(mem_key, None)
+            return None
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        with cls._PLUGIN_CACHE_LOCK:
+            cached = cls._PLUGIN_CACHE_MEM.get(mem_key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+            read_gen = cls._PLUGIN_CACHE_WRITE_GEN.get(mem_key, 0)
+        with open(abs_path, "rb") as file:
+            fstat = os.fstat(file.fileno())
+            sig_read = (fstat.st_ino, fstat.st_mtime_ns, fstat.st_size)
+            raw_bytes = file.read()
+        cache_data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(cache_data, dict):
+            return None
+        with cls._PLUGIN_CACHE_LOCK:
+            if cls._PLUGIN_CACHE_WRITE_GEN.get(mem_key, 0) == read_gen:
+                try:
+                    st_after = os.stat(abs_path)
+                    sig_after = (
+                        st_after.st_ino,
+                        st_after.st_mtime_ns,
+                        st_after.st_size,
+                    )
+                except OSError:
+                    sig_after = None
+                if sig_after == sig_read:
+                    cls._store_plugin_cache_mem_locked(mem_key, sig_read, cache_data)
+        return cache_data
+
     @staticmethod
     def load_cached_md5(cache_file: str) -> str | None:
-        if not os.path.exists(cache_file):
-            return None
-
         try:
-            with open(cache_file, encoding="utf-8") as file:
-                cache_data = json.load(file)
-            return cache_data.get("md5")
+            cache_data = PluginService._load_plugin_cache_entry(cache_file)
+            return cache_data.get("md5") if isinstance(cache_data, dict) else None
         except Exception as exc:
             logger.warning(f"Failed to load cached MD5: {exc}")
             return None
@@ -1144,33 +1232,77 @@ class PluginService:
     @staticmethod
     def load_plugin_cache(cache_file: str):
         try:
-            if os.path.exists(cache_file):
-                with open(cache_file, encoding="utf-8") as file:
-                    cache_data = json.load(file)
-                    if "data" in cache_data and "timestamp" in cache_data:
-                        logger.debug(
-                            f"Loading cached file: {cache_file}, Cache time: {cache_data['timestamp']}",
-                        )
-                        return cache_data["data"]
+            cache_data = PluginService._load_plugin_cache_entry(cache_file)
+            if (
+                isinstance(cache_data, dict)
+                and "data" in cache_data
+                and "timestamp" in cache_data
+            ):
+                logger.debug(
+                    f"Loading cached file: {cache_file}, Cache time: {cache_data['timestamp']}",
+                )
+                return PluginService._clone_json_value(cache_data["data"])
         except Exception as exc:
             logger.warning(f"Failed to load plugin market cache: {exc}")
         return None
 
     @staticmethod
     def save_plugin_cache(cache_file: str, data, md5: str | None = None) -> None:
+        tmp_path: str | None = None
         try:
-            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+            abs_path = os.path.abspath(cache_file)
+            parent_dir = os.path.dirname(abs_path)
+            os.makedirs(parent_dir, exist_ok=True)
 
             cache_data = {
                 "timestamp": datetime.now().isoformat(),
-                "data": data,
+                "data": PluginService._clone_json_value(data),
                 "md5": md5 or "",
             }
 
-            with open(cache_file, "w", encoding="utf-8") as file:
-                json.dump(cache_data, file, ensure_ascii=False, indent=2)
+            base_name = os.path.basename(abs_path) or "plugins.json"
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent_dir,
+                prefix=f".{base_name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = tmp_file.name
+                json.dump(cache_data, tmp_file, ensure_ascii=False, indent=2)
+                tmp_file.flush()
+
+            mem_key = PluginService._cache_mem_key(cache_file)
+            with PluginService._PLUGIN_CACHE_WRITE_LOCK:
+                with PluginService._PLUGIN_CACHE_LOCK:
+                    PluginService._bump_write_gen_locked(mem_key)
+                for attempt in range(4):
+                    try:
+                        os.replace(tmp_path, abs_path)
+                        tmp_path = None
+                        break
+                    except PermissionError:
+                        if attempt == 3:
+                            raise
+                        time.sleep(0.01 * (attempt + 1))
+                with PluginService._PLUGIN_CACHE_LOCK:
+                    PluginService._bump_write_gen_locked(mem_key)
+                    try:
+                        st = os.stat(abs_path)
+                        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                        PluginService._store_plugin_cache_mem_locked(
+                            mem_key, sig, cache_data
+                        )
+                    except OSError:
+                        PluginService._PLUGIN_CACHE_MEM.pop(mem_key, None)
             logger.debug(f"Cached plugin market data: {cache_file}, MD5: {md5}")
         except Exception as exc:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             logger.warning(f"Failed to save plugin market cache: {exc}")
 
     @staticmethod
@@ -1417,35 +1549,36 @@ class PluginService:
 
         install_method = str(payload.get("install_method") or "market").strip().lower()
         if install_method == "repository":
-            records = await self.get_plugin_install_sources()
-            old_record = self.resolve_plugin_install_source(plugin, records)
-            installed_at = (
-                old_record.get("installed_at")
-                if isinstance(old_record, dict) and old_record.get("installed_at")
-                else self.get_plugin_installed_at(plugin)
-                or datetime.now(timezone.utc).isoformat()
-            )
-            record = {
-                "schema_version": 1,
-                "root_dir_name": plugin.root_dir_name,
-                "install_method": "repository",
-                "registry_url": None,
-                "registry_name": "Repository",
-                "repo": plugin_repo,
-                "download_url": "",
-                "installed_at": installed_at,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-            plugin_name_value = str(plugin.name or "").strip()
-            if plugin_name_value:
-                record["name"] = plugin_name_value
-                record["marketplace_name"] = plugin_name_value.replace("_", "-")
+            async with self._install_sources_lock:
+                records = await self.get_plugin_install_sources()
+                old_record = self.resolve_plugin_install_source(plugin, records)
+                installed_at = (
+                    old_record.get("installed_at")
+                    if isinstance(old_record, dict) and old_record.get("installed_at")
+                    else self.get_plugin_installed_at(plugin)
+                    or datetime.now(timezone.utc).isoformat()
+                )
+                record = {
+                    "schema_version": 1,
+                    "root_dir_name": plugin.root_dir_name,
+                    "install_method": "repository",
+                    "registry_url": None,
+                    "registry_name": "Repository",
+                    "repo": plugin_repo,
+                    "download_url": "",
+                    "installed_at": installed_at,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+                plugin_name_value = str(plugin.name or "").strip()
+                if plugin_name_value:
+                    record["name"] = plugin_name_value
+                    record["marketplace_name"] = plugin_name_value.replace("_", "-")
 
-            for key in (plugin.root_dir_name, plugin.name):
-                if key:
-                    records.pop(key, None)
-            records[plugin.root_dir_name] = record
-            await self.save_plugin_install_sources(records)
+                for key in (plugin.root_dir_name, plugin.name):
+                    if key:
+                        records.pop(key, None)
+                records[plugin.root_dir_name] = record
+                await self.save_plugin_install_sources(records)
             return record, "插件源已更新。"
 
         if install_method != "market":
@@ -1504,32 +1637,33 @@ class PluginService:
             )
 
         registry_name = await self.resolve_registry_name(registry_url)
-        records = await self.get_plugin_install_sources()
-        old_record = self.resolve_plugin_install_source(plugin, records)
-        installed_at = (
-            old_record.get("installed_at")
-            if isinstance(old_record, dict) and old_record.get("installed_at")
-            else self.get_plugin_installed_at(plugin)
-            or datetime.now(timezone.utc).isoformat()
-        )
-        record = {
-            "schema_version": 1,
-            "root_dir_name": plugin.root_dir_name,
-            "install_method": "market",
-            "registry_url": registry_url,
-            "registry_name": registry_name,
-            "market_plugin_id": market_plugin_id,
-            "repo": repo_url,
-            "download_url": str(market_plugin.get("download_url") or "").strip(),
-            "installed_at": installed_at,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
+        async with self._install_sources_lock:
+            records = await self.get_plugin_install_sources()
+            old_record = self.resolve_plugin_install_source(plugin, records)
+            installed_at = (
+                old_record.get("installed_at")
+                if isinstance(old_record, dict) and old_record.get("installed_at")
+                else self.get_plugin_installed_at(plugin)
+                or datetime.now(timezone.utc).isoformat()
+            )
+            record = {
+                "schema_version": 1,
+                "root_dir_name": plugin.root_dir_name,
+                "install_method": "market",
+                "registry_url": registry_url,
+                "registry_name": registry_name,
+                "market_plugin_id": market_plugin_id,
+                "repo": repo_url,
+                "download_url": str(market_plugin.get("download_url") or "").strip(),
+                "installed_at": installed_at,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
 
-        for key in (plugin.root_dir_name, plugin.name):
-            if key:
-                records.pop(key, None)
-        records[plugin.root_dir_name] = record
-        await self.save_plugin_install_sources(records)
+            for key in (plugin.root_dir_name, plugin.name):
+                if key:
+                    records.pop(key, None)
+            records[plugin.root_dir_name] = record
+            await self.save_plugin_install_sources(records)
         return record, "插件源已更新。"
 
     async def refresh_plugin_install_source_after_update(
@@ -1546,31 +1680,32 @@ class PluginService:
         plugin = self.find_plugin_by_name(plugin_name)
         if not plugin or not plugin.root_dir_name:
             return
-        records = await self.get_plugin_install_sources()
-        record = records.get(plugin.root_dir_name)
-        if not isinstance(record, dict):
-            update_record = update_info.get("record")
-            if not isinstance(update_record, dict):
-                return
-            record = dict(update_record)
-        market_plugin = update_info.get("market_plugin")
-        if isinstance(market_plugin, dict):
-            market_plugin_id = self.get_market_plugin_id(market_plugin)
-            if market_plugin_id:
-                record["market_plugin_id"] = market_plugin_id
-            record["repo"] = str(
-                market_plugin.get("repo") or record.get("repo") or ""
-            ).strip()
-            record["download_url"] = str(
-                market_plugin.get("download_url")
-                or update_info.get("download_url")
-                or record.get("download_url")
-                or ""
-            ).strip()
-        record["root_dir_name"] = plugin.root_dir_name
-        record["updated_at"] = datetime.now(timezone.utc).isoformat()
-        records[plugin.root_dir_name] = record
-        await self.save_plugin_install_sources(records)
+        async with self._install_sources_lock:
+            records = await self.get_plugin_install_sources()
+            record = records.get(plugin.root_dir_name)
+            if not isinstance(record, dict):
+                update_record = update_info.get("record")
+                if not isinstance(update_record, dict):
+                    return
+                record = dict(update_record)
+            market_plugin = update_info.get("market_plugin")
+            if isinstance(market_plugin, dict):
+                market_plugin_id = self.get_market_plugin_id(market_plugin)
+                if market_plugin_id:
+                    record["market_plugin_id"] = market_plugin_id
+                record["repo"] = str(
+                    market_plugin.get("repo") or record.get("repo") or ""
+                ).strip()
+                record["download_url"] = str(
+                    market_plugin.get("download_url")
+                    or update_info.get("download_url")
+                    or record.get("download_url")
+                    or ""
+                ).strip()
+            record["root_dir_name"] = plugin.root_dir_name
+            record["updated_at"] = datetime.now(timezone.utc).isoformat()
+            records[plugin.root_dir_name] = record
+            await self.save_plugin_install_sources(records)
 
     async def install_plugin(self, data: object) -> tuple[dict, str]:
         self._ensure_not_demo()

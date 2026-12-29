@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import hashlib
 import json
 import random
@@ -7,8 +8,10 @@ import threading
 import time
 import typing as T
 import weakref
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -75,13 +78,10 @@ def _chunked_blake2b_str(value: str, chunk_size: int = 262_144) -> str:
     return hasher.hexdigest()
 
 
-def _history_items(raw: str, deserialize: Callable) -> T.Iterator[object]:
-    """Scan large archives one row at a time without retaining the full JSON tree.
-
-    Consume the iterator fully before committing. The stock decoder handles
-    individual rows so nested arrays, escaped text and numeric values keep the
-    same semantics. Configured deserializers always own the complete document.
-    """
+def _iter_history_items_with_offsets(
+    raw: str, deserialize: Callable
+) -> T.Iterator[tuple[object, int, int]]:
+    """Yield ``(item, start, end)`` for streaming JSON arrays so callers can re-read one row lazily."""
     bounds = (
         _json_array_bounds(raw)
         if deserialize is json.loads and len(raw) > 1_048_576
@@ -90,7 +90,8 @@ def _history_items(raw: str, deserialize: Callable) -> T.Iterator[object]:
     if bounds is None:
         rows = deserialize(raw)
         if isinstance(rows, list):
-            yield from rows
+            for item in rows:
+                yield item, -1, -1
         return
     start, end = bounds
     pos = start + 1
@@ -100,8 +101,9 @@ def _history_items(raw: str, deserialize: Callable) -> T.Iterator[object]:
     if pos == end:
         return
     while True:
+        item_start = pos
         item, pos = decoder.raw_decode(raw, pos)
-        yield item
+        yield item, item_start, pos
         del item
         while pos < end and raw[pos] in " \n\r\t":
             pos += 1
@@ -112,6 +114,17 @@ def _history_items(raw: str, deserialize: Callable) -> T.Iterator[object]:
         pos += 1
         while pos < end and raw[pos] in " \n\r\t":
             pos += 1
+
+
+def _history_items(raw: str, deserialize: Callable) -> T.Iterator[object]:
+    """Scan large archives one row at a time without retaining the full JSON tree.
+
+    Consume the iterator fully before committing. The stock decoder handles
+    individual rows so nested arrays, escaped text and numeric values keep the
+    same semantics. Configured deserializers always own the complete document.
+    """
+    for item, _start, _end in _iter_history_items_with_offsets(raw, deserialize):
+        yield item
 
 
 def _json_array_bounds(raw: str) -> tuple[int, int] | None:
@@ -129,6 +142,1246 @@ def _json_array_bounds(raw: str) -> tuple[int, int] | None:
     if raw[start_idx] != "[":
         return None
     return start_idx, end_idx
+
+
+def _extract_binding_parts(
+    item: object,
+) -> (
+    tuple[
+        str,
+        str,
+        bool,
+        frozenset[tuple[str, str]],
+        frozenset[tuple[str, ...]],
+        frozenset[tuple[str, str, str]],
+    ]
+    | None
+):
+    if not isinstance(item, dict):
+        return None
+    binding = item.get("_source_binding")
+    if not isinstance(binding, dict):
+        return None
+    scope = str(binding.get("scope") or "")
+    persona_id = str(binding.get("persona_id") or "")
+    complete = bool(binding.get("complete"))
+    own_keys: set[tuple[str, str]] = set()
+    own_native: list[tuple[str, ...]] = []
+    own_ext: list[tuple[str, str, str]] = []
+    refs = binding.get("source_refs")
+    if isinstance(refs, list):
+        for ref in refs:
+            if isinstance(ref, (list, tuple)) and len(ref) >= 1 and ref[0]:
+                if scope:
+                    own_keys.add((scope, str(ref[0])))
+                own_native.append(tuple(str(part) for part in ref))
+            elif isinstance(ref, dict) and ref.get("message_id"):
+                if scope:
+                    own_keys.add((scope, str(ref["message_id"])))
+    ext_refs = binding.get("external_refs")
+    if isinstance(ext_refs, list):
+        for ref in ext_refs:
+            if not isinstance(ref, dict):
+                continue
+            ref_scope = str(ref.get("scope") or scope)
+            ns = str(ref.get("namespace") or "")
+            sid = str(ref.get("source_id") or "")
+            rev = str(ref.get("revision") or "")
+            if ref_scope and sid:
+                own_keys.add((ref_scope, f"ext:{ns}:{sid}:{rev}"))
+            own_ext.append((ns, sid, rev))
+    return (
+        scope,
+        persona_id,
+        complete,
+        frozenset(own_keys),
+        frozenset(own_native),
+        frozenset(own_ext),
+    )
+
+def _extract_intent_id(item: object) -> str:
+    if not isinstance(item, dict):
+        return ""
+    raw = item.get("_delivery_intent_id")
+    return str(raw).strip() if isinstance(raw, str) and raw.strip() else ""
+
+def _extract_segment_id(item: object) -> str:
+    if not isinstance(item, dict):
+        return ""
+    raw = item.get("_turn_segment_id")
+    return str(raw).strip() if isinstance(raw, str) and raw.strip() else ""
+
+def _user_content_fingerprint(item: object) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    payload = json.dumps(
+        item.get("content"),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+_APPEND_SUMMARY_CACHE_MAX = 8
+_APPEND_SUMMARY_TAIL_BINDINGS = 8
+_ACTIVE_BINDING_FRONTIER_MAX = 16
+_APPEND_SUMMARY_CACHE_LOCK = threading.Lock()
+
+
+@dataclass(slots=True)
+class _AppendPhase1Summary:
+    """Lightweight read-only dedup/binding summary (never retains raw history JSON).
+
+    Only retains cumulative binding frozensets for the most recent
+    ``_APPEND_SUMMARY_TAIL_BINDINGS`` messages (indices >= ``tail_start``) so
+    long histories never pin O(N^2) frozenset pyramids in process RAM.
+    """
+
+    db_ref: weakref.ref[object]
+    had_existing: bool
+    existing_count: int
+    tail_start: int
+    seen_user_sources: frozenset[tuple[str, str]]
+    seen_intents: frozenset[str]
+    seen_segments: frozenset[str]
+    existing_bindings: dict[
+        int,
+        tuple[
+            str,
+            str,
+            bool,
+            frozenset[tuple[str, ...]],
+            frozenset[tuple[str, str, str]],
+            str,
+        ],
+    ]
+    existing_keys: dict[int, frozenset[tuple[str, str]]]
+    existing_digests: dict[int, str]
+    existing_user_indices: tuple[int, ...]
+    existing_user_content_fps: dict[int, str | None]
+    intent_to_existing: dict[str, int]
+    seg_to_existing: dict[str, int]
+    array_bounds: tuple[int, int] | None
+
+
+@dataclass(slots=True)
+class _AppendSummaryUpdate:
+    new_len: int
+    new_digest: str
+    summary: _AppendPhase1Summary
+
+
+class _SummaryCacheFallback(Exception):
+    """Internal signal to fall back from cached summary to full JSON scan."""
+
+
+_APPEND_SUMMARY_CACHE: OrderedDict[
+    tuple[int, str, int, str], _AppendPhase1Summary
+] = OrderedDict()
+
+
+def _lookup_append_summary(
+    db: object, cid: str, prev_len: int, prev_digest: str
+) -> _AppendPhase1Summary | None:
+    key = (id(db), cid, prev_len, prev_digest)
+    with _APPEND_SUMMARY_CACHE_LOCK:
+        entry = _APPEND_SUMMARY_CACHE.get(key)
+        if entry is None:
+            return None
+        if entry.db_ref() is not db:
+            _APPEND_SUMMARY_CACHE.pop(key, None)
+            return None
+        _APPEND_SUMMARY_CACHE.move_to_end(key)
+        return entry
+
+
+def _store_append_summary(
+    db: object, cid: str, update_info: _AppendSummaryUpdate
+) -> None:
+    db_id = id(db)
+    new_key = (db_id, cid, update_info.new_len, update_info.new_digest)
+    with _APPEND_SUMMARY_CACHE_LOCK:
+        # Evict older digests for the same conversation so one active chat
+        # cannot consume multiple LRU slots across turns.
+        stale_keys = [
+            k
+            for k in _APPEND_SUMMARY_CACHE
+            if k[0] == db_id and k[1] == cid and k != new_key
+        ]
+        for k in stale_keys:
+            _APPEND_SUMMARY_CACHE.pop(k, None)
+        _APPEND_SUMMARY_CACHE[new_key] = update_info.summary
+        _APPEND_SUMMARY_CACHE.move_to_end(new_key)
+        while len(_APPEND_SUMMARY_CACHE) > _APPEND_SUMMARY_CACHE_MAX:
+            _APPEND_SUMMARY_CACHE.popitem(last=False)
+
+
+def _prepare_append_phase1_with_summary(
+    prev_raw: str | None,
+    messages: T.Sequence[object],
+    *,
+    use_digest_cas: bool,
+    serializer: Callable,
+    deserializer: Callable,
+    db: object | None = None,
+    cid: str = "",
+    _zerocopy_summary: _AppendPhase1Summary | None = None,
+    _zerocopy_prev_len: int | None = None,
+    _zerocopy_prev_digest: str | None = None,
+    _zerocopy_bounds: tuple[int, int] | None = None,
+) -> tuple[str | None, bool, str | None, _AppendSummaryUpdate | None, bool]:
+    """Pure phase-1 conversation append preparation with optional summary cache.
+
+    When ``_zerocopy_summary`` is supplied, ``prev_raw`` is ``None`` and the
+    returned ``new_raw`` holds only the UTF-8 JSON tail snippet (``",...]"``)
+    to splice directly inside SQLite without allocating a full-history Python
+    string. In that mode ``summary_update.new_len`` and ``new_digest`` are
+    placeholders filled from SQLite's ``UPDATE ... RETURNING`` clause.
+    """
+    zerocopy_mode = _zerocopy_summary is not None
+    prev_digest: str | None = (
+        _zerocopy_prev_digest
+        if zerocopy_mode
+        else (_chunked_blake2b_str(prev_raw) if use_digest_cas else None)
+    )
+    can_use_cache = (
+        use_digest_cas
+        and db is not None
+        and bool(cid)
+        and (zerocopy_mode or isinstance(prev_raw, str))
+        and serializer is json.dumps
+        and deserializer is json.loads
+    )
+    cached_summary = (
+        _zerocopy_summary
+        if zerocopy_mode
+        else (
+            _lookup_append_summary(db, cid, len(prev_raw), prev_digest)
+            if can_use_cache and prev_digest is not None and isinstance(prev_raw, str)
+            else None
+        )
+    )
+
+    def _run(
+        summary: _AppendPhase1Summary | None,
+    ) -> tuple[bool, str | None, _AppendSummaryUpdate | None]:
+        had_existing = False
+        existing_count = 0
+        seen_user_sources: set[tuple[str, str]] = set()
+        seen_intents: set[str] = set()
+        seen_segments: set[str] = set()
+        existing_bindings: dict[
+            int,
+            tuple[
+                str,
+                str,
+                bool,
+                frozenset[tuple[str, ...]],
+                frozenset[tuple[str, str, str]],
+                str,
+            ],
+        ] = {}
+        existing_keys: dict[int, frozenset[tuple[str, str]]] = {}
+        existing_digests: dict[int, str] = {}
+        existing_user_indices: list[int] = []
+        existing_user_items: dict[int, dict] = {}
+        existing_user_offsets: dict[int, tuple[int, int]] = {}
+        existing_user_content_fps: dict[int, str | None] = {}
+        # Cold-scan compact delta storage: O(N) own-parts + bounded cumulative
+        # frontier so 2,700+ chained rows never pin O(N^2) frozenset pyramids.
+        own_parts: dict[
+            int,
+            tuple[
+                str,
+                str,
+                bool,
+                frozenset[tuple[str, str]],
+                frozenset[tuple[str, ...]],
+                frozenset[tuple[str, str, str]],
+                str,
+                int | None,
+            ],
+        ] = {}
+        active_cum: OrderedDict[
+            int,
+            tuple[
+                tuple[
+                    str,
+                    str,
+                    bool,
+                    frozenset[tuple[str, ...]],
+                    frozenset[tuple[str, str, str]],
+                    str,
+                ],
+                frozenset[tuple[str, str]],
+            ],
+        ] = OrderedDict()
+        use_compact_cold = summary is None
+        intent_to_existing: dict[str, int] = {}
+        seg_to_existing: dict[str, int] = {}
+        cached_bounds: tuple[int, int] | None = None
+
+        def _remember_cum(
+            idx: int,
+            meta: tuple[
+                str,
+                str,
+                bool,
+                frozenset[tuple[str, ...]],
+                frozenset[tuple[str, str, str]],
+                str,
+            ],
+            keys: frozenset[tuple[str, str]],
+        ) -> None:
+            active_cum[idx] = (meta, keys)
+            active_cum.move_to_end(idx)
+            while len(active_cum) > _ACTIVE_BINDING_FRONTIER_MAX:
+                active_cum.popitem(last=False)
+
+        def _resolve_existing(
+            idx: int,
+        ) -> (
+            tuple[
+                tuple[
+                    str,
+                    str,
+                    bool,
+                    frozenset[tuple[str, ...]],
+                    frozenset[tuple[str, str, str]],
+                    str,
+                ],
+                frozenset[tuple[str, str]],
+            ]
+            | None
+        ):
+            if not use_compact_cold:
+                meta = existing_bindings.get(idx)
+                if meta is None:
+                    return None
+                return meta, existing_keys.get(idx, frozenset())
+            hit = active_cum.get(idx)
+            if hit is not None:
+                active_cum.move_to_end(idx)
+                return hit
+            if idx not in own_parts:
+                return None
+            # Rare backtrack outside the active frontier: reconstruct only this
+            # single ancestor chain with cycle and (scope, persona) guards.
+            chain: list[int] = [idx]
+            cur = idx
+            visited = {idx}
+            base_state: (
+                tuple[
+                    tuple[
+                        str,
+                        str,
+                        bool,
+                        frozenset[tuple[str, ...]],
+                        frozenset[tuple[str, str, str]],
+                        str,
+                    ],
+                    frozenset[tuple[str, str]],
+                ]
+                | None
+            ) = None
+            while True:
+                part = own_parts[cur]
+                b_idx = part[7]
+                if (
+                    type(b_idx) is not int
+                    or not (0 <= b_idx < cur)
+                    or b_idx not in own_parts
+                    or b_idx in visited
+                ):
+                    break
+                parent = own_parts[b_idx]
+                if parent[0] != part[0] or parent[1] != part[1]:
+                    break
+                cached_anc = active_cum.get(b_idx)
+                if cached_anc is not None:
+                    base_state = cached_anc
+                    break
+                visited.add(b_idx)
+                chain.append(b_idx)
+                cur = b_idx
+            anc_meta = base_state[0] if base_state is not None else None
+            anc_keys = base_state[1] if base_state is not None else frozenset()
+            anc_native = anc_meta[3] if anc_meta is not None else frozenset()
+            anc_ext = anc_meta[4] if anc_meta is not None else frozenset()
+            cur_meta = None
+            cur_keys: frozenset[tuple[str, str]] = frozenset()
+            for node_idx in reversed(chain):
+                sc, pid, comp, o_keys, o_native, o_ext, role, _ = own_parts[
+                    node_idx
+                ]
+                cur_keys = (
+                    (
+                        anc_keys
+                        if o_keys.issubset(anc_keys)
+                        else (anc_keys | o_keys)
+                    )
+                    if anc_keys
+                    else o_keys
+                )
+                cur_native = (
+                    (
+                        anc_native
+                        if o_native.issubset(anc_native)
+                        else (anc_native | o_native)
+                    )
+                    if anc_native
+                    else o_native
+                )
+                cur_ext = (
+                    (
+                        anc_ext
+                        if o_ext.issubset(anc_ext)
+                        else (anc_ext | o_ext)
+                    )
+                    if anc_ext
+                    else o_ext
+                )
+                cur_meta = (sc, pid, comp, cur_native, cur_ext, role)
+                anc_keys = cur_keys
+                anc_native = cur_native
+                anc_ext = cur_ext
+            assert cur_meta is not None
+            _remember_cum(idx, cur_meta, cur_keys)
+            return cur_meta, cur_keys
+
+        def _has_existing_binding(idx: int) -> bool:
+            return (idx in own_parts) if use_compact_cold else (idx in existing_bindings)
+
+        def _existing_scope_persona(idx: int) -> tuple[str, str] | None:
+            if use_compact_cold:
+                part = own_parts.get(idx)
+                return (part[0], part[1]) if part is not None else None
+            meta = existing_bindings.get(idx)
+            return (meta[0], meta[1]) if meta is not None else None
+
+        if summary is not None:
+            had_existing = summary.had_existing
+            existing_count = summary.existing_count
+            seen_user_sources = set(summary.seen_user_sources)
+            seen_intents = set(summary.seen_intents)
+            seen_segments = set(summary.seen_segments)
+            existing_bindings = dict(summary.existing_bindings)
+            existing_keys = dict(summary.existing_keys)
+            existing_digests = dict(summary.existing_digests)
+            existing_user_indices = list(summary.existing_user_indices)
+            existing_user_content_fps = dict(summary.existing_user_content_fps)
+            intent_to_existing = dict(summary.intent_to_existing)
+            seg_to_existing = dict(summary.seg_to_existing)
+            cached_bounds = summary.array_bounds
+        elif isinstance(prev_raw, str) and prev_raw not in (
+            "",
+            "null",
+            "false",
+            "0",
+            '""',
+            "{}",
+        ):
+            for existing, item_start, item_end in _iter_history_items_with_offsets(
+                prev_raw, deserializer
+            ):
+                e_idx = existing_count
+                existing_count += 1
+                had_existing = True
+                parts = _extract_binding_parts(existing)
+                if parts is not None:
+                    scope, persona_id, complete, own_keys, own_native, own_ext = (
+                        parts
+                    )
+                    b_dict = existing["_source_binding"]
+                    raw_base = b_dict.get("base")
+                    base_idx = raw_base if type(raw_base) is int else None
+                    row_role = (
+                        str(existing.get("role") or "")
+                        if isinstance(existing, dict)
+                        else ""
+                    )
+                    valid_base = (
+                        base_idx is not None
+                        and 0 <= base_idx < e_idx
+                        and base_idx in own_parts
+                        and own_parts[base_idx][0] == scope
+                        and own_parts[base_idx][1] == persona_id
+                    )
+                    own_parts[e_idx] = (
+                        scope,
+                        persona_id,
+                        complete,
+                        own_keys,
+                        own_native,
+                        own_ext,
+                        row_role,
+                        base_idx if valid_base else None,
+                    )
+                    if valid_base:
+                        anc_resolved = _resolve_existing(base_idx)
+                        assert anc_resolved is not None
+                        anc_meta, anc_keys = anc_resolved
+                        anc_native, anc_ext = anc_meta[3], anc_meta[4]
+                        row_keys = (
+                            (
+                                anc_keys
+                                if own_keys.issubset(anc_keys)
+                                else (anc_keys | own_keys)
+                            )
+                            if anc_keys
+                            else own_keys
+                        )
+                        row_native = (
+                            (
+                                anc_native
+                                if own_native.issubset(anc_native)
+                                else (anc_native | own_native)
+                            )
+                            if anc_native
+                            else own_native
+                        )
+                        row_ext = (
+                            (
+                                anc_ext
+                                if own_ext.issubset(anc_ext)
+                                else (anc_ext | own_ext)
+                            )
+                            if anc_ext
+                            else own_ext
+                        )
+                    else:
+                        row_keys = own_keys
+                        row_native = own_native
+                        row_ext = own_ext
+                    _remember_cum(
+                        e_idx,
+                        (
+                            scope,
+                            persona_id,
+                            complete,
+                            row_native,
+                            row_ext,
+                            row_role,
+                        ),
+                        row_keys,
+                    )
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("role") == "user"
+                    ):
+                        if row_keys:
+                            seen_user_sources.update(row_keys)
+                        existing_user_indices.append(e_idx)
+                        if item_start >= 0:
+                            existing_user_offsets[e_idx] = (
+                                item_start,
+                                item_end,
+                            )
+                        else:
+                            existing_user_items[e_idx] = existing
+                intent = _extract_intent_id(existing)
+                if intent:
+                    seen_intents.add(intent)
+                    intent_to_existing.setdefault(intent, e_idx)
+                seg_id = _extract_segment_id(existing)
+                if seg_id:
+                    seen_segments.add(seg_id)
+                    seg_to_existing.setdefault(seg_id, e_idx)
+
+        summary_tail_start = summary.tail_start if summary is not None else 0
+
+        def _require_full_existing_index(idx: int) -> None:
+            if summary is not None and idx < summary_tail_start:
+                raise _SummaryCacheFallback
+
+        def _get_existing_digest(idx: int) -> str | None:
+            _require_full_existing_index(idx)
+            cached = existing_digests.get(idx)
+            if cached is not None:
+                return cached
+            resolved = _resolve_existing(idx)
+            if resolved is None:
+                return None
+            sc, pid, comp, fn, fe, role = resolved[0]
+            cached = _binding_digest(sc, pid, comp, fn, fe, role=role)
+            existing_digests[idx] = cached
+            return cached
+
+        def _get_existing_user_fp(idx: int) -> str | None:
+            if idx not in existing_user_content_fps:
+                if summary is not None:
+                    raise _SummaryCacheFallback
+                offset = existing_user_offsets.get(idx)
+                if offset is not None and isinstance(prev_raw, str):
+                    row_obj = json.loads(prev_raw[offset[0] : offset[1]])
+                    existing_user_content_fps[idx] = _user_content_fingerprint(
+                        row_obj
+                    )
+                else:
+                    existing_user_content_fps[idx] = _user_content_fingerprint(
+                        existing_user_items.get(idx)
+                    )
+            return existing_user_content_fps[idx]
+
+        to_append: list[dict] = []
+        delta_target_idx: list[int] = []
+        delta_bindings: dict[
+            int,
+            tuple[
+                str,
+                str,
+                bool,
+                frozenset[tuple[str, ...]],
+                frozenset[tuple[str, str, str]],
+                str,
+            ],
+        ] = {}
+        delta_keys: dict[int, frozenset[tuple[str, str]]] = {}
+        delta_digests: dict[int, str] = {}
+        to_append_bindings: dict[int, tuple[str, str]] = {}
+        to_append_meta: dict[
+            int,
+            tuple[
+                str,
+                str,
+                bool,
+                frozenset[tuple[str, ...]],
+                frozenset[tuple[str, str, str]],
+                str,
+            ],
+        ] = {}
+        to_append_full: dict[
+            int,
+            tuple[
+                frozenset[tuple[str, str]],
+                frozenset[tuple[str, ...]],
+                frozenset[tuple[str, str, str]],
+            ],
+        ] = {}
+        appended_user_indices: list[int] = []
+        appended_user_fps: dict[int, str | None] = {}
+        seg_to_target: dict[str, int] = dict(seg_to_existing)
+        intent_to_target: dict[str, int] = dict(intent_to_existing)
+        candidate_offsets: set[int] | None = None
+        dedup_offset_hints: set[int] = set()
+
+        for j, msg in enumerate(messages):
+            if (
+                isinstance(msg, dict)
+                and "_source_binding" in msg
+                and msg["_source_binding"] is not None
+                and not isinstance(msg["_source_binding"], dict)
+            ):
+                raise ValueError("Invalid persisted history source binding")
+
+            parts = _extract_binding_parts(msg)
+            resolved_base_merged_idx: int | None = None
+            resolved_base_digest: str | None = None
+            b_dict = (
+                msg.get("_source_binding")
+                if parts is not None and isinstance(msg, dict)
+                else None
+            )
+            if parts is not None and b_dict is not None:
+                scope, persona_id, complete, own_keys, own_native, own_ext = parts
+                has_base = "base" in b_dict
+                has_digest = "base_digest" in b_dict
+                anc_keys: frozenset[tuple[str, str]] = frozenset()
+                anc_native: frozenset[tuple[str, ...]] = frozenset()
+                anc_ext: frozenset[tuple[str, str, str]] = frozenset()
+                if has_digest:
+                    base_digest = b_dict.get("base_digest")
+                    b = b_dict.get("base")
+                    if (
+                        not has_base
+                        or type(b) is not int
+                        or b < 0
+                        or not isinstance(base_digest, str)
+                        or not base_digest
+                    ):
+                        raise ValueError("Invalid prior history source binding")
+                    if 0 <= b < existing_count:
+                        _require_full_existing_index(b)
+                    if 0 <= b < existing_count and _has_existing_binding(b):
+                        b_sp = _existing_scope_persona(b)
+                        if (
+                            b_sp is not None
+                            and b_sp[0] == scope
+                            and b_sp[1] == persona_id
+                            and _get_existing_digest(b) == base_digest
+                        ):
+                            b_resolved = _resolve_existing(b)
+                            assert b_resolved is not None
+                            resolved_base_merged_idx = b
+                            anc_keys = b_resolved[1]
+                            anc_native = b_resolved[0][3]
+                            anc_ext = b_resolved[0][4]
+                    if resolved_base_merged_idx is None:
+                        matching_k: list[int] = []
+                        for k in range(j):
+                            if k not in delta_bindings:
+                                continue
+                            d_sc, d_pid, d_comp, d_fn, d_fe, d_role = (
+                                delta_bindings[k]
+                            )
+                            if d_sc != scope or d_pid != persona_id:
+                                continue
+                            k_digest = delta_digests.get(k)
+                            if k_digest is None:
+                                k_digest = _binding_digest(
+                                    d_sc,
+                                    d_pid,
+                                    d_comp,
+                                    d_fn,
+                                    d_fe,
+                                    role=d_role,
+                                )
+                                delta_digests[k] = k_digest
+                            if k_digest == base_digest and b - k >= 0:
+                                matching_k.append(k)
+                        if matching_k:
+                            offsets_here = {b - k for k in matching_k}
+                            if candidate_offsets is not None:
+                                offsets_here = offsets_here & candidate_offsets
+                            if offsets_here:
+                                hinted = offsets_here & dedup_offset_hints
+                                if hinted:
+                                    offsets_here = hinted
+                                candidate_offsets = offsets_here
+                                if (
+                                    existing_count == 0
+                                    and 0 in offsets_here
+                                    and b in matching_k
+                                ):
+                                    chosen_k = b
+                                else:
+                                    chosen_k = b - max(offsets_here)
+                                resolved_base_merged_idx = delta_target_idx[
+                                    chosen_k
+                                ]
+                                anc_keys = delta_keys.get(chosen_k, frozenset())
+                                anc_native = delta_bindings[chosen_k][3]
+                                anc_ext = delta_bindings[chosen_k][4]
+                    if resolved_base_merged_idx is None and b >= existing_count:
+                        if summary is not None and summary_tail_start > 0:
+                            raise _SummaryCacheFallback
+                        all_b_ids = own_parts if use_compact_cold else existing_bindings
+                        existing_matches = [
+                            e_idx
+                            for e_idx in all_b_ids
+                            if (sp := _existing_scope_persona(e_idx)) is not None
+                            and sp[0] == scope
+                            and sp[1] == persona_id
+                            and _get_existing_digest(e_idx) == base_digest
+                        ]
+                        if len(existing_matches) == 1:
+                            e_match = existing_matches[0]
+                            m_resolved = _resolve_existing(e_match)
+                            assert m_resolved is not None
+                            resolved_base_merged_idx = e_match
+                            anc_keys = m_resolved[1]
+                            anc_native = m_resolved[0][3]
+                            anc_ext = m_resolved[0][4]
+                    if resolved_base_merged_idx is None:
+                        raise ValueError("Invalid prior history source binding")
+                elif has_base:
+                    b = b_dict.get("base")
+                    current_merged_len = existing_count + len(to_append)
+                    if type(b) is not int or b < 0:
+                        raise ValueError("Invalid prior history source binding")
+
+                    candidates: dict[
+                        tuple[int, str],
+                        tuple[
+                            int,
+                            frozenset[tuple[str, str]],
+                            frozenset[tuple[str, ...]],
+                            frozenset[tuple[str, str, str]],
+                            str,
+                        ],
+                    ] = {}
+                    if len(to_append) < j:
+                        offsets_to_try = list(
+                            dict.fromkeys([*sorted(dedup_offset_hints), 0])
+                        )
+                        delta_k_list = [
+                            b - off
+                            for off in offsets_to_try
+                            if 0 <= b - off < j and (b - off) in delta_bindings
+                        ]
+                    elif 0 <= b < j and b in delta_bindings:
+                        delta_k_list = [b]
+                    else:
+                        delta_k_list = []
+
+                    for k in delta_k_list:
+                        d_sc, d_pid, d_comp, d_fn, d_fe, d_role = delta_bindings[k]
+                        if d_sc != scope or d_pid != persona_id:
+                            continue
+                        t_idx = delta_target_idx[k]
+                        k_digest = _binding_digest(
+                            d_sc,
+                            d_pid,
+                            d_comp,
+                            d_fn,
+                            d_fe,
+                            role=d_role,
+                        )
+                        candidates.setdefault(
+                            (t_idx, k_digest),
+                            (
+                                t_idx,
+                                delta_keys.get(k, frozenset()),
+                                d_fn,
+                                d_fe,
+                                k_digest,
+                            ),
+                        )
+                        if t_idx < existing_count:
+                            _require_full_existing_index(t_idx)
+                        if t_idx < existing_count and _has_existing_binding(t_idx):
+                            e_digest = _get_existing_digest(t_idx)
+                            if e_digest is not None and e_digest != k_digest:
+                                e_resolved = _resolve_existing(t_idx)
+                                assert e_resolved is not None
+                                e_sc, e_pid = e_resolved[0][0], e_resolved[0][1]
+                                candidates.setdefault(
+                                    (t_idx, e_digest),
+                                    (
+                                        t_idx,
+                                        e_resolved[1]
+                                        if e_sc == scope and e_pid == persona_id
+                                        else frozenset(),
+                                        e_resolved[0][3]
+                                        if e_sc == scope and e_pid == persona_id
+                                        else frozenset(),
+                                        e_resolved[0][4]
+                                        if e_sc == scope and e_pid == persona_id
+                                        else frozenset(),
+                                        e_digest,
+                                    ),
+                                )
+
+                    abs_cand = None
+                    if b < current_merged_len:
+                        if b < existing_count:
+                            _require_full_existing_index(b)
+                            if _has_existing_binding(b):
+                                b_sp = _existing_scope_persona(b)
+                                abs_digest = (
+                                    _get_existing_digest(b)
+                                    if b_sp is not None
+                                    and b_sp[0] == scope
+                                    and b_sp[1] == persona_id
+                                    else None
+                                )
+                                if abs_digest is not None:
+                                    b_resolved = _resolve_existing(b)
+                                    assert b_resolved is not None
+                                    abs_cand = (
+                                        b,
+                                        b_resolved[1],
+                                        b_resolved[0][3],
+                                        b_resolved[0][4],
+                                        abs_digest,
+                                    )
+                        else:
+                            app_pos = b - existing_count
+                            if app_pos in to_append_bindings:
+                                t_sc, t_pid = to_append_bindings[app_pos]
+                                if t_sc == scope and t_pid == persona_id:
+                                    a_keys, a_native, a_ext = to_append_full[
+                                        app_pos
+                                    ]
+                                    a_sc, a_pid, a_comp, a_fn, a_fe, a_role = (
+                                        to_append_meta[app_pos]
+                                    )
+                                    abs_cand = (
+                                        b,
+                                        a_keys,
+                                        a_native,
+                                        a_ext,
+                                        _binding_digest(
+                                            a_sc,
+                                            a_pid,
+                                            a_comp,
+                                            a_fn,
+                                            a_fe,
+                                            role=a_role,
+                                        ),
+                                    )
+
+                    if abs_cand is not None:
+                        candidates.setdefault((abs_cand[0], abs_cand[4]), abs_cand)
+
+                    if len(candidates) > 1:
+                        raise ValueError(
+                            "Ambiguous prior history source binding without base_digest"
+                        )
+                    if not candidates:
+                        raise ValueError("Invalid prior history source binding")
+                    chosen = next(iter(candidates.values()))
+                    (
+                        resolved_base_merged_idx,
+                        anc_keys,
+                        anc_native,
+                        anc_ext,
+                        resolved_base_digest,
+                    ) = chosen
+
+                row_keys = (anc_keys | own_keys) if own_keys else anc_keys
+                row_native = (anc_native | own_native) if own_native else anc_native
+                row_ext = (anc_ext | own_ext) if own_ext else anc_ext
+                row_role = (
+                    str(msg.get("role") or "") if isinstance(msg, dict) else ""
+                )
+                delta_bindings[j] = (
+                    scope,
+                    persona_id,
+                    complete,
+                    row_native,
+                    row_ext,
+                    row_role,
+                )
+                if row_keys:
+                    delta_keys[j] = row_keys
+
+            msg_seg = _extract_segment_id(msg)
+            if msg_seg and msg_seg in seen_segments:
+                target_idx = seg_to_target[msg_seg]
+                delta_target_idx.append(target_idx)
+                if 0 <= target_idx - j and target_idx < existing_count:
+                    dedup_offset_hints.add(target_idx - j)
+                continue
+            msg_intent = _extract_intent_id(msg)
+            if msg_intent and msg_intent in seen_intents:
+                target_idx = intent_to_target[msg_intent]
+                delta_target_idx.append(target_idx)
+                if 0 <= target_idx - j and target_idx < existing_count:
+                    dedup_offset_hints.add(target_idx - j)
+                continue
+            is_user_msg = isinstance(msg, dict) and msg.get("role") == "user"
+            msg_sources = (
+                delta_keys.get(j, frozenset()) if is_user_msg else frozenset()
+            )
+            if (
+                is_user_msg
+                and not msg_seg
+                and not msg_intent
+                and msg_sources
+                and msg_sources.issubset(seen_user_sources)
+            ):
+                cur_content_fp = _user_content_fingerprint(msg)
+                matched_idx: int | None = None
+                if cur_content_fp is not None and j in delta_bindings:
+                    d_sc, d_pid, d_comp, d_fn, d_fe, d_role = delta_bindings[j]
+                    j_digest = delta_digests.get(j)
+                    if j_digest is None:
+                        j_digest = _binding_digest(
+                            d_sc,
+                            d_pid,
+                            d_comp,
+                            d_fn,
+                            d_fe,
+                            role=d_role,
+                        )
+                        delta_digests[j] = j_digest
+                    for e_idx in reversed(existing_user_indices):
+                        if (
+                            _has_existing_binding(e_idx)
+                            and (sp := _existing_scope_persona(e_idx)) is not None
+                            and sp[0] == d_sc
+                            and sp[1] == d_pid
+                            and _get_existing_digest(e_idx) == j_digest
+                            and _get_existing_user_fp(e_idx) == cur_content_fp
+                        ):
+                            matched_idx = e_idx
+                            break
+                if cur_content_fp is not None and matched_idx is None:
+                    for e_idx in reversed(existing_user_indices):
+                        _require_full_existing_index(e_idx)
+                        e_resolved = _resolve_existing(e_idx)
+                        e_keys = (
+                            e_resolved[1]
+                            if e_resolved is not None
+                            else frozenset()
+                        )
+                        if (
+                            msg_sources.issubset(e_keys)
+                            and _get_existing_user_fp(e_idx) == cur_content_fp
+                        ):
+                            matched_idx = e_idx
+                            break
+                if (
+                    cur_content_fp is not None
+                    and matched_idx is None
+                    and summary is not None
+                    and summary_tail_start > 0
+                ):
+                    raise _SummaryCacheFallback
+                if cur_content_fp is not None and matched_idx is None:
+                    for prev_k in range(j - 1, -1, -1):
+                        prev_msg = messages[prev_k]
+                        if (
+                            isinstance(prev_msg, dict)
+                            and prev_msg.get("role") == "user"
+                            and msg_sources.issubset(
+                                delta_keys.get(prev_k, frozenset())
+                            )
+                            and _user_content_fingerprint(prev_msg)
+                            == cur_content_fp
+                        ):
+                            matched_idx = delta_target_idx[prev_k]
+                            break
+                if matched_idx is not None:
+                    if 0 <= matched_idx - j and matched_idx < existing_count:
+                        dedup_offset_hints.add(matched_idx - j)
+                    delta_target_idx.append(matched_idx)
+                    continue
+
+            need_base_update = (
+                b_dict is not None
+                and resolved_base_merged_idx is not None
+                and resolved_base_merged_idx != b_dict.get("base")
+            )
+            need_digest_backfill = (
+                b_dict is not None
+                and "base_digest" not in b_dict
+                and resolved_base_digest is not None
+            )
+            if need_base_update or need_digest_backfill:
+                new_binding = dict(b_dict)
+                if resolved_base_merged_idx is not None:
+                    new_binding["base"] = resolved_base_merged_idx
+                if need_digest_backfill:
+                    new_binding["base_digest"] = resolved_base_digest
+                msg_out = dict(msg)
+                msg_out["_source_binding"] = new_binding
+            else:
+                msg_out = msg
+
+            app_pos = len(to_append)
+            merged_pos = existing_count + app_pos
+            to_append.append(msg_out)
+            delta_target_idx.append(merged_pos)
+            if j in delta_bindings:
+                to_append_bindings[app_pos] = (
+                    delta_bindings[j][0],
+                    delta_bindings[j][1],
+                )
+                to_append_meta[app_pos] = delta_bindings[j]
+                to_append_full[app_pos] = (
+                    delta_keys.get(j, frozenset()),
+                    delta_bindings[j][3],
+                    delta_bindings[j][4],
+                )
+            if is_user_msg:
+                seen_user_sources.update(msg_sources)
+                if msg_sources:
+                    appended_user_indices.append(merged_pos)
+                    appended_user_fps[merged_pos] = _user_content_fingerprint(
+                        msg_out
+                    )
+            if msg_intent:
+                seen_intents.add(msg_intent)
+                intent_to_target[msg_intent] = merged_pos
+            if msg_seg:
+                seen_segments.add(msg_seg)
+                seg_to_target[msg_seg] = merged_pos
+
+        changed = bool(to_append)
+        new_raw: str | None = None
+        summary_update: _AppendSummaryUpdate | None = None
+        if changed:
+            used_tail_splice = False
+            new_bounds: tuple[int, int] | None = None
+            if zerocopy_mode:
+                if (
+                    not had_existing
+                    or existing_count <= 0
+                    or _zerocopy_bounds is None
+                    or _zerocopy_prev_len is None
+                ):
+                    raise _SummaryCacheFallback()
+                ser_new = serializer(to_append).lstrip()
+                if not (ser_new.startswith("[") and ser_new.endswith("]")):
+                    raise _SummaryCacheFallback()
+                tail_str = f",{ser_new[1:]}"
+                if "\x00" in tail_str:
+                    raise _SummaryCacheFallback()
+                new_raw = tail_str
+                new_bounds = (
+                    _zerocopy_bounds[0],
+                    _zerocopy_bounds[1] + len(tail_str) - 1,
+                )
+                used_tail_splice = True
+            elif not had_existing:
+                new_raw = serializer(to_append)
+                new_bounds = _json_array_bounds(new_raw)
+            else:
+                bounds = (
+                    cached_bounds
+                    if cached_bounds is not None
+                    and isinstance(prev_raw, str)
+                    and cached_bounds[1] < len(prev_raw)
+                    and prev_raw[cached_bounds[0]] == "["
+                    and prev_raw[cached_bounds[1]] == "]"
+                    else _json_array_bounds(prev_raw)
+                    if isinstance(prev_raw, str)
+                    else None
+                )
+                ser_new = serializer(to_append).lstrip()
+                if bounds is not None and ser_new.startswith("["):
+                    # Splice only newly appended messages onto the verified
+                    # existing JSON array so large histories avoid full re-dump.
+                    new_raw = f"{prev_raw[: bounds[1]]},{ser_new[1:]}"
+                    candidate_end = len(new_raw) - 1
+                    if (
+                        bounds[0] < candidate_end
+                        and new_raw[bounds[0]] == "["
+                        and new_raw[candidate_end] == "]"
+                    ):
+                        new_bounds = (bounds[0], candidate_end)
+                        used_tail_splice = True
+                else:
+                    reparsed = deserializer(prev_raw)
+                    fallback_history = (
+                        list(reparsed) if isinstance(reparsed, list) else []
+                    )
+                    del reparsed
+                    fallback_history.extend(to_append)
+                    new_raw = serializer(fallback_history)
+                    del fallback_history
+            if (
+                can_use_cache
+                and new_raw is not None
+                and (zerocopy_mode or len(new_raw) > 1_048_576)
+                and (used_tail_splice or not had_existing)
+                and new_bounds is not None
+            ):
+                try:
+                    db_ref = weakref.ref(db)
+                except TypeError:
+                    db_ref = None
+                if db_ref is not None:
+                    next_count = existing_count + len(to_append)
+                    next_tail_start = max(
+                        0, next_count - _APPEND_SUMMARY_TAIL_BINDINGS
+                    )
+                    new_existing_bindings = {
+                        idx: meta
+                        for idx, meta in existing_bindings.items()
+                        if idx >= next_tail_start
+                    }
+                    new_existing_keys = {
+                        idx: keys
+                        for idx, keys in existing_keys.items()
+                        if idx >= next_tail_start
+                    }
+                    if use_compact_cold:
+                        for idx in range(next_tail_start, existing_count):
+                            resolved_tail = _resolve_existing(idx)
+                            if resolved_tail is not None:
+                                new_existing_bindings[idx] = resolved_tail[0]
+                                if resolved_tail[1]:
+                                    new_existing_keys[idx] = resolved_tail[1]
+                    new_existing_digests = {
+                        idx: dg
+                        for idx, dg in existing_digests.items()
+                        if idx >= next_tail_start
+                    }
+                    for app_pos, meta in to_append_meta.items():
+                        m_pos = existing_count + app_pos
+                        if m_pos >= next_tail_start:
+                            new_existing_bindings[m_pos] = meta
+                            a_keys = to_append_full[app_pos][0]
+                            if a_keys:
+                                new_existing_keys[m_pos] = a_keys
+                    new_user_indices = tuple(
+                        idx
+                        for idx in (*existing_user_indices, *appended_user_indices)
+                        if idx >= next_tail_start
+                    )
+                    new_user_fps = {
+                        idx: fp
+                        for idx, fp in existing_user_content_fps.items()
+                        if idx >= next_tail_start
+                    }
+                    for idx, fp in appended_user_fps.items():
+                        if idx >= next_tail_start:
+                            new_user_fps[idx] = fp
+                    next_summary = _AppendPhase1Summary(
+                        db_ref=db_ref,
+                        had_existing=True,
+                        existing_count=next_count,
+                        tail_start=next_tail_start,
+                        seen_user_sources=frozenset(seen_user_sources),
+                        seen_intents=frozenset(seen_intents),
+                        seen_segments=frozenset(seen_segments),
+                        existing_bindings=new_existing_bindings,
+                        existing_keys=new_existing_keys,
+                        existing_digests=new_existing_digests,
+                        existing_user_indices=new_user_indices,
+                        existing_user_content_fps=new_user_fps,
+                        intent_to_existing=dict(intent_to_target),
+                        seg_to_existing=dict(seg_to_target),
+                        array_bounds=new_bounds,
+                    )
+                    summary_update = _AppendSummaryUpdate(
+                        new_len=(
+                            (_zerocopy_prev_len + len(new_raw) - 1)
+                            if zerocopy_mode and _zerocopy_prev_len is not None
+                            else len(new_raw)
+                        ),
+                        new_digest=(
+                            "" if zerocopy_mode else _chunked_blake2b_str(new_raw)
+                        ),
+                        summary=next_summary,
+                    )
+        return changed, new_raw, summary_update
+
+    used_cache = cached_summary is not None
+    if cached_summary is not None:
+        if zerocopy_mode:
+            changed, new_raw, summary_update = _run(cached_summary)
+            return prev_digest, changed, new_raw, summary_update, True
+        try:
+            changed, new_raw, summary_update = _run(cached_summary)
+            return prev_digest, changed, new_raw, summary_update, True
+        except _SummaryCacheFallback:
+            used_cache = False
+    changed, new_raw, summary_update = _run(None)
+    return prev_digest, changed, new_raw, summary_update, used_cache
+
+
+def _prepare_append_phase1(
+    prev_raw: str | None,
+    messages: T.Sequence[object],
+    *,
+    use_digest_cas: bool,
+    serializer: Callable,
+    deserializer: Callable,
+    db: object | None = None,
+    cid: str = "",
+    _summary_out: list[tuple[_AppendSummaryUpdate | None, bool]] | None = None,
+) -> tuple[str | None, bool, str | None]:
+    """Pure phase-1 conversation append preparation safe to run off the event loop."""
+    prev_digest, changed, new_raw, summary_update, cache_hit = (
+        _prepare_append_phase1_with_summary(
+            prev_raw,
+            messages,
+            use_digest_cas=use_digest_cas,
+            serializer=serializer,
+            deserializer=deserializer,
+            db=db,
+            cid=cid,
+        )
+    )
+    if _summary_out is not None:
+        _summary_out.append((summary_update, cache_hit))
+    return prev_digest, changed, new_raw
 
 
 def _webchat_session_title_match(keyword: str):
@@ -377,7 +1630,6 @@ class SQLiteDatabase(BaseDatabase):
                     "ON history_summary_parts (domain, conversation_id, state, start, stop)"
                 )
             )
-            await conn.execute(text("PRAGMA optimize"))
             # 确保 personas 表有 folder_id、sort_order、skills 列（前向兼容）
             await self._ensure_persona_folder_columns(conn)
             await self._ensure_persona_skills_column(conn)
@@ -385,6 +1637,7 @@ class SQLiteDatabase(BaseDatabase):
             await self._ensure_platform_message_history_checkpoint_column(conn)
             await self._ensure_chatui_project_workspace_columns(conn)
             await self._ensure_conversation_indexes(conn)
+            await self._ensure_provider_stats_indexes(conn)
             columns = await conn.execute(
                 text("PRAGMA table_info(external_source_heads)")
             )
@@ -470,6 +1723,7 @@ class SQLiteDatabase(BaseDatabase):
                 )
             )
             await self._ensure_companion_authority_stamp(conn)
+            await conn.execute(text("PRAGMA optimize"))
             await conn.commit()
         self.inited = True
 
@@ -485,6 +1739,17 @@ class SQLiteDatabase(BaseDatabase):
         ``_companion_scope_stamp`` (plus ``'__all__'`` for unscoped callers),
         while any source revoke/update/delete or any authority/policy mutation
         atomically bumps the global ``_companion_authority_stamp`` counter.
+
+        Two narrower counters support verified-ref memo reuse (N2-B):
+        - ``_companion_native_authority_stamp`` bumps only on core
+          native/policy/persona mutations (12 triggers on ``preferences``,
+          ``source_heads``, ``source_revisions``, and ``personas``).
+        - ``_companion_replay_authority_stamp`` bumps on all authority changes
+          except ``companion_vector_jobs``, the exempt journal/life kinds on
+          clean ``INSERT`` (``allowed = 1`` for ``companion_heads``), clean
+          ``external_source_heads`` ``INSERT`` (``allowed = 1``), matching
+          ``external_source_revisions`` ``INSERT``, and the first grant
+          ``INSERT`` per ``(scope, namespace, source_id, persona_id)``.
         """
         await conn.execute(
             text(
@@ -496,6 +1761,32 @@ class SQLiteDatabase(BaseDatabase):
         await conn.execute(
             text(
                 "INSERT OR IGNORE INTO _companion_authority_stamp (id, version) "
+                "VALUES (1, 0)"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS _companion_native_authority_stamp ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "version INTEGER NOT NULL DEFAULT 0)"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT OR IGNORE INTO _companion_native_authority_stamp (id, version) "
+                "VALUES (1, 0)"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS _companion_replay_authority_stamp ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "version INTEGER NOT NULL DEFAULT 0)"
+            )
+        )
+        await conn.execute(
+            text(
+                "INSERT OR IGNORE INTO _companion_replay_authority_stamp (id, version) "
                 "VALUES (1, 0)"
             )
         )
@@ -525,6 +1816,16 @@ class SQLiteDatabase(BaseDatabase):
         bump_global = (
             "UPDATE _companion_authority_stamp SET version = version + 1 WHERE id = 1;"
         )
+        bump_native = (
+            "UPDATE _companion_native_authority_stamp "
+            "SET version = version + 1 WHERE id = 1;"
+        )
+        bump_replay = (
+            "UPDATE _companion_replay_authority_stamp "
+            "SET version = version + 1 WHERE id = 1;"
+        )
+        bump_core = f"{bump_global} {bump_native} {bump_replay}"
+        bump_global_replay = f"{bump_global} {bump_replay}"
         bump_scope = (
             "INSERT INTO _companion_scope_stamp (scope, version) "
             "VALUES (NEW.scope, 1) "
@@ -532,6 +1833,11 @@ class SQLiteDatabase(BaseDatabase):
             "UPDATE _companion_scope_stamp SET version = version + 1 "
             "WHERE scope = '__all__';"
         )
+        exempt_companion_kinds = (
+            "('reflection', 'consolidation_turn', 'life_entry', "
+            "'memory_reviewed', 'life_state')"
+        )
+        exempt_duplicate_grant_namespaces = "('qzone', 'qzone_feed', 'meme')"
         non_policy_pref_new = (
             "COALESCE(NEW.scope = 'global' AND NEW.scope_id = 'global' "
             "AND NEW.key IN ('companion_proactive_state', 'companion_life_weather'), 0)"
@@ -546,25 +1852,25 @@ class SQLiteDatabase(BaseDatabase):
                 "tr_cas_preferences_insert",
                 f"CREATE TRIGGER tr_cas_preferences_insert AFTER INSERT ON preferences "
                 f"WHEN {non_policy_pref_new} = 0 "
-                f"BEGIN {bump_global} END",
+                f"BEGIN {bump_core} END",
             ),
             (
                 "tr_cas_preferences_update",
                 f"CREATE TRIGGER tr_cas_preferences_update AFTER UPDATE ON preferences "
                 f"WHEN NOT ({non_policy_pref_old} = 1 AND {non_policy_pref_new} = 1) "
-                f"BEGIN {bump_global} END",
+                f"BEGIN {bump_core} END",
             ),
             (
                 "tr_cas_preferences_delete",
                 f"CREATE TRIGGER tr_cas_preferences_delete AFTER DELETE ON preferences "
                 f"WHEN {non_policy_pref_old} = 0 "
-                f"BEGIN {bump_global} END",
+                f"BEGIN {bump_core} END",
             ),
             (
                 "tr_cas_source_heads_insert",
                 f"CREATE TRIGGER tr_cas_source_heads_insert AFTER INSERT ON source_heads "
                 f"WHEN NEW.allowed IS NOT 1 OR NEW.conflicted IS NOT 0 "
-                f"BEGIN {bump_global} END",
+                f"BEGIN {bump_core} END",
             ),
             (
                 "tr_cas_source_heads_insert_scoped",
@@ -575,12 +1881,12 @@ class SQLiteDatabase(BaseDatabase):
             (
                 "tr_cas_source_heads_update",
                 f"CREATE TRIGGER tr_cas_source_heads_update AFTER UPDATE ON source_heads "
-                f"BEGIN {bump_global} END",
+                f"BEGIN {bump_core} END",
             ),
             (
                 "tr_cas_source_heads_delete",
                 f"CREATE TRIGGER tr_cas_source_heads_delete AFTER DELETE ON source_heads "
-                f"BEGIN {bump_global} END",
+                f"BEGIN {bump_core} END",
             ),
             (
                 "tr_cas_source_revisions_insert",
@@ -589,7 +1895,7 @@ class SQLiteDatabase(BaseDatabase):
                 "SELECT 1 FROM source_heads "
                 "WHERE scope = NEW.scope AND source_id = NEW.source_id "
                 "AND (allowed IS NOT 1 OR conflicted IS NOT 0 OR revision IS NOT NEW.revision)"
-                f") BEGIN {bump_global} END",
+                f") BEGIN {bump_core} END",
             ),
             (
                 "tr_cas_source_revisions_insert_scoped",
@@ -599,59 +1905,159 @@ class SQLiteDatabase(BaseDatabase):
             (
                 "tr_cas_source_revisions_update",
                 f"CREATE TRIGGER tr_cas_source_revisions_update AFTER UPDATE ON source_revisions "
-                f"BEGIN {bump_global} END",
+                f"BEGIN {bump_core} END",
             ),
             (
                 "tr_cas_source_revisions_delete",
                 f"CREATE TRIGGER tr_cas_source_revisions_delete AFTER DELETE ON source_revisions "
-                f"BEGIN {bump_global} END",
+                f"BEGIN {bump_core} END",
+            ),
+            (
+                "tr_cas_companion_heads_insert",
+                "CREATE TRIGGER tr_cas_companion_heads_insert AFTER INSERT ON companion_heads "
+                "WHEN NEW.kind IS NOT 'accepted_input' "
+                f"BEGIN {bump_global} "
+                "UPDATE _companion_replay_authority_stamp SET version = version + 1 "
+                f"WHERE id = 1 AND COALESCE(NEW.kind IN {exempt_companion_kinds} AND NEW.allowed IS 1, 0) = 0; END",
+            ),
+            (
+                "tr_cas_companion_heads_update",
+                "CREATE TRIGGER tr_cas_companion_heads_update AFTER UPDATE ON companion_heads "
+                "WHEN NOT (OLD.kind IS 'accepted_input' AND NEW.kind IS 'accepted_input') "
+                f"BEGIN {bump_global} "
+                "UPDATE _companion_replay_authority_stamp SET version = version + 1 "
+                "WHERE id = 1 AND NOT (OLD.kind IS 'life_state' AND NEW.kind IS 'life_state' "
+                "AND OLD.allowed IS 1 AND NEW.allowed IS 1); END",
+            ),
+            (
+                "tr_cas_companion_heads_delete",
+                "CREATE TRIGGER tr_cas_companion_heads_delete AFTER DELETE ON companion_heads "
+                "WHEN OLD.kind IS NOT 'accepted_input' "
+                f"BEGIN {bump_global_replay} END",
+            ),
+            (
+                "tr_cas_companion_revisions_insert",
+                "CREATE TRIGGER tr_cas_companion_revisions_insert AFTER INSERT ON companion_revisions "
+                "WHEN NEW.kind IS NOT 'accepted_input' "
+                f"BEGIN {bump_global} "
+                "UPDATE _companion_replay_authority_stamp SET version = version + 1 "
+                f"WHERE id = 1 AND COALESCE(NEW.kind IN {exempt_companion_kinds}, 0) = 0; END",
+            ),
+            (
+                "tr_cas_companion_revisions_update",
+                "CREATE TRIGGER tr_cas_companion_revisions_update AFTER UPDATE ON companion_revisions "
+                "WHEN NOT (OLD.kind IS 'accepted_input' AND NEW.kind IS 'accepted_input') "
+                f"BEGIN {bump_global_replay} END",
+            ),
+            (
+                "tr_cas_companion_revisions_delete",
+                "CREATE TRIGGER tr_cas_companion_revisions_delete AFTER DELETE ON companion_revisions "
+                "WHEN OLD.kind IS NOT 'accepted_input' "
+                f"BEGIN {bump_global_replay} END",
+            ),
+            (
+                "tr_cas_personas_insert",
+                f"CREATE TRIGGER tr_cas_personas_insert AFTER INSERT ON personas "
+                f"BEGIN {bump_core} END",
+            ),
+            (
+                "tr_cas_personas_update",
+                f"CREATE TRIGGER tr_cas_personas_update AFTER UPDATE ON personas "
+                f"BEGIN {bump_core} END",
+            ),
+            (
+                "tr_cas_personas_delete",
+                f"CREATE TRIGGER tr_cas_personas_delete AFTER DELETE ON personas "
+                f"BEGIN {bump_core} END",
+            ),
+            (
+                "tr_cas_external_source_heads_insert",
+                "CREATE TRIGGER tr_cas_external_source_heads_insert AFTER INSERT ON external_source_heads "
+                f"BEGIN {bump_global} "
+                "UPDATE _companion_replay_authority_stamp SET version = version + 1 "
+                "WHERE id = 1 AND NEW.allowed IS NOT 1; END",
+            ),
+            (
+                "tr_cas_external_source_heads_update",
+                f"CREATE TRIGGER tr_cas_external_source_heads_update AFTER UPDATE ON external_source_heads "
+                f"BEGIN {bump_global_replay} END",
+            ),
+            (
+                "tr_cas_external_source_heads_delete",
+                f"CREATE TRIGGER tr_cas_external_source_heads_delete AFTER DELETE ON external_source_heads "
+                f"BEGIN {bump_global_replay} END",
+            ),
+            (
+                "tr_cas_external_source_revisions_insert",
+                "CREATE TRIGGER tr_cas_external_source_revisions_insert AFTER INSERT ON external_source_revisions "
+                f"BEGIN {bump_global} "
+                "UPDATE _companion_replay_authority_stamp SET version = version + 1 "
+                "WHERE id = 1 AND EXISTS ("
+                "SELECT 1 FROM external_source_heads "
+                "WHERE scope IS NEW.scope AND namespace IS NEW.namespace AND source_id IS NEW.source_id "
+                "AND (allowed IS NOT 1 OR revision IS NOT NEW.revision)"
+                "); END",
+            ),
+            (
+                "tr_cas_external_source_revisions_update",
+                f"CREATE TRIGGER tr_cas_external_source_revisions_update AFTER UPDATE ON external_source_revisions "
+                f"BEGIN {bump_global_replay} END",
+            ),
+            (
+                "tr_cas_external_source_revisions_delete",
+                f"CREATE TRIGGER tr_cas_external_source_revisions_delete AFTER DELETE ON external_source_revisions "
+                f"BEGIN {bump_global_replay} END",
+            ),
+            (
+                "tr_cas_external_source_grants_insert",
+                "CREATE TRIGGER tr_cas_external_source_grants_insert AFTER INSERT ON external_source_grants "
+                f"BEGIN {bump_global} "
+                "UPDATE _companion_replay_authority_stamp SET version = version + 1 "
+                f"WHERE id = 1 AND COALESCE(NEW.namespace IN {exempt_duplicate_grant_namespaces}, 0) = 0 "
+                "AND EXISTS ("
+                "SELECT 1 FROM external_source_grants g "
+                "WHERE g.scope IS NEW.scope AND g.namespace IS NEW.namespace "
+                "AND g.source_id IS NEW.source_id AND g.persona_id IS NEW.persona_id "
+                "AND g.origin_id IS NOT NEW.origin_id"
+                "); END",
+            ),
+            (
+                "tr_cas_external_source_grants_update",
+                f"CREATE TRIGGER tr_cas_external_source_grants_update AFTER UPDATE ON external_source_grants "
+                f"BEGIN {bump_global_replay} END",
+            ),
+            (
+                "tr_cas_external_source_grants_delete",
+                f"CREATE TRIGGER tr_cas_external_source_grants_delete AFTER DELETE ON external_source_grants "
+                f"BEGIN {bump_global_replay} END",
             ),
         ]
-        for tbl in ("companion_heads", "companion_revisions"):
-            desired_triggers.extend(
-                [
-                    (
-                        f"tr_cas_{tbl}_insert",
-                        f"CREATE TRIGGER tr_cas_{tbl}_insert AFTER INSERT ON {tbl} "
-                        f"WHEN NEW.kind IS NOT 'accepted_input' "
-                        f"BEGIN {bump_global} END",
-                    ),
-                    (
-                        f"tr_cas_{tbl}_update",
-                        f"CREATE TRIGGER tr_cas_{tbl}_update AFTER UPDATE ON {tbl} "
-                        f"WHEN NOT (OLD.kind IS 'accepted_input' AND NEW.kind IS 'accepted_input') "
-                        f"BEGIN {bump_global} END",
-                    ),
-                    (
-                        f"tr_cas_{tbl}_delete",
-                        f"CREATE TRIGGER tr_cas_{tbl}_delete AFTER DELETE ON {tbl} "
-                        f"WHEN OLD.kind IS NOT 'accepted_input' "
-                        f"BEGIN {bump_global} END",
-                    ),
-                ]
-            )
-        global_authority_tables = (
-            "personas",
-            "external_source_heads",
-            "external_source_revisions",
+        replay_authority_tables = (
             "external_source_observations",
             "external_source_fetches",
-            "external_source_grants",
             "external_source_media",
-            "companion_vector_jobs",
             "history_summary_parts",
             "history_summary_chunks",
         )
-        for tbl in global_authority_tables:
+        for tbl in replay_authority_tables:
             for op in ("INSERT", "UPDATE", "DELETE"):
                 name = f"tr_cas_{tbl}_{op.lower()}"
                 desired_triggers.append(
                     (
                         name,
                         f"CREATE TRIGGER {name} AFTER {op} ON {tbl} "
-                        f"BEGIN {bump_global} END",
+                        f"BEGIN {bump_global_replay} END",
                     )
                 )
+        for op in ("INSERT", "UPDATE", "DELETE"):
+            name = f"tr_cas_companion_vector_jobs_{op.lower()}"
+            desired_triggers.append(
+                (
+                    name,
+                    f"CREATE TRIGGER {name} AFTER {op} ON companion_vector_jobs "
+                    f"BEGIN {bump_global} END",
+                )
+            )
         for name, create_sql in desired_triggers:
             if existing_triggers.get(name) != create_sql:
                 await conn.execute(text(f"DROP TRIGGER IF EXISTS {name}"))
@@ -675,6 +2081,20 @@ class SQLiteDatabase(BaseDatabase):
                 "CREATE INDEX IF NOT EXISTS "
                 "ix_conversations_platform_created_at_inner_id "
                 "ON conversations (platform_id, created_at DESC, inner_conversation_id DESC)"
+            )
+        )
+
+    async def _ensure_provider_stats_indexes(self, conn) -> None:
+        """Create composite time-range index used by dashboard provider stats queries.
+
+        Args:
+            conn: Active SQLAlchemy connection used during SQLite initialization.
+        """
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS "
+                "ix_provider_stats_agent_type_created_at "
+                "ON provider_stats (agent_type, created_at)"
             )
         )
 
@@ -1342,85 +2762,6 @@ class SQLiteDatabase(BaseDatabase):
         if not messages and token_usage is None:
             return True
 
-        def _extract_binding_parts(
-            item: object,
-        ) -> (
-            tuple[
-                str,
-                str,
-                bool,
-                frozenset[tuple[str, str]],
-                frozenset[tuple[str, ...]],
-                frozenset[tuple[str, str, str]],
-            ]
-            | None
-        ):
-            if not isinstance(item, dict):
-                return None
-            binding = item.get("_source_binding")
-            if not isinstance(binding, dict):
-                return None
-            scope = str(binding.get("scope") or "")
-            persona_id = str(binding.get("persona_id") or "")
-            complete = bool(binding.get("complete"))
-            own_keys: set[tuple[str, str]] = set()
-            own_native: list[tuple[str, ...]] = []
-            own_ext: list[tuple[str, str, str]] = []
-            refs = binding.get("source_refs")
-            if isinstance(refs, list):
-                for ref in refs:
-                    if isinstance(ref, (list, tuple)) and len(ref) >= 1 and ref[0]:
-                        if scope:
-                            own_keys.add((scope, str(ref[0])))
-                        own_native.append(tuple(str(part) for part in ref))
-                    elif isinstance(ref, dict) and ref.get("message_id"):
-                        if scope:
-                            own_keys.add((scope, str(ref["message_id"])))
-            ext_refs = binding.get("external_refs")
-            if isinstance(ext_refs, list):
-                for ref in ext_refs:
-                    if not isinstance(ref, dict):
-                        continue
-                    ref_scope = str(ref.get("scope") or scope)
-                    ns = str(ref.get("namespace") or "")
-                    sid = str(ref.get("source_id") or "")
-                    rev = str(ref.get("revision") or "")
-                    if ref_scope and sid:
-                        own_keys.add((ref_scope, f"ext:{ns}:{sid}:{rev}"))
-                    own_ext.append((ns, sid, rev))
-            return (
-                scope,
-                persona_id,
-                complete,
-                frozenset(own_keys),
-                frozenset(own_native),
-                frozenset(own_ext),
-            )
-
-        def _extract_intent_id(item: object) -> str:
-            if not isinstance(item, dict):
-                return ""
-            raw = item.get("_delivery_intent_id")
-            return str(raw).strip() if isinstance(raw, str) and raw.strip() else ""
-
-        def _extract_segment_id(item: object) -> str:
-            if not isinstance(item, dict):
-                return ""
-            raw = item.get("_turn_segment_id")
-            return str(raw).strip() if isinstance(raw, str) and raw.strip() else ""
-
-        def _user_content_fingerprint(item: object) -> str | None:
-            if not isinstance(item, dict):
-                return None
-            payload = json.dumps(
-                item.get("content"),
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                default=str,
-            )
-            return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
         if not self.inited:
             async with self.get_db():
                 pass
@@ -1512,622 +2853,236 @@ class SQLiteDatabase(BaseDatabase):
         )
         deadline = time.monotonic() + 2.0
         last_err: Exception | None = None
+        messages_snapshot: tuple[object, ...] | None = None
+        can_probe_zerocopy = (
+            bool(getattr(self, "_has_blake2b_udf", False))
+            and bool(getattr(self, "_sqlite_is_utf8", False))
+            and serializer is json.dumps
+            and deserializer is json.loads
+        )
         for attempt in range(5):
             # Phase 1: Prepare immutable payload OUTSIDE the write lock.
-            async with self.get_db() as read_session:
-                read_row = (
-                    await read_session.execute(
-                        select(
-                            col(ConversationV2.user_id),
-                            col(ConversationV2.persona_id),
-                            col(ConversationV2.token_usage),
-                            cast(ConversationV2.content, Text),
-                        ).where(col(ConversationV2.conversation_id) == cid)
-                    )
-                ).one_or_none()
-            if read_row is None:
-                return False
-            row_user_id, row_persona_id, row_token_usage, prev_raw = read_row
-            del read_row
-            if expected_user_id is not None and row_user_id != expected_user_id:
-                return False
-            if (
-                expected_persona_id is not None
-                and (row_persona_id or "") != expected_persona_id
-            ):
-                return False
-            prev_len = len(prev_raw) if isinstance(prev_raw, str) else None
-            use_digest_cas = (
-                bool(getattr(self, "_has_blake2b_udf", False))
-                and isinstance(prev_raw, str)
-                and len(prev_raw) > 1_048_576
-            )
-            use_blob_udf = use_digest_cas and bool(
-                getattr(self, "_sqlite_is_utf8", False)
-            )
-            prev_digest: str | None = (
-                _chunked_blake2b_str(prev_raw) if use_digest_cas else None
-            )
-            had_existing = False
-            existing_count = 0
-            seen_user_sources: set[tuple[str, str]] = set()
-            seen_intents: set[str] = set()
-            seen_segments: set[str] = set()
-            existing_bindings: dict[
-                int,
-                tuple[
-                    str,
-                    str,
-                    bool,
-                    frozenset[tuple[str, ...]],
-                    frozenset[tuple[str, str, str]],
-                    str,
-                ],
-            ] = {}
-            existing_keys: dict[int, frozenset[tuple[str, str]]] = {}
-            existing_digests: dict[int, str] = {}
-            existing_user_indices: list[int] = []
-            existing_user_items: dict[int, dict] = {}
-            existing_user_content_fps: dict[int, str | None] = {}
-            intent_to_existing: dict[str, int] = {}
-            seg_to_existing: dict[str, int] = {}
-            if isinstance(prev_raw, str) and prev_raw not in (
-                "",
-                "null",
-                "false",
-                "0",
-                '""',
-                "{}",
-            ):
-                for existing in _history_items(prev_raw, deserializer):
-                    e_idx = existing_count
-                    existing_count += 1
-                    had_existing = True
-                    parts = _extract_binding_parts(existing)
-                    if parts is not None:
-                        scope, persona_id, complete, own_keys, own_native, own_ext = (
-                            parts
+            zerocopy_tail_blob: bytes | None = None
+            zerocopy_keep_blob_len: int | None = None
+            zerocopy_prev_digest: str | None = None
+            zerocopy_prev_len: int | None = None
+            zerocopy_summary_update: _AppendSummaryUpdate | None = None
+            zerocopy_changed = False
+            zerocopy_row_token_usage = 0
+            used_zerocopy = False
+
+            if can_probe_zerocopy:
+                async with self.get_db() as meta_session:
+                    meta_row = (
+                        await meta_session.execute(
+                            text(
+                                "SELECT user_id, persona_id, token_usage, "
+                                "typeof(content), "
+                                "length(CAST(content AS TEXT)), "
+                                "length(CAST(content AS BLOB)), "
+                                "iris_blake2b(CAST(content AS BLOB)), "
+                                "instr(CAST(content AS BLOB), X'00'), "
+                                "substr(CAST(content AS BLOB), "
+                                "MAX(1, length(CAST(content AS BLOB)) - 63)) "
+                                "FROM conversations WHERE conversation_id = :cid"
+                            ),
+                            {"cid": cid},
                         )
-                        b_dict = existing["_source_binding"]
-                        base_idx = b_dict.get("base")
-                        row_keys = own_keys
-                        row_native = own_native
-                        row_ext = own_ext
-                        row_role = (
-                            str(existing.get("role") or "")
-                            if isinstance(existing, dict)
-                            else ""
-                        )
-                        if (
-                            type(base_idx) is int
-                            and 0 <= base_idx < e_idx
-                            and base_idx in existing_bindings
-                        ):
-                            anc = existing_bindings[base_idx]
-                            if anc[0] == scope and anc[1] == persona_id:
-                                anc_keys = existing_keys.get(base_idx, frozenset())
-                                row_keys = (
-                                    (anc_keys | own_keys) if own_keys else anc_keys
-                                )
-                                row_native = (
-                                    (anc[3] | own_native) if own_native else anc[3]
-                                )
-                                row_ext = (anc[4] | own_ext) if own_ext else anc[4]
-                        existing_bindings[e_idx] = (
-                            scope,
-                            persona_id,
-                            complete,
-                            row_native,
-                            row_ext,
-                            row_role,
-                        )
-                        if row_keys:
-                            existing_keys[e_idx] = row_keys
-                        if (
-                            isinstance(existing, dict)
-                            and existing.get("role") == "user"
-                        ):
-                            if row_keys:
-                                seen_user_sources.update(row_keys)
-                            existing_user_indices.append(e_idx)
-                            existing_user_items[e_idx] = existing
-                    intent = _extract_intent_id(existing)
-                    if intent:
-                        seen_intents.add(intent)
-                        intent_to_existing.setdefault(intent, e_idx)
-                    seg_id = _extract_segment_id(existing)
-                    if seg_id:
-                        seen_segments.add(seg_id)
-                        seg_to_existing.setdefault(seg_id, e_idx)
-
-            def _get_existing_digest(idx: int) -> str | None:
-                if idx not in existing_bindings:
-                    return None
-                cached = existing_digests.get(idx)
-                if cached is None:
-                    sc, pid, comp, fn, fe, role = existing_bindings[idx]
-                    cached = _binding_digest(sc, pid, comp, fn, fe, role=role)
-                    existing_digests[idx] = cached
-                return cached
-
-            def _get_existing_user_fp(idx: int) -> str | None:
-                if idx not in existing_user_content_fps:
-                    existing_user_content_fps[idx] = _user_content_fingerprint(
-                        existing_user_items.get(idx)
-                    )
-                return existing_user_content_fps[idx]
-
-            to_append: list[dict] = []
-            delta_target_idx: list[int] = []
-            delta_bindings: dict[
-                int,
-                tuple[
-                    str,
-                    str,
-                    bool,
-                    frozenset[tuple[str, ...]],
-                    frozenset[tuple[str, str, str]],
-                    str,
-                ],
-            ] = {}
-            delta_keys: dict[int, frozenset[tuple[str, str]]] = {}
-            delta_digests: dict[int, str] = {}
-            to_append_bindings: dict[int, tuple[str, str]] = {}
-            to_append_meta: dict[
-                int,
-                tuple[
-                    str,
-                    str,
-                    bool,
-                    frozenset[tuple[str, ...]],
-                    frozenset[tuple[str, str, str]],
-                    str,
-                ],
-            ] = {}
-            to_append_full: dict[
-                int,
-                tuple[
-                    frozenset[tuple[str, str]],
-                    frozenset[tuple[str, ...]],
-                    frozenset[tuple[str, str, str]],
-                ],
-            ] = {}
-            seg_to_target: dict[str, int] = dict(seg_to_existing)
-            intent_to_target: dict[str, int] = dict(intent_to_existing)
-            candidate_offsets: set[int] | None = None
-            dedup_offset_hints: set[int] = set()
-
-            for j, msg in enumerate(messages):
+                    ).one_or_none()
+                if meta_row is None:
+                    return False
+                (
+                    meta_user_id,
+                    meta_persona_id,
+                    meta_token_usage,
+                    meta_typeof,
+                    meta_text_len,
+                    meta_blob_len,
+                    meta_digest,
+                    meta_nul_pos,
+                    meta_tail64,
+                ) = meta_row
+                if expected_user_id is not None and meta_user_id != expected_user_id:
+                    return False
                 if (
-                    isinstance(msg, dict)
-                    and "_source_binding" in msg
-                    and msg["_source_binding"] is not None
-                    and not isinstance(msg["_source_binding"], dict)
+                    expected_persona_id is not None
+                    and (meta_persona_id or "") != expected_persona_id
                 ):
-                    raise ValueError("Invalid persisted history source binding")
-
-                parts = _extract_binding_parts(msg)
-                resolved_base_merged_idx: int | None = None
-                resolved_base_digest: str | None = None
-                b_dict = (
-                    msg.get("_source_binding")
-                    if parts is not None and isinstance(msg, dict)
-                    else None
-                )
-                if parts is not None and b_dict is not None:
-                    scope, persona_id, complete, own_keys, own_native, own_ext = parts
-                    has_base = "base" in b_dict
-                    has_digest = "base_digest" in b_dict
-                    anc_keys: frozenset[tuple[str, str]] = frozenset()
-                    anc_native: frozenset[tuple[str, ...]] = frozenset()
-                    anc_ext: frozenset[tuple[str, str, str]] = frozenset()
-                    if has_digest:
-                        base_digest = b_dict.get("base_digest")
-                        b = b_dict.get("base")
-                        if (
-                            not has_base
-                            or type(b) is not int
-                            or b < 0
-                            or not isinstance(base_digest, str)
-                            or not base_digest
-                        ):
-                            raise ValueError("Invalid prior history source binding")
-                        # 1. Index-first check against existing archive rows.
-                        if 0 <= b < existing_count and b in existing_bindings:
-                            e_sc, e_pid, _, _, _, _ = existing_bindings[b]
-                            if (
-                                e_sc == scope
-                                and e_pid == persona_id
-                                and _get_existing_digest(b) == base_digest
-                            ):
-                                resolved_base_merged_idx = b
-                                anc_keys = existing_keys.get(b, frozenset())
-                                anc_native = existing_bindings[b][3]
-                                anc_ext = existing_bindings[b][4]
-                        # 2. Intra-delta offset resolution under consistent slice offset.
-                        if resolved_base_merged_idx is None:
-                            matching_k: list[int] = []
-                            for k in range(j):
-                                if k not in delta_bindings:
-                                    continue
-                                d_sc, d_pid, d_comp, d_fn, d_fe, d_role = (
-                                    delta_bindings[k]
-                                )
-                                if d_sc != scope or d_pid != persona_id:
-                                    continue
-                                k_digest = delta_digests.get(k)
-                                if k_digest is None:
-                                    k_digest = _binding_digest(
-                                        d_sc,
-                                        d_pid,
-                                        d_comp,
-                                        d_fn,
-                                        d_fe,
-                                        role=d_role,
-                                    )
-                                    delta_digests[k] = k_digest
-                                if k_digest == base_digest and b - k >= 0:
-                                    matching_k.append(k)
-                            if matching_k:
-                                offsets_here = {b - k for k in matching_k}
-                                if candidate_offsets is not None:
-                                    offsets_here = offsets_here & candidate_offsets
-                                if offsets_here:
-                                    hinted = offsets_here & dedup_offset_hints
-                                    if hinted:
-                                        offsets_here = hinted
-                                    candidate_offsets = offsets_here
-                                    if (
-                                        existing_count == 0
-                                        and 0 in offsets_here
-                                        and b in matching_k
-                                    ):
-                                        chosen_k = b
-                                    else:
-                                        chosen_k = b - max(offsets_here)
-                                    resolved_base_merged_idx = delta_target_idx[
-                                        chosen_k
-                                    ]
-                                    anc_keys = delta_keys.get(chosen_k, frozenset())
-                                    anc_native = delta_bindings[chosen_k][3]
-                                    anc_ext = delta_bindings[chosen_k][4]
-                        # 3. Unique existing fallback only when b >= existing_count.
-                        if resolved_base_merged_idx is None and b >= existing_count:
-                            existing_matches = [
-                                e_idx
-                                for e_idx in existing_bindings
-                                if existing_bindings[e_idx][0] == scope
-                                and existing_bindings[e_idx][1] == persona_id
-                                and _get_existing_digest(e_idx) == base_digest
-                            ]
-                            if len(existing_matches) == 1:
-                                e_match = existing_matches[0]
-                                resolved_base_merged_idx = e_match
-                                anc_keys = existing_keys.get(e_match, frozenset())
-                                anc_native = existing_bindings[e_match][3]
-                                anc_ext = existing_bindings[e_match][4]
-                        # 4. Fail-closed rejection when unresolvable or stale.
-                        if resolved_base_merged_idx is None:
-                            raise ValueError("Invalid prior history source binding")
-                    elif has_base:
-                        b = b_dict.get("base")
-                        current_merged_len = existing_count + len(to_append)
-                        if type(b) is not int or b < 0:
-                            raise ValueError("Invalid prior history source binding")
-
-                        candidates: dict[
-                            tuple[int, str],
-                            tuple[
-                                int,
-                                frozenset[tuple[str, str]],
-                                frozenset[tuple[str, ...]],
-                                frozenset[tuple[str, str, str]],
-                                str,
-                            ],
-                        ] = {}
-                        if len(to_append) < j:
-                            offsets_to_try = list(
-                                dict.fromkeys([*sorted(dedup_offset_hints), 0])
-                            )
-                            delta_k_list = [
-                                b - off
-                                for off in offsets_to_try
-                                if 0 <= b - off < j and (b - off) in delta_bindings
-                            ]
-                        elif 0 <= b < j and b in delta_bindings:
-                            delta_k_list = [b]
-                        else:
-                            delta_k_list = []
-
-                        for k in delta_k_list:
-                            d_sc, d_pid, d_comp, d_fn, d_fe, d_role = delta_bindings[k]
-                            if d_sc != scope or d_pid != persona_id:
-                                continue
-                            t_idx = delta_target_idx[k]
-                            k_digest = _binding_digest(
-                                d_sc,
-                                d_pid,
-                                d_comp,
-                                d_fn,
-                                d_fe,
-                                role=d_role,
-                            )
-                            candidates.setdefault(
-                                (t_idx, k_digest),
-                                (
-                                    t_idx,
-                                    delta_keys.get(k, frozenset()),
-                                    d_fn,
-                                    d_fe,
-                                    k_digest,
-                                ),
-                            )
-                            if t_idx < existing_count and t_idx in existing_bindings:
-                                e_digest = _get_existing_digest(t_idx)
-                                if e_digest is not None and e_digest != k_digest:
-                                    e_sc, e_pid = (
-                                        existing_bindings[t_idx][0],
-                                        existing_bindings[t_idx][1],
-                                    )
-                                    candidates.setdefault(
-                                        (t_idx, e_digest),
-                                        (
-                                            t_idx,
-                                            existing_keys.get(t_idx, frozenset())
-                                            if e_sc == scope and e_pid == persona_id
-                                            else frozenset(),
-                                            existing_bindings[t_idx][3]
-                                            if e_sc == scope and e_pid == persona_id
-                                            else frozenset(),
-                                            existing_bindings[t_idx][4]
-                                            if e_sc == scope and e_pid == persona_id
-                                            else frozenset(),
-                                            e_digest,
-                                        ),
-                                    )
-
-                        abs_cand = None
-                        if b < current_merged_len:
-                            if b < existing_count:
-                                if b in existing_bindings:
-                                    t_sc, t_pid = (
-                                        existing_bindings[b][0],
-                                        existing_bindings[b][1],
-                                    )
-                                    abs_digest = _get_existing_digest(b)
-                                    if (
-                                        t_sc == scope
-                                        and t_pid == persona_id
-                                        and abs_digest is not None
-                                    ):
-                                        abs_cand = (
-                                            b,
-                                            existing_keys.get(b, frozenset()),
-                                            existing_bindings[b][3],
-                                            existing_bindings[b][4],
-                                            abs_digest,
-                                        )
-                            else:
-                                app_pos = b - existing_count
-                                if app_pos in to_append_bindings:
-                                    t_sc, t_pid = to_append_bindings[app_pos]
-                                    if t_sc == scope and t_pid == persona_id:
-                                        a_keys, a_native, a_ext = to_append_full[
-                                            app_pos
-                                        ]
-                                        a_sc, a_pid, a_comp, a_fn, a_fe, a_role = (
-                                            to_append_meta[app_pos]
-                                        )
-                                        abs_cand = (
-                                            b,
-                                            a_keys,
-                                            a_native,
-                                            a_ext,
-                                            _binding_digest(
-                                                a_sc,
-                                                a_pid,
-                                                a_comp,
-                                                a_fn,
-                                                a_fe,
-                                                role=a_role,
-                                            ),
-                                        )
-
-                        if abs_cand is not None:
-                            candidates.setdefault((abs_cand[0], abs_cand[4]), abs_cand)
-
-                        # Fail closed when a base index without base_digest can legally
-                        # refer to multiple distinct targets or conflicting binding digests.
-                        if len(candidates) > 1:
-                            raise ValueError(
-                                "Ambiguous prior history source binding without base_digest"
-                            )
-                        if not candidates:
-                            raise ValueError("Invalid prior history source binding")
-                        chosen = next(iter(candidates.values()))
-                        (
-                            resolved_base_merged_idx,
-                            anc_keys,
-                            anc_native,
-                            anc_ext,
-                            resolved_base_digest,
-                        ) = chosen
-
-                    row_keys = (anc_keys | own_keys) if own_keys else anc_keys
-                    row_native = (anc_native | own_native) if own_native else anc_native
-                    row_ext = (anc_ext | own_ext) if own_ext else anc_ext
-                    row_role = (
-                        str(msg.get("role") or "") if isinstance(msg, dict) else ""
-                    )
-                    delta_bindings[j] = (
-                        scope,
-                        persona_id,
-                        complete,
-                        row_native,
-                        row_ext,
-                        row_role,
-                    )
-                    if row_keys:
-                        delta_keys[j] = row_keys
-
-                msg_seg = _extract_segment_id(msg)
-                if msg_seg and msg_seg in seen_segments:
-                    target_idx = seg_to_target[msg_seg]
-                    delta_target_idx.append(target_idx)
-                    if 0 <= target_idx - j and target_idx < existing_count:
-                        dedup_offset_hints.add(target_idx - j)
-                    continue
-                msg_intent = _extract_intent_id(msg)
-                if msg_intent and msg_intent in seen_intents:
-                    target_idx = intent_to_target[msg_intent]
-                    delta_target_idx.append(target_idx)
-                    if 0 <= target_idx - j and target_idx < existing_count:
-                        dedup_offset_hints.add(target_idx - j)
-                    continue
-                # Only deduplicate user messages by _source_binding when no explicit
-                # turn-segment or delivery-intent key is present. Never apply subset
-                # matching to assistant/tool turns whose _source_binding lists the
-                # triggering user message and prior context source refs.
-                is_user_msg = isinstance(msg, dict) and msg.get("role") == "user"
-                msg_sources = (
-                    delta_keys.get(j, frozenset()) if is_user_msg else frozenset()
-                )
+                    return False
                 if (
-                    is_user_msg
-                    and not msg_seg
-                    and not msg_intent
-                    and msg_sources
-                    and msg_sources.issubset(seen_user_sources)
+                    meta_typeof == "text"
+                    and isinstance(meta_blob_len, int)
+                    and meta_blob_len > 1_048_576
+                    and isinstance(meta_text_len, int)
+                    and isinstance(meta_digest, str)
+                    and meta_nul_pos == 0
+                    and isinstance(meta_tail64, (bytes, bytearray))
                 ):
-                    cur_content_fp = _user_content_fingerprint(msg)
-                    matched_idx: int | None = None
-                    if cur_content_fp is not None and j in delta_bindings:
-                        d_sc, d_pid, d_comp, d_fn, d_fe, d_role = delta_bindings[j]
-                        j_digest = delta_digests.get(j)
-                        if j_digest is None:
-                            j_digest = _binding_digest(
-                                d_sc,
-                                d_pid,
-                                d_comp,
-                                d_fn,
-                                d_fe,
-                                role=d_role,
-                            )
-                            delta_digests[j] = j_digest
-                        for e_idx in reversed(existing_user_indices):
-                            if (
-                                e_idx in existing_bindings
-                                and existing_bindings[e_idx][0] == d_sc
-                                and existing_bindings[e_idx][1] == d_pid
-                                and _get_existing_digest(e_idx) == j_digest
-                                and _get_existing_user_fp(e_idx) == cur_content_fp
-                            ):
-                                matched_idx = e_idx
-                                break
-                    if cur_content_fp is not None and matched_idx is None:
-                        for e_idx in reversed(existing_user_indices):
-                            if (
-                                msg_sources.issubset(
-                                    existing_keys.get(e_idx, frozenset())
-                                )
-                                and _get_existing_user_fp(e_idx) == cur_content_fp
-                            ):
-                                matched_idx = e_idx
-                                break
-                    if cur_content_fp is not None and matched_idx is None:
-                        for prev_k in range(j - 1, -1, -1):
-                            prev_msg = messages[prev_k]
-                            if (
-                                isinstance(prev_msg, dict)
-                                and prev_msg.get("role") == "user"
-                                and msg_sources.issubset(
-                                    delta_keys.get(prev_k, frozenset())
-                                )
-                                and _user_content_fingerprint(prev_msg)
-                                == cur_content_fp
-                            ):
-                                matched_idx = delta_target_idx[prev_k]
-                                break
-                    if matched_idx is not None:
-                        if 0 <= matched_idx - j and matched_idx < existing_count:
-                            dedup_offset_hints.add(matched_idx - j)
-                        delta_target_idx.append(matched_idx)
-                        continue
+                    cached_zc = _lookup_append_summary(
+                        self, cid, meta_text_len, meta_digest
+                    )
+                    if (
+                        cached_zc is not None
+                        and cached_zc.had_existing
+                        and cached_zc.existing_count > 0
+                        and cached_zc.array_bounds is not None
+                    ):
+                        tail_bytes = bytes(meta_tail64)
+                        pos = len(tail_bytes) - 1
+                        while pos >= 0 and tail_bytes[pos] in b" \t\r\n":
+                            pos -= 1
+                        if pos >= 0 and tail_bytes[pos] == 0x5D:  # ']'
+                            trailing_ws = len(tail_bytes) - 1 - pos
+                            expected_end = meta_text_len - 1 - trailing_ws
+                            if cached_zc.array_bounds[1] == expected_end:
+                                phase1_start_ns = time.perf_counter_ns()
+                                try:
+                                    if messages_snapshot is None:
+                                        messages_snapshot = tuple(
+                                            copy.deepcopy(m) for m in messages
+                                        )
+                                    (
+                                        zerocopy_prev_digest,
+                                        zerocopy_changed,
+                                        zc_tail_str,
+                                        zerocopy_summary_update,
+                                        _zc_hit,
+                                    ) = _prepare_append_phase1_with_summary(
+                                        None,
+                                        messages_snapshot,
+                                        use_digest_cas=True,
+                                        serializer=serializer,
+                                        deserializer=deserializer,
+                                        db=self,
+                                        cid=cid,
+                                        _zerocopy_summary=cached_zc,
+                                        _zerocopy_prev_len=meta_text_len,
+                                        _zerocopy_prev_digest=meta_digest,
+                                        _zerocopy_bounds=cached_zc.array_bounds,
+                                    )
+                                    if zerocopy_changed and zc_tail_str is not None:
+                                        zc_tail_bytes = zc_tail_str.encode("utf-8")
+                                        if b"\x00" not in zc_tail_bytes:
+                                            zerocopy_tail_blob = zc_tail_bytes
+                                            zerocopy_keep_blob_len = (
+                                                meta_blob_len
+                                                - len(tail_bytes)
+                                                + pos
+                                            )
+                                            zerocopy_prev_len = meta_text_len
+                                            zerocopy_row_token_usage = int(
+                                                meta_token_usage or 0
+                                            )
+                                            used_zerocopy = True
+                                    elif not zerocopy_changed:
+                                        zerocopy_prev_len = meta_text_len
+                                        zerocopy_row_token_usage = int(
+                                            meta_token_usage or 0
+                                        )
+                                        used_zerocopy = True
+                                except _SummaryCacheFallback:
+                                    used_zerocopy = False
+                                if used_zerocopy:
+                                    phase1_ms = (
+                                        time.perf_counter_ns() - phase1_start_ns
+                                    ) / 1_000_000.0
+                                    _p1_timing = get_turn_timing()
+                                    if _p1_timing is not None and _p1_timing.enabled:
+                                        _p1_timing.record_counter(
+                                            "history_append_phase1_ms",
+                                            int(round(phase1_ms)),
+                                        )
+                                        _p1_timing.record_counter(
+                                            "history_append_phase1_cache_hit", 1
+                                        )
 
-                need_base_update = (
-                    b_dict is not None
-                    and resolved_base_merged_idx is not None
-                    and resolved_base_merged_idx != b_dict.get("base")
-                )
-                need_digest_backfill = (
-                    b_dict is not None
-                    and "base_digest" not in b_dict
-                    and resolved_base_digest is not None
-                )
-                if need_base_update or need_digest_backfill:
-                    new_binding = dict(b_dict)
-                    if resolved_base_merged_idx is not None:
-                        new_binding["base"] = resolved_base_merged_idx
-                    if need_digest_backfill:
-                        new_binding["base_digest"] = resolved_base_digest
-                    msg_out = dict(msg)
-                    msg_out["_source_binding"] = new_binding
-                else:
-                    msg_out = msg
-
-                app_pos = len(to_append)
-                merged_pos = existing_count + app_pos
-                to_append.append(msg_out)
-                delta_target_idx.append(merged_pos)
-                if j in delta_bindings:
-                    to_append_bindings[app_pos] = (
-                        delta_bindings[j][0],
-                        delta_bindings[j][1],
-                    )
-                    to_append_meta[app_pos] = delta_bindings[j]
-                    to_append_full[app_pos] = (
-                        delta_keys.get(j, frozenset()),
-                        delta_bindings[j][3],
-                        delta_bindings[j][4],
-                    )
-                if is_user_msg:
-                    seen_user_sources.update(msg_sources)
-                if msg_intent:
-                    seen_intents.add(msg_intent)
-                    intent_to_target[msg_intent] = merged_pos
-                if msg_seg:
-                    seen_segments.add(msg_seg)
-                    seg_to_target[msg_seg] = merged_pos
-            changed = bool(to_append)
-            new_raw: str | None = None
-            if changed:
-                if not had_existing:
-                    new_raw = serializer(to_append)
-                else:
-                    bounds = (
-                        _json_array_bounds(prev_raw)
-                        if isinstance(prev_raw, str)
-                        else None
-                    )
-                    ser_new = serializer(to_append).lstrip()
-                    if bounds is not None and ser_new.startswith("["):
-                        # Splice only the newly appended messages onto the verified
-                        # existing JSON array so large histories avoid full re-dump.
-                        new_raw = f"{prev_raw[: bounds[1]]},{ser_new[1:]}"
-                    else:
-                        # Fallback for unusual non-standard serializer/array forms.
-                        reparsed = deserializer(prev_raw)
-                        fallback_history = (
-                            list(reparsed) if isinstance(reparsed, list) else []
-                        )
-                        del reparsed
-                        fallback_history.extend(to_append)
-                        new_raw = serializer(fallback_history)
-                        del fallback_history
-            if use_digest_cas:
-                # Drop the large raw snapshot before entering Phase 2.
-                del prev_raw
+            if used_zerocopy:
                 prev_raw = None
+                prev_len = zerocopy_prev_len
+                prev_digest = zerocopy_prev_digest
+                use_digest_cas = True
+                use_blob_udf = True
+                changed = zerocopy_changed
+                new_raw = None
+                summary_update = zerocopy_summary_update
+                row_token_usage = zerocopy_row_token_usage
+            else:
+                async with self.get_db() as read_session:
+                    read_row = (
+                        await read_session.execute(
+                            select(
+                                col(ConversationV2.user_id),
+                                col(ConversationV2.persona_id),
+                                col(ConversationV2.token_usage),
+                                cast(ConversationV2.content, Text),
+                            ).where(col(ConversationV2.conversation_id) == cid)
+                        )
+                    ).one_or_none()
+                if read_row is None:
+                    return False
+                row_user_id, row_persona_id, row_token_usage, prev_raw = read_row
+                del read_row
+                if expected_user_id is not None and row_user_id != expected_user_id:
+                    return False
+                if (
+                    expected_persona_id is not None
+                    and (row_persona_id or "") != expected_persona_id
+                ):
+                    return False
+                prev_len = len(prev_raw) if isinstance(prev_raw, str) else None
+                use_digest_cas = (
+                    bool(getattr(self, "_has_blake2b_udf", False))
+                    and isinstance(prev_raw, str)
+                    and len(prev_raw) > 1_048_576
+                )
+                use_blob_udf = use_digest_cas and bool(
+                    getattr(self, "_sqlite_is_utf8", False)
+                )
+                phase1_start_ns = time.perf_counter_ns()
+                summary_out: list[tuple[_AppendSummaryUpdate | None, bool]] = []
+                if isinstance(prev_raw, str) and len(prev_raw) >= 65536:
+                    if messages_snapshot is None:
+                        messages_snapshot = tuple(copy.deepcopy(m) for m in messages)
+                    prev_digest, changed, new_raw = await asyncio.to_thread(
+                        _prepare_append_phase1,
+                        prev_raw,
+                        messages_snapshot,
+                        use_digest_cas=use_digest_cas,
+                        serializer=serializer,
+                        deserializer=deserializer,
+                        db=self,
+                        cid=cid,
+                        _summary_out=summary_out,
+                    )
+                else:
+                    prev_digest, changed, new_raw = _prepare_append_phase1(
+                        prev_raw,
+                        messages,
+                        use_digest_cas=use_digest_cas,
+                        serializer=serializer,
+                        deserializer=deserializer,
+                        db=self,
+                        cid=cid,
+                        _summary_out=summary_out,
+                    )
+                summary_update, phase1_cache_hit = (
+                    summary_out[0] if summary_out else (None, False)
+                )
+                phase1_ms = (time.perf_counter_ns() - phase1_start_ns) / 1_000_000.0
+                _p1_timing = get_turn_timing()
+                if _p1_timing is not None and _p1_timing.enabled:
+                    _p1_timing.record_counter(
+                        "history_append_phase1_ms", int(round(phase1_ms))
+                    )
+                    if use_digest_cas:
+                        _p1_timing.record_counter(
+                            "history_append_phase1_cache_hit",
+                            1 if phase1_cache_hit else 0,
+                        )
+                if use_digest_cas:
+                    # Drop the large raw snapshot before entering Phase 2.
+                    del prev_raw
+                    prev_raw = None
             if use_digest_cas:
                 digest_expr = (
                     "iris_blake2b(CAST(content AS BLOB))"
@@ -2239,7 +3194,6 @@ class SQLiteDatabase(BaseDatabase):
                                 )
                                 params: dict[str, object] = {
                                     "cid": cid,
-                                    "content": new_raw,
                                     "updated_at": updated_at_utc,
                                     **cas_param,
                                 }
@@ -2254,22 +3208,69 @@ class SQLiteDatabase(BaseDatabase):
                                         ":req_usage)"
                                     )
                                     params["req_usage"] = token_usage
-                                res = await session.execute(
-                                    text(
-                                        "UPDATE conversations "
-                                        "SET content = :content, updated_at = :updated_at"
-                                        + usage_clause
-                                        + " WHERE conversation_id = :cid"
-                                        + f" AND {cas_sql}"
-                                    ),
-                                    params,
-                                )
-                                if (res.rowcount or 0) != 1:
-                                    await session.rollback()
-                                    cas_conflict = True
+                                if used_zerocopy and zerocopy_tail_blob is not None:
+                                    params["keep_blob_len"] = zerocopy_keep_blob_len
+                                    params["tail_blob"] = zerocopy_tail_blob
+                                    zc_res = (
+                                        await session.execute(
+                                            text(
+                                                "UPDATE conversations "
+                                                "SET content = CAST("
+                                                "substr(CAST(content AS BLOB), 1, :keep_blob_len) "
+                                                "|| :tail_blob AS TEXT), "
+                                                "updated_at = :updated_at"
+                                                + usage_clause
+                                                + " WHERE conversation_id = :cid"
+                                                + f" AND {cas_sql}"
+                                                + " RETURNING length(CAST(content AS TEXT)), "
+                                                "iris_blake2b(CAST(content AS BLOB))"
+                                            ),
+                                            params,
+                                        )
+                                    ).one_or_none()
+                                    if zc_res is None:
+                                        await session.rollback()
+                                        cas_conflict = True
+                                    else:
+                                        post_len, post_digest = zc_res
+                                        await session.commit()
+                                        if (
+                                            summary_update is not None
+                                            and isinstance(post_len, int)
+                                            and isinstance(post_digest, str)
+                                        ):
+                                            _store_append_summary(
+                                                self,
+                                                cid,
+                                                _AppendSummaryUpdate(
+                                                    new_len=post_len,
+                                                    new_digest=post_digest,
+                                                    summary=summary_update.summary,
+                                                ),
+                                            )
+                                        return True
                                 else:
-                                    await session.commit()
-                                    return True
+                                    params["content"] = new_raw
+                                    res = await session.execute(
+                                        text(
+                                            "UPDATE conversations "
+                                            "SET content = :content, updated_at = :updated_at"
+                                            + usage_clause
+                                            + " WHERE conversation_id = :cid"
+                                            + f" AND {cas_sql}"
+                                        ),
+                                        params,
+                                    )
+                                    if (res.rowcount or 0) != 1:
+                                        await session.rollback()
+                                        cas_conflict = True
+                                    else:
+                                        await session.commit()
+                                        if summary_update is not None:
+                                            _store_append_summary(
+                                                self, cid, summary_update
+                                            )
+                                        return True
                         except BaseException:
                             await session.rollback()
                             raise

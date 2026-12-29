@@ -299,6 +299,7 @@
             :staged-files="stagedNonImageFiles"
             :disabled="sending"
             :is-recording="isRecording"
+            :is-recording-requesting="isRecordingRequesting"
             :is-running="
               Boolean(currSessionId && isSessionRunning(currSessionId))
             "
@@ -321,6 +322,7 @@
             @cancel-active-upload="cancelActiveUpload"
             @start-recording="startRecording"
             @stop-recording="stopRecording"
+            @cancel-recording="cancelRecording"
             @paste-image="handlePaste"
             @file-select="handleFilesSelected"
             @clear-reply="replyTarget = null"
@@ -392,8 +394,13 @@
               @retry="retryCurrentSessionLoad"
             />
             <ChatMessageList
+              ref="messageListRef"
               v-model:edit-draft="messageEditDraft"
               :messages="activeMessages"
+              :session-key="currSessionId"
+              :scroll-container="messagesContainer"
+              :pinned-to-bottom="shouldStickToBottom && !autoScrollPaused"
+              :suspend-anchor-compensation="suppressAutoScroll"
               :is-dark="isDark"
               :is-streaming="
                 Boolean(currSessionId && isSessionRunning(currSessionId))
@@ -416,6 +423,7 @@
               @open-reasoning="openReasoningPanel"
               @open-refs="openRefsSidebar"
               @button-click="handleButtonClick"
+              @scroll-to-message="scrollToMessage"
             />
           </div>
         </section>
@@ -431,6 +439,62 @@
             <span class="blur-layer blur-layer--3" />
             <span class="blur-layer blur-layer--4" />
             <span class="blur-layer__tint" />
+          </div>
+          <div
+            v-if="returnReadingAnchor"
+            class="return-reading-pill"
+            role="status"
+            aria-live="polite"
+          >
+            <button
+              type="button"
+              class="return-reading-pill__action"
+              @click="returnToReadingPosition"
+            >
+              <v-icon size="15" aria-hidden="true">mdi-arrow-u-left-top</v-icon>
+              <span>{{ tm("history.returnToReadingPosition") }}</span>
+            </button>
+            <button
+              type="button"
+              class="return-reading-pill__dismiss"
+              :aria-label="tm('history.dismissReturnPosition')"
+              :title="tm('history.dismissReturnPosition')"
+              @click="returnReadingAnchor = null"
+            >
+              <v-icon size="14" aria-hidden="true">mdi-close</v-icon>
+            </button>
+          </div>
+          <div
+            v-if="activeStreamLifecycle.phase !== 'idle'"
+            class="stream-lifecycle-pill"
+            :class="`is-${activeStreamLifecycle.phase}`"
+            role="status"
+            aria-live="polite"
+          >
+            <span
+              class="stream-lifecycle-pill__dot"
+              aria-hidden="true"
+            />
+            <span class="stream-lifecycle-pill__label">
+              {{ streamLifecycleLabel }}
+            </span>
+            <button
+              v-if="activeStreamLifecycle.phase === 'failed'"
+              type="button"
+              class="stream-lifecycle-pill__retry"
+              @click="retryFailedStream"
+            >
+              {{ tm("actions.retry") }}
+            </button>
+            <button
+              v-if="activeStreamLifecycle.phase === 'failed'"
+              type="button"
+              class="stream-lifecycle-pill__dismiss"
+              :aria-label="tm('commandSuggestion.close')"
+              @click="dismissStreamError"
+            >
+              <v-icon size="14" aria-hidden="true">mdi-close</v-icon>
+            </button>
           </div>
           <button
             v-if="isAwayFromBottom && !shouldStickToBottom"
@@ -462,6 +526,7 @@
             :staged-files="stagedNonImageFiles"
             :disabled="sending"
             :is-recording="isRecording"
+            :is-recording-requesting="isRecordingRequesting"
             :is-running="
               Boolean(currSessionId && isSessionRunning(currSessionId))
             "
@@ -486,6 +551,7 @@
             @cancel-active-upload="cancelActiveUpload"
             @start-recording="startRecording"
             @stop-recording="stopRecording"
+            @cancel-recording="cancelRecording"
             @paste-image="handlePaste"
             @file-select="handleFilesSelected"
             @clear-reply="replyTarget = null"
@@ -586,6 +652,7 @@
 <script setup lang="ts">
 import {
   computed,
+  defineAsyncComponent,
   markRaw,
   nextTick,
   onBeforeUnmount,
@@ -624,7 +691,11 @@ import ChatCompanionDrawer from "@/components/chat/ChatCompanionDrawer.vue";
 import ThreadPanel from "@/components/chat/ThreadPanel.vue";
 import WorkspaceFilesPanel from "@/components/chat/WorkspaceFilesPanel.vue";
 import RefsSidebar from "@/components/chat/message_list_comps/RefsSidebar.vue";
-import { useSessions, type Session } from "@/composables/useSessions";
+import {
+  useSessions,
+  type Session,
+  type SessionDeleteResult,
+} from "@/composables/useSessions";
 import {
   messageBlocks as buildMessageBlocks,
   useMessages,
@@ -633,7 +704,7 @@ import {
   type MessagePart,
   type TransportMode,
 } from "@/composables/useMessages";
-import { useMediaHandling } from "@/composables/useMediaHandling";
+import { useMediaHandling, type StagedFileInfo } from "@/composables/useMediaHandling";
 import { useRecording } from "@/composables/useRecording";
 import { useProjects } from "@/composables/useProjects";
 import { useDragUpload } from "@/composables/useDragUpload";
@@ -644,7 +715,9 @@ import { useHeaderContextStore } from "@/stores/headerContext";
 import { useShellBusStore } from "@/stores/shellBus";
 import { useMobileDrawerStore } from "@/stores/mobileDrawer";
 import { useCustomizerStore } from "@/stores/customizer";
-import ProviderChatCompletionPanel from "@/components/provider/ProviderChatCompletionPanel.vue";
+const ProviderChatCompletionPanel = defineAsyncComponent(
+  () => import("@/components/provider/ProviderChatCompletionPanel.vue"),
+);
 import { useI18n, useModuleI18n } from "@/i18n/composables";
 import { askForConfirmation, useConfirmDialog } from "@/utils/confirmDialog";
 import {
@@ -654,7 +727,23 @@ import {
   type ProviderMetadataSource,
 } from "@/utils/providerMetadata";
 import { useToast } from "@/utils/toast";
-import { readChatDraft, writeChatDraft } from "@/utils/chatDraftStorage.mjs";
+import {
+  clearChatDraftIfMatches,
+  clearInMemoryChatDrafts,
+  migrateChatDraft,
+  readChatDraft,
+  resolveChatDraftScope,
+  writeChatDraft,
+} from "@/utils/chatDraftStorage.mjs";
+import {
+  getAuthGeneration,
+  isCurrentAuthGeneration,
+  observeSession,
+} from "@/utils/sessionBoundary";
+import {
+  shouldShowReturnToReadingPill,
+  type ReadingPositionAnchor,
+} from "@/components/chat/chatScrollWindow";
 
 const props = withDefaults(
   defineProps<{ chatboxMode?: boolean; active?: boolean }>(),
@@ -700,6 +789,7 @@ const {
   newSession,
   newChat,
   deleteSession,
+  batchDeleteSessions,
   updateSessionTitle,
 } = useSessions(props.chatboxMode);
 const {
@@ -730,8 +820,12 @@ const {
   discardFailedUpload,
   cancelActiveUpload,
   clearStaged,
+  consumeStagedFiles,
+  clearAllStagedForAuthChange,
   cleanupMediaCache,
-} = useMediaHandling();
+} = useMediaHandling({
+  sessionKey: () => currSessionId.value || "__new__",
+});
 
 const { isDragging, dragEvents } = useDragUpload((files) => {
   if (isProviderWorkspace.value) return;
@@ -762,7 +856,11 @@ const projectSessions = ref<Session[]>([]);
 const projectSessionsById = ref<Record<string, Session[]>>({});
 const loadingProjectSessionIds = ref<string[]>([]);
 const loadingSessions = ref(false);
-const draft = ref(readChatDraft(currSessionId.value));
+let activeDraftScope: string | null = resolveChatDraftScope();
+let draftSessionEnded = false;
+const draft = ref(
+  readChatDraft(currSessionId.value, { scope: activeDraftScope }),
+);
 const tokenProviderConfigs = ref<TokenProviderConfig[]>([]);
 const tokenModelMetadata = ref<Record<string, ProviderModelMetadata>>({});
 const selectedTokenProviderId = ref("");
@@ -773,6 +871,7 @@ const sidebarProjectElement = computed<HTMLElement | null>(
   () => sidebarProjects.value?.$el || null,
 );
 const messagesContent = ref<HTMLElement | null>(null);
+const messageListRef = ref<InstanceType<typeof ChatMessageList> | null>(null);
 const composerShell = ref<HTMLElement | null>(null);
 const inputRef = ref<InstanceType<typeof ChatInput> | null>(null);
 const shouldStickToBottom = ref(true);
@@ -786,6 +885,11 @@ let lastMessagesClientHeight = 0;
 let touchScrollY = 0;
 let scrollIntent = 0;
 let autoScrollFrame: number | null = null;
+let quoteJumpSeq = 0;
+let quoteJumpUserScrolled = false;
+let quoteJumpSavedStick: boolean | null = null;
+let activeQuoteJumpCancel: (() => void) | null = null;
+let activeSendSeq = 0;
 const replyTarget = ref<ChatRecord | null>(null);
 const threadPanelOpen = ref(false);
 const activeThread = ref<ChatThread | null>(null);
@@ -817,12 +921,14 @@ const sendShortcut = ref<"enter" | "shift_enter">("enter");
 const DRAFT_SAVE_DELAY_MS = 300;
 let activeDraftSessionId = currSessionId.value;
 let draftSaveTimer: number | null = null;
+let sessionObserver: { check: () => boolean; dispose: () => void } | null = null;
 let chatResizeObserver: ResizeObserver | null = null;
-let chatMutationObserver: MutationObserver | null = null;
 const {
   isRecording,
+  isRequesting: isRecordingRequesting,
   startRecording: startRecorder,
   stopRecording: stopRecorder,
+  cancelRecording: cancelRecorder,
 } = useRecording();
 const { smAndDown: isMobile } = useDisplay();
 
@@ -865,10 +971,16 @@ const {
   activeMessages,
   paginationBySession,
   isSessionRunning,
+  getSessionStreamLifecycle,
+  clearSessionStreamError,
   isUserMessage,
   messageParts,
   loadSessionMessages,
   loadEarlierMessages,
+  ensureSessionMediaResolved,
+  registerLocalBlobUrl,
+  releaseSession,
+  releaseAllSessions,
   createLocalExchange,
   sendMessageStream,
   sendButtonInteraction,
@@ -885,6 +997,10 @@ const {
     }
   },
 });
+
+const activeSessionPagination = computed(() =>
+  currSessionId.value ? paginationBySession[currSessionId.value] : undefined,
+);
 
 const showMessagesProgress = useDelayedLoading(
   () => loadingMessages.value || Boolean(activeSessionPagination.value?.loading),
@@ -903,33 +1019,163 @@ function handleButtonClick(payload: {
   });
 }
 
-const activeSessionPagination = computed(() =>
-  currSessionId.value ? paginationBySession[currSessionId.value] : undefined,
-);
+function readInitialTransportMode(): TransportMode {
+  try {
+    return localStorage.getItem("chat.transportMode") === "websocket"
+      ? "websocket"
+      : "sse";
+  } catch {
+    return "sse";
+  }
+}
 
-const transportMode = ref<TransportMode>(
-  (localStorage.getItem("chat.transportMode") as TransportMode) === "websocket"
-    ? "websocket"
-    : "sse",
-);
+const transportMode = ref<TransportMode>(readInitialTransportMode());
 
 watch(transportMode, (mode) => {
-  localStorage.setItem("chat.transportMode", mode);
+  try {
+    localStorage.setItem("chat.transportMode", mode);
+  } catch {
+    // Ignore storage restrictions.
+  }
 });
 
 watch(draft, (value) => {
   if (draftSaveTimer !== null) window.clearTimeout(draftSaveTimer);
-  const sessionId = activeDraftSessionId;
-  draftSaveTimer = window.setTimeout(() => {
-    writeChatDraft(sessionId, value);
+  if (draftSessionEnded) {
     draftSaveTimer = null;
+    return;
+  }
+  const sessionId = activeDraftSessionId;
+  const capturedScope = activeDraftScope;
+  const capturedGen = getAuthGeneration();
+  draftSaveTimer = window.setTimeout(() => {
+    draftSaveTimer = null;
+    if (
+      draftSessionEnded ||
+      capturedScope !== activeDraftScope ||
+      !isCurrentAuthGeneration(capturedGen)
+    ) {
+      return;
+    }
+    if (resolveChatDraftScope() !== capturedScope) {
+      return;
+    }
+    writeChatDraft(sessionId, value, {
+      scope: capturedScope,
+      authGeneration: capturedGen,
+    });
   }, DRAFT_SAVE_DELAY_MS);
 });
 
+const returnReadingAnchor = ref<ReadingPositionAnchor | null>(null);
+
+const activeStreamLifecycle = computed(() =>
+  currSessionId.value
+    ? getSessionStreamLifecycle(currSessionId.value)
+    : { phase: "idle" as const, error: null },
+);
+
+const streamLifecycleLabel = computed(() => {
+  switch (activeStreamLifecycle.value.phase) {
+    case "thinking":
+      return tm("streamStatus.thinking");
+    case "tool":
+      return tm("streamStatus.waitingTool");
+    case "generating":
+      return tm("streamStatus.generating");
+    case "reconnecting":
+      return tm("streamStatus.reconnecting");
+    case "failed":
+      return tm("streamStatus.failed");
+    default:
+      return "";
+  }
+});
+
+function dismissStreamError() {
+  if (currSessionId.value) {
+    clearSessionStreamError(currSessionId.value);
+  }
+}
+
+async function retryFailedStream() {
+  const sessionId = currSessionId.value;
+  if (!sessionId) return;
+  clearSessionStreamError(sessionId);
+  const messages = activeMessages.value;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const candidate = messages[i];
+    if (!isUserMessage(candidate)) {
+      await handleRegenerateMessage(candidate);
+      return;
+    }
+  }
+  await loadSessionMessages(sessionId, true, true);
+}
+
+async function returnToReadingPosition() {
+  const anchor = returnReadingAnchor.value;
+  if (!anchor) return;
+  returnReadingAnchor.value = null;
+  let targetStart = anchor.windowStart;
+  let targetEnd = anchor.windowEnd;
+  if (anchor.messageId) {
+    const resolvedIdx = activeMessages.value.findIndex(
+      (msg) => msg.id != null && String(msg.id) === anchor.messageId,
+    );
+    if (resolvedIdx >= 0 && (resolvedIdx < targetStart || resolvedIdx >= targetEnd)) {
+      const span = Math.max(1, targetEnd - targetStart);
+      const offsetInWindow = Math.max(0, Math.min(span - 1, anchor.index - anchor.windowStart));
+      targetStart = Math.max(0, resolvedIdx - offsetInWindow);
+      targetEnd = Math.min(activeMessages.value.length, targetStart + span);
+      if (resolvedIdx >= targetEnd) {
+        targetEnd = Math.min(activeMessages.value.length, resolvedIdx + 1);
+        targetStart = Math.max(0, targetEnd - span);
+      }
+    }
+  }
+  if (messageListRef.value?.setVisibleWindow) {
+    await messageListRef.value.setVisibleWindow(targetStart, targetEnd);
+  }
+  await nextTick();
+  const container = messagesContainer.value;
+  if (anchor.messageId && container) {
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(anchor.messageId)
+        : anchor.messageId.replace(/["\\]/g, "\\$&");
+    const targetEl = container.querySelector<HTMLElement>(
+      `[data-message-id="${escapedId}"]`,
+    );
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: "auto", block: "center" });
+      return;
+    }
+  }
+  if (container && Number.isFinite(anchor.scrollTop)) {
+    container.scrollTop = Math.max(0, anchor.scrollTop);
+  }
+}
+
 watch(currSessionId, (sessionId) => {
-  flushDraft();
+  quoteJumpSeq += 1;
+  activeQuoteJumpCancel?.();
+  activeQuoteJumpCancel = null;
+  quoteJumpSavedStick = null;
+  returnReadingAnchor.value = null;
+  cancelRecorder();
+  if (activeDraftSessionId !== sessionId) {
+    flushDraft();
+  }
   activeDraftSessionId = sessionId;
-  draft.value = readChatDraft(sessionId);
+  const liveScope = resolveChatDraftScope();
+  if (liveScope !== activeDraftScope) {
+    activeDraftScope = liveScope;
+  }
+  draft.value = readChatDraft(sessionId, {
+    scope: activeDraftScope,
+    authGeneration: getAuthGeneration(),
+  });
 });
 
 const isDark = computed(() => customizer.uiTheme === "PurpleThemeDark");
@@ -1200,6 +1446,34 @@ function insertCompanionQuote(snippet: string) {
 }
 
 onMounted(async () => {
+  sessionObserver = observeSession((authenticated) => {
+    if (draftSaveTimer !== null) {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    activeSendSeq += 1;
+    quoteJumpSeq += 1;
+    activeQuoteJumpCancel?.();
+    activeQuoteJumpCancel = null;
+    quoteJumpSavedStick = null;
+    cancelRecorder();
+    clearAllStagedForAuthChange();
+    releaseAllSessions();
+    closeSecondaryPanels();
+    draftSessionEnded = !authenticated;
+    activeDraftScope = null;
+    clearInMemoryChatDrafts();
+    draft.value = "";
+    replyTarget.value = null;
+    editingMessage.value = null;
+    if (authenticated) {
+      activeDraftScope = resolveChatDraftScope();
+      draft.value = readChatDraft(activeDraftSessionId, {
+        scope: activeDraftScope,
+        authGeneration: getAuthGeneration(),
+      });
+    }
+  });
   window.addEventListener("beforeunload", flushDraft);
   if (typeof ResizeObserver !== "undefined") {
     chatResizeObserver = new ResizeObserver((entries) => {
@@ -1228,7 +1502,11 @@ onMounted(async () => {
       }
       if (!composerResized && !messagesResized) return;
 
-      if (shouldStickToBottom.value && !autoScrollPaused.value) {
+      if (
+        !suppressAutoScroll.value &&
+        shouldStickToBottom.value &&
+        !autoScrollPaused.value
+      ) {
         scrollToBottom();
       } else {
         isAwayFromBottom.value =
@@ -1244,24 +1522,6 @@ onMounted(async () => {
       chatResizeObserver.observe(sidebarProjectElement.value);
     if (messagesContent.value)
       chatResizeObserver.observe(messagesContent.value);
-  }
-  if (typeof MutationObserver !== "undefined") {
-    chatMutationObserver = new MutationObserver(() => {
-      if (
-        !suppressAutoScroll.value &&
-        shouldStickToBottom.value &&
-        !autoScrollPaused.value
-      ) {
-        scrollToBottom();
-      }
-    });
-    if (messagesContent.value) {
-      chatMutationObserver.observe(messagesContent.value, {
-        childList: true,
-        characterData: true,
-        subtree: true,
-      });
-    }
   }
 
   loadingSessions.value = true;
@@ -1279,15 +1539,22 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  quoteJumpSeq += 1;
+  activeQuoteJumpCancel?.();
+  activeQuoteJumpCancel = null;
+  quoteJumpSavedStick = null;
+  activeSendSeq += 1;
   flushDraft();
+  sessionObserver?.dispose();
+  sessionObserver = null;
   window.removeEventListener("beforeunload", flushDraft);
   chatResizeObserver?.disconnect();
-  chatMutationObserver?.disconnect();
   if (autoScrollFrame !== null) {
     window.cancelAnimationFrame(autoScrollFrame);
     autoScrollFrame = null;
   }
   chatHeader.CLEAR_CONTEXT();
+  clearAllStagedForAuthChange();
   cleanupMediaCache();
 });
 
@@ -1308,22 +1575,6 @@ watch(
 watch(
   [() => sessionsPagination.loading, () => mobileDrawer.open],
   () => loadMoreSessions(),
-  { flush: "post" },
-);
-
-watch(
-  messagesContent,
-  (element, previousElement) => {
-    if (!chatMutationObserver) return;
-    if (previousElement) chatMutationObserver.disconnect();
-    if (element) {
-      chatMutationObserver.observe(element, {
-        childList: true,
-        characterData: true,
-        subtree: true,
-      });
-    }
-  },
   { flush: "post" },
 );
 
@@ -1390,8 +1641,12 @@ function railSessionBadge(session: Session, index: number) {
 
 function syncSelectedTokenProvider() {
   if (typeof window === "undefined") return;
-  selectedTokenProviderId.value =
-    localStorage.getItem("selectedProvider") || "";
+  try {
+    selectedTokenProviderId.value =
+      localStorage.getItem("selectedProvider") || "";
+  } catch {
+    selectedTokenProviderId.value = "";
+  }
 }
 
 async function loadTokenProviders() {
@@ -1552,17 +1807,56 @@ function editSidebarSessionTitle(session: Session) {
   openSessionTitleDialog(session.session_id, session.display_name || "");
 }
 
+async function applyDeletedSessionsCleanup(
+  result: SessionDeleteResult,
+  authGen = getAuthGeneration(),
+) {
+  if (!isCurrentAuthGeneration(authGen)) {
+    return result;
+  }
+  if (result.failedIds.length > 0) {
+    toast.error(result.error || tm("conversation.deleteFailed"));
+  }
+  if (result.refreshFailed) {
+    toast.warning(tm("conversation.refreshFailed"));
+  }
+  for (const deletedId of result.deletedIds) {
+    releaseSession(deletedId);
+    writeChatDraft(deletedId, "", {
+      scope: activeDraftScope,
+      authGeneration: authGen,
+    });
+    writeSessionProviderSelection(deletedId, null);
+    if (editingSessionTitleId.value === deletedId) {
+      sessionTitleDialogOpen.value = false;
+      editingSessionTitleId.value = "";
+    }
+    if (activeThread.value?.parent_session_id === deletedId) {
+      threadPanelOpen.value = false;
+      activeThread.value = null;
+    }
+  }
+  if (
+    result.selectionStillOnDeleted &&
+    isCurrentAuthGeneration(authGen) &&
+    (!currSessionId.value || result.deletedIds.includes(currSessionId.value))
+  ) {
+    selectedProjectId.value = null;
+    replyTarget.value = null;
+    editingMessage.value = null;
+    await router.push(basePath());
+  }
+  return result;
+}
+
 async function deleteSidebarSession(session: Session) {
   const title = sessionTitle(session);
   const message = tm("conversation.confirmDelete", { name: title });
   if (!(await askForConfirmation(message, confirmDialog))) return;
 
-  const wasCurrent = currSessionId.value === session.session_id;
-  await deleteSession(session.session_id);
-  if (wasCurrent) {
-    selectedProjectId.value = null;
-    await router.push(basePath());
-  }
+  const authGen = getAuthGeneration();
+  const result = await deleteSession(session.session_id);
+  await applyDeletedSessionsCleanup(result, authGen);
 }
 
 async function selectProjectSession(sessionId: string) {
@@ -1578,12 +1872,22 @@ async function deleteProjectSession(
   sessionId: string,
   projectId = selectedProjectId.value,
 ) {
-  await deleteSession(sessionId);
-  if (projectId) {
-    await loadProjectSessions(projectId);
-  } else {
-    await loadProjectSessions();
+  const authGen = getAuthGeneration();
+  const result = await deleteSession(sessionId);
+  await applyDeletedSessionsCleanup(result, authGen);
+  if (result.deletedIds.length > 0 && isCurrentAuthGeneration(authGen)) {
+    if (projectId) {
+      await loadProjectSessions(projectId);
+    } else {
+      await loadProjectSessions();
+    }
   }
+}
+
+async function handleBatchDeleteSessions(sessionIds: string[]) {
+  const authGen = getAuthGeneration();
+  const result = await batchDeleteSessions(sessionIds);
+  return applyDeletedSessionsCleanup(result, authGen);
 }
 
 async function saveProject(formData: ProjectFormData, projectId?: string) {
@@ -1625,7 +1929,18 @@ watch(projectDialogOpen, (open) => {
   }
 });
 
+function isKnownSession(sessionId: string) {
+  if (sessions.value.some((item) => item.session_id === sessionId)) return true;
+  if (projectSessions.value.some((item) => item.session_id === sessionId)) {
+    return true;
+  }
+  return Object.values(projectSessionsById.value).some((list) =>
+    list.some((item) => item.session_id === sessionId),
+  );
+}
+
 async function selectSession(sessionId: string, pushRoute = true) {
+  if (typeof activeSendSeq !== "undefined") activeSendSeq += 1;
   showChatWorkspace();
   selectedProjectId.value = null;
   currSessionId.value = sessionId;
@@ -1634,9 +1949,24 @@ async function selectSession(sessionId: string, pushRoute = true) {
     await router.push(`${basePath()}/${sessionId}`);
     if (currSessionId.value !== sessionId) return;
   }
-  if (!loadedSessions[sessionId]) {
-    await loadSessionMessages(sessionId);
+  const needsVerification =
+    !loadedSessions[sessionId] || !pushRoute || !isKnownSession(sessionId);
+  if (needsVerification) {
+    const loadResult = await loadSessionMessages(
+      sessionId,
+      true,
+      !loadedSessions[sessionId],
+    );
     if (currSessionId.value !== sessionId) return;
+    if (loadResult?.notFound) {
+      currSessionId.value = "";
+      selectedProjectId.value = null;
+      toast.info(tm("conversation.sessionNotFound"));
+      await router.replace(basePath());
+      return;
+    }
+  } else {
+    ensureSessionMediaResolved(sessionId);
   }
   const storedSelection = readSessionProviderSelection(sessionId);
   setProviderSelection(
@@ -1650,21 +1980,89 @@ async function selectSession(sessionId: string, pushRoute = true) {
 async function sendCurrentMessage() {
   if (!canSend.value) return;
 
+  const sendAuthGen = getAuthGeneration();
+  const sourceSessionKey = currSessionId.value || "__new__";
+  const sendSeq = ++activeSendSeq;
   const draftSessionId = activeDraftSessionId;
+  const capturedScope = activeDraftScope;
   const draftText = draft.value;
   const text = draftText.trim();
-  const outgoingParts = buildOutgoingParts(text);
+  const stagedSnapshot = [...stagedFiles.value];
+  const snapshotIds = stagedSnapshot.map((file) => file.attachment_id);
+  const replySnapshot = replyTarget.value;
+  const outgoingParts = buildOutgoingParts(text, stagedSnapshot, replySnapshot);
+
+  const isBeforeCreateValid = () =>
+    isCurrentAuthGeneration(sendAuthGen) &&
+    sendSeq === activeSendSeq &&
+    (sourceSessionKey === "__new__"
+      ? !currSessionId.value
+      : currSessionId.value === sourceSessionKey);
+
+  const isTargetSessionValid = (targetSessionId: string) =>
+    isCurrentAuthGeneration(sendAuthGen) &&
+    sendSeq === activeSendSeq &&
+    currSessionId.value === targetSessionId;
+
+  let errorNotified = false;
   sending.value = true;
   try {
     let sessionId = currSessionId.value;
     const targetProjectId = selectedProjectId.value;
     const targetProject = selectedProject.value;
     if (!sessionId) {
-      sessionId = await newSession();
+      const created = await newSession({
+        authGeneration: sendAuthGen,
+        isStillValid: isBeforeCreateValid,
+      });
+      if (
+        created.cancelled ||
+        !created.sessionId ||
+        !isTargetSessionValid(created.sessionId)
+      ) {
+        return;
+      }
+      sessionId = created.sessionId;
+      if (draftSaveTimer !== null) {
+        window.clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+      }
+      if (draft.value === draftText && resolveChatDraftScope() === capturedScope) {
+        writeChatDraft(draftSessionId, draftText, {
+          scope: capturedScope,
+          authGeneration: sendAuthGen,
+        });
+      }
+      const migrated = migrateChatDraft(draftSessionId, sessionId, {
+        scope: capturedScope,
+        expectedScope: capturedScope,
+        expectedText: draftText,
+        authGeneration: sendAuthGen,
+        isCurrentAuthGeneration,
+      });
+      if (migrated.migrated) {
+        activeDraftSessionId = sessionId;
+      }
       await nextTick();
+      if (!isTargetSessionValid(sessionId)) {
+        return;
+      }
       draft.value = draftText;
       if (targetProjectId) {
-        await addSessionToProject(sessionId, targetProjectId);
+        try {
+          await addSessionToProject(sessionId, targetProjectId);
+        } catch (projectErr) {
+          errorNotified = true;
+          toast.error(
+            projectErr instanceof Error && projectErr.message
+              ? projectErr.message
+              : tm("errors.sendMessageFailed"),
+          );
+          throw projectErr;
+        }
+        if (!isTargetSessionValid(sessionId)) {
+          return;
+        }
         sessionProjects[sessionId] = targetProject
           ? {
               project_id: targetProject.project_id,
@@ -1673,10 +2071,20 @@ async function sendCurrentMessage() {
             }
           : null;
         await loadProjectSessions(targetProjectId);
+        if (!isTargetSessionValid(sessionId)) {
+          return;
+        }
         selectedProjectId.value = null;
       }
       // 关联项目后再刷新，否则新会话会短暂出现在"对话"列表
       await getSessions();
+      if (!isTargetSessionValid(sessionId)) {
+        return;
+      }
+    }
+
+    if (!isTargetSessionValid(sessionId)) {
+      return;
     }
 
     const messageId = crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`;
@@ -1693,11 +2101,27 @@ async function sendCurrentMessage() {
       window.clearTimeout(draftSaveTimer);
       draftSaveTimer = null;
     }
-    writeChatDraft(draftSessionId, "");
-    writeChatDraft(activeDraftSessionId, "");
-    draft.value = "";
-    replyTarget.value = null;
-    clearStaged({ revokeUrls: false });
+    const clearOpts = {
+      scope: capturedScope,
+      authGeneration: sendAuthGen,
+      isCurrentAuthGeneration,
+    };
+    clearChatDraftIfMatches(draftSessionId, draftText, clearOpts);
+    clearChatDraftIfMatches(sessionId, draftText, clearOpts);
+    if (draft.value === draftText) {
+      draft.value = "";
+    }
+    if (replyTarget.value === replySnapshot) {
+      replyTarget.value = null;
+    }
+    const consumedFiles = consumeStagedFiles(sourceSessionKey, snapshotIds, {
+      transferOwnership: true,
+    });
+    for (const file of consumedFiles) {
+      if (file.url.startsWith("blob:")) {
+        registerLocalBlobUrl(sessionId, file.url, file.bytes || 0);
+      }
+    }
     scrollToBottom(true);
 
     sendMessageStream({
@@ -1714,9 +2138,18 @@ async function sendCurrentMessage() {
     });
   } catch (error) {
     console.error("Failed to send message:", error);
+    if (!errorNotified && isCurrentAuthGeneration(sendAuthGen)) {
+      toast.error(
+        error instanceof Error && error.message
+          ? error.message
+          : tm("errors.sendMessageFailed"),
+      );
+    }
   } finally {
     sending.value = false;
-    await focusChatInput();
+    if (isCurrentAuthGeneration(sendAuthGen) && sendSeq === activeSendSeq) {
+      await focusChatInput();
+    }
   }
 }
 
@@ -1725,22 +2158,31 @@ function flushDraft() {
     window.clearTimeout(draftSaveTimer);
     draftSaveTimer = null;
   }
-  writeChatDraft(activeDraftSessionId, draft.value);
+  if (draftSessionEnded) return;
+  if (resolveChatDraftScope() !== activeDraftScope) return;
+  writeChatDraft(activeDraftSessionId, draft.value, {
+    scope: activeDraftScope,
+    authGeneration: getAuthGeneration(),
+  });
 }
 
-function buildOutgoingParts(text: string): MessagePart[] {
+function buildOutgoingParts(
+  text: string,
+  files: StagedFileInfo[] = stagedFiles.value,
+  reply: ChatRecord | null = replyTarget.value,
+): MessagePart[] {
   const parts: MessagePart[] = [];
-  if (replyTarget.value?.id != null) {
+  if (reply?.id != null) {
     parts.push({
       type: "reply",
-      message_id: replyTarget.value.id,
+      message_id: reply.id,
       selected_text: "",
     });
   }
   if (text) {
     parts.push({ type: "plain", text });
   }
-  stagedFiles.value.forEach((file) => {
+  files.forEach((file) => {
     parts.push({
       type: file.type,
       attachment_id: file.attachment_id,
@@ -1797,15 +2239,385 @@ function truncate(value: string, max: number) {
   return value.length > max ? `${value.slice(0, max)}...` : value;
 }
 
-function scrollToMessage(messageId?: string | number) {
-  if (!messageId) return;
-  const index = activeMessages.value.findIndex(
-    (message) => String(message.id) === String(messageId),
-  );
-  if (index < 0) return;
+function waitForPaginationIdle(
+  sessionId: string,
+  jumpSeq: number,
+  deadlineMs = Date.now() + 10_000,
+): Promise<"idle" | "cancelled" | "timeout"> {
+  if (jumpSeq !== quoteJumpSeq || currSessionId.value !== sessionId) {
+    return Promise.resolve("cancelled");
+  }
+  const state = paginationBySession[sessionId];
+  if (!state?.loading) return Promise.resolve("idle");
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) return Promise.resolve("timeout");
+  return new Promise<"idle" | "cancelled" | "timeout">((resolve) => {
+    let settled = false;
+    let timerId: number | null = null;
+    const finish = (outcome: "idle" | "cancelled" | "timeout") => {
+      if (settled) return;
+      settled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (
+        typeof activeQuoteJumpCancel !== "undefined" &&
+        activeQuoteJumpCancel === cancelFn
+      ) {
+        activeQuoteJumpCancel = null;
+      }
+      stopWatch();
+      resolve(outcome);
+    };
+    const cancelFn = () => finish("cancelled");
+    if (typeof activeQuoteJumpCancel !== "undefined") {
+      activeQuoteJumpCancel?.();
+      activeQuoteJumpCancel = cancelFn;
+    }
+    const stopWatch = watch(
+      [
+        () => paginationBySession[sessionId]?.loading,
+        () => currSessionId.value,
+      ],
+      ([loading, activeSid]) => {
+        if (activeSid !== sessionId || jumpSeq !== quoteJumpSeq) {
+          finish("cancelled");
+        } else if (!loading) {
+          finish("idle");
+        }
+      },
+      { immediate: true },
+    );
+    if (!settled) {
+      timerId = window.setTimeout(() => finish("timeout"), remaining);
+    }
+  });
+}
+
+async function scrollToMessage(messageId?: string | number) {
+  if (messageId == null || messageId === "") return;
+  const targetId = String(messageId);
+  const sessionId = currSessionId.value;
+  const jumpSeq = ++quoteJumpSeq;
+  if (typeof activeQuoteJumpCancel !== "undefined") {
+    activeQuoteJumpCancel?.();
+    activeQuoteJumpCancel = null;
+  }
+  const jumpAbortController =
+    typeof AbortController !== "undefined" ? new AbortController() : null;
+  const registerJumpCancel = () => {
+    if (typeof activeQuoteJumpCancel !== "undefined" && jumpAbortController) {
+      activeQuoteJumpCancel = () => {
+        jumpAbortController.abort();
+      };
+    }
+  };
+  registerJumpCancel();
+
+  const preJumpAnchor =
+    typeof messageListRef !== "undefined"
+      ? messageListRef.value?.getCurrentReadingAnchor?.() ?? null
+      : null;
+
+  let targetWasVisibleInViewport = false;
+  if (messagesContainer.value) {
+    const escapedPre =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(targetId)
+        : targetId.replace(/["\\]/g, "\\$&");
+    const preEl = messagesContainer.value.querySelector<HTMLElement>(
+      `[data-message-id="${escapedPre}"]`,
+    );
+    if (
+      preEl &&
+      typeof preEl.getBoundingClientRect === "function" &&
+      typeof messagesContainer.value.getBoundingClientRect === "function"
+    ) {
+      const cRect = messagesContainer.value.getBoundingClientRect();
+      const tRect = preEl.getBoundingClientRect();
+      targetWasVisibleInViewport =
+        tRect.bottom > cRect.top && tRect.top < cRect.bottom;
+    }
+  }
+
+  const hasSavedStick =
+    typeof quoteJumpSavedStick !== "undefined" && quoteJumpSavedStick !== null;
+  const initialShouldStick = hasSavedStick
+    ? Boolean(quoteJumpSavedStick)
+    : shouldStickToBottom.value;
+  if (typeof quoteJumpSavedStick !== "undefined" && !hasSavedStick) {
+    quoteJumpSavedStick = initialShouldStick;
+  }
+  quoteJumpUserScrolled = false;
   shouldStickToBottom.value = false;
-  const rows = messagesContainer.value?.querySelectorAll(".message-row");
-  rows?.[index]?.scrollIntoView({ behavior: "smooth", block: "center" });
+
+  const isSuperseded = () =>
+    jumpSeq !== quoteJumpSeq ||
+    Boolean(jumpAbortController?.signal.aborted) ||
+    (Boolean(sessionId) && currSessionId.value !== sessionId);
+
+  const totalBudgetMs =
+    typeof (globalThis as any).__ASTRBOT_QUOTE_JUMP_TIMEOUT_MS__ === "number"
+      ? (globalThis as any).__ASTRBOT_QUOTE_JUMP_TIMEOUT_MS__
+      : 10_000;
+  const deadlineMs = Date.now() + totalBudgetMs;
+
+  let index = activeMessages.value.findIndex(
+    (message) => String(message.id) === targetId,
+  );
+  const MAX_LOAD_PAGES = 10;
+  let loadedPages = 0;
+  let hitPageCap = false;
+  let hitLoadError = false;
+  let hitTimeout = false;
+
+  while (index < 0 && sessionId && !isSuperseded()) {
+    if (Date.now() >= deadlineMs) {
+      hitTimeout = true;
+      break;
+    }
+    const state = paginationBySession[sessionId];
+    if (!state) break;
+    if (state.loading) {
+      const waitOutcome = await waitForPaginationIdle(
+        sessionId,
+        jumpSeq,
+        deadlineMs,
+      );
+      registerJumpCancel();
+      if (waitOutcome === "cancelled" || isSuperseded()) return;
+      if (waitOutcome === "timeout") {
+        jumpAbortController?.abort();
+        hitTimeout = true;
+        break;
+      }
+      index = activeMessages.value.findIndex(
+        (message) => String(message.id) === targetId,
+      );
+      if (index >= 0) break;
+      continue;
+    }
+    if (state.error) {
+      hitLoadError = true;
+      break;
+    }
+    if (!state.has_more) break;
+    if (loadedPages >= MAX_LOAD_PAGES) {
+      hitPageCap = true;
+      break;
+    }
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+      hitTimeout = true;
+      break;
+    }
+    const prevCount = activeMessages.value.length;
+    let loadTimer: number | null = null;
+    const loadPromise = jumpAbortController
+      ? Promise.resolve(
+          loadEarlierMessages(sessionId, { signal: jumpAbortController.signal }),
+        )
+      : Promise.resolve(loadEarlierMessages(sessionId));
+    const loadOutcome = await Promise.race<"done" | "timeout">([
+      loadPromise.then(() => "done" as const),
+      new Promise<"timeout">((resolve) => {
+        loadTimer = window.setTimeout(() => resolve("timeout"), remaining);
+      }),
+    ]);
+    if (loadTimer !== null) {
+      window.clearTimeout(loadTimer);
+    }
+    if (loadOutcome === "timeout") {
+      jumpAbortController?.abort();
+      if (jumpSeq !== quoteJumpSeq || (Boolean(sessionId) && currSessionId.value !== sessionId)) {
+        return;
+      }
+      hitTimeout = true;
+      break;
+    }
+    if (isSuperseded()) return;
+    loadedPages += 1;
+    index = activeMessages.value.findIndex(
+      (message) => String(message.id) === targetId,
+    );
+    if (index >= 0) break;
+    if (paginationBySession[sessionId]?.error) {
+      hitLoadError = true;
+      break;
+    }
+    if (activeMessages.value.length <= prevCount) break;
+  }
+
+  if (
+    jumpSeq !== quoteJumpSeq ||
+    (Boolean(sessionId) && currSessionId.value !== sessionId)
+  ) {
+    return;
+  }
+  if (typeof quoteJumpSavedStick !== "undefined") {
+    quoteJumpSavedStick = null;
+  }
+
+  if (index < 0) {
+    if (!quoteJumpUserScrolled && currSessionId.value === sessionId) {
+      shouldStickToBottom.value = initialShouldStick;
+    }
+    if (hitTimeout) {
+      toast.error(tm("reply.jumpTimeout"));
+    } else if (hitLoadError) {
+      toast.error(tm("history.loadEarlierFailed"));
+    } else if (hitPageCap) {
+      toast.info(tm("reply.targetTooOld"));
+    } else {
+      toast.info(tm("reply.notFound"));
+    }
+    return;
+  }
+
+  let expandedForJump = false;
+  if (
+    typeof messageListRef !== "undefined" &&
+    messageListRef.value?.ensureMessageRendered
+  ) {
+    const prevStart = messageListRef.value.getVisibleStartIndex?.() ?? 0;
+    const prevEnd = messageListRef.value.getVisibleEndIndex?.() ?? activeMessages.value.length;
+    await messageListRef.value.ensureMessageRendered(targetId);
+    if (isSuperseded()) return;
+    const nextStart = messageListRef.value.getVisibleStartIndex?.() ?? 0;
+    const nextEnd = messageListRef.value.getVisibleEndIndex?.() ?? activeMessages.value.length;
+    expandedForJump = nextStart !== prevStart || nextEnd !== prevEnd;
+  }
+
+  if (
+    preJumpAnchor &&
+    typeof returnReadingAnchor !== "undefined" &&
+    typeof shouldShowReturnToReadingPill === "function"
+  ) {
+    let reconciledAnchor = preJumpAnchor;
+    if (preJumpAnchor.messageId) {
+      const shiftedIdx = activeMessages.value.findIndex(
+        (msg) => msg.id != null && String(msg.id) === preJumpAnchor.messageId,
+      );
+      if (shiftedIdx >= 0 && shiftedIdx !== preJumpAnchor.index) {
+        const delta = shiftedIdx - preJumpAnchor.index;
+        const nextWinStart = Math.max(0, preJumpAnchor.windowStart + delta);
+        const nextWinEnd = Math.min(
+          activeMessages.value.length,
+          Math.max(nextWinStart + 1, preJumpAnchor.windowEnd + delta),
+        );
+        reconciledAnchor = {
+          ...preJumpAnchor,
+          index: shiftedIdx,
+          windowStart: nextWinStart,
+          windowEnd: nextWinEnd,
+        };
+      }
+    }
+    if (
+      shouldShowReturnToReadingPill(
+        reconciledAnchor.index,
+        index,
+        targetWasVisibleInViewport,
+      )
+    ) {
+      returnReadingAnchor.value = reconciledAnchor;
+    }
+  }
+
+  await nextTick();
+  if (isSuperseded()) return;
+  const escapedId =
+    typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(targetId)
+      : targetId.replace(/["\\]/g, "\\$&");
+  const byId = messagesContainer.value?.querySelector<HTMLElement>(
+    `[data-message-id="${escapedId}"]`,
+  );
+  const targetEl =
+    byId ||
+    (() => {
+      const rows = messagesContainer.value?.querySelectorAll(".message-row");
+      const renderedOffset =
+        typeof messageListRef !== "undefined"
+          ? messageListRef.value?.getVisibleStartIndex?.() ?? 0
+          : 0;
+      const renderedIndex = index - renderedOffset;
+      return (
+        (rows?.[renderedIndex >= 0 ? renderedIndex : index] as
+          | HTMLElement
+          | undefined) || null
+      );
+    })();
+  if (!targetEl) return;
+
+  const container = messagesContainer.value;
+  const canMeasure =
+    typeof container?.getBoundingClientRect === "function" &&
+    typeof targetEl.getBoundingClientRect === "function";
+  let useInstantJump = expandedForJump;
+  if (!useInstantJump && canMeasure) {
+    const cRect = container!.getBoundingClientRect();
+    const tRect = targetEl.getBoundingClientRect();
+    const viewH = Math.max(container!.clientHeight || cRect.height || 600, 300);
+    if (Math.abs(tRect.top - cRect.top) > viewH * 3) {
+      useInstantJump = true;
+    }
+  }
+
+  const suspendRef =
+    typeof suppressAutoScroll !== "undefined" ? suppressAutoScroll : null;
+  if (suspendRef) suspendRef.value = true;
+  let releaseDeferred = false;
+  try {
+    targetEl.scrollIntoView({
+      behavior: useInstantJump ? "auto" : "smooth",
+      block: "center",
+    });
+    if (
+      useInstantJump &&
+      canMeasure &&
+      typeof window !== "undefined" &&
+      typeof window.requestAnimationFrame === "function"
+    ) {
+      // Allow content-visibility: auto rows around the target to materialize
+      // real heights, then re-center cleanly so long cross-window jumps land
+      // inside the viewport deterministically.
+      for (let pass = 0; pass < 2; pass += 1) {
+        await new Promise<void>((resolve) =>
+          window.requestAnimationFrame(() => resolve()),
+        );
+        if (isSuperseded() || !targetEl.isConnected) return;
+        const cRect = container!.getBoundingClientRect();
+        const tRect = targetEl.getBoundingClientRect();
+        const targetCenter = (tRect.top + tRect.bottom) / 2;
+        const viewCenter = (cRect.top + cRect.bottom) / 2;
+        if (Math.abs(targetCenter - viewCenter) > 8) {
+          targetEl.scrollIntoView({ behavior: "auto", block: "center" });
+        } else {
+          break;
+        }
+      }
+      if (container && typeof lastMessagesScrollTop !== "undefined") {
+        lastMessagesScrollTop = Math.max(0, container.scrollTop);
+        lastMessagesScrollHeight = container.scrollHeight;
+        lastMessagesClientHeight = container.clientHeight;
+      }
+    } else if (
+      suspendRef &&
+      !useInstantJump &&
+      typeof window !== "undefined" &&
+      typeof window.setTimeout === "function"
+    ) {
+      releaseDeferred = true;
+      window.setTimeout(() => {
+        if (jumpSeq === quoteJumpSeq) {
+          suspendRef.value = false;
+        }
+      }, 450);
+    }
+  } finally {
+    if (suspendRef && !releaseDeferred) {
+      suspendRef.value = false;
+    }
+  }
 }
 
 function openMessageEdit(message: ChatRecord) {
@@ -2071,23 +2883,43 @@ async function handleFilesSelected(files: FileList | File[]) {
 
 async function startRecording() {
   try {
-    await startRecorder();
+    await startRecorder(undefined, {
+      sessionKey: currSessionId.value || "__new__",
+      authGeneration: getAuthGeneration(),
+    });
   } catch (error) {
     console.error("Failed to start recording:", error);
     toast.error(tm("voice.error"));
   }
 }
 
+function cancelRecording() {
+  cancelRecorder();
+}
+
 async function stopRecording() {
+  const recAuthGen = getAuthGeneration();
+  const recSessionKey = currSessionId.value || "__new__";
   try {
     const audioFile = await stopRecorder();
-    const uploaded = await processAndUploadFile(audioFile);
-    if (!uploaded) {
+    if (!audioFile) {
+      return;
+    }
+    if (
+      !isCurrentAuthGeneration(recAuthGen) ||
+      (currSessionId.value || "__new__") !== recSessionKey
+    ) {
+      return;
+    }
+    const uploaded = await processAndUploadFile(audioFile, recSessionKey);
+    if (!uploaded && isCurrentAuthGeneration(recAuthGen)) {
       toast.error(tm("voice.error"));
     }
   } catch (error) {
     console.error("Failed to stop recording:", error);
-    toast.error(tm("voice.error"));
+    if (isCurrentAuthGeneration(recAuthGen)) {
+      toast.error(tm("voice.error"));
+    }
   }
 }
 
@@ -2097,6 +2929,7 @@ function handleMessagesInteraction(
   if (event instanceof WheelEvent) {
     if (event.ctrlKey || event.deltaY === 0) return;
     autoScrollPaused.value = true;
+    quoteJumpUserScrolled = true;
     scrollIntent = Math.sign(event.deltaY);
   } else if (event.type === "touchstart" || event.type === "touchmove") {
     const touch = (event as TouchEvent).touches[0];
@@ -2106,6 +2939,7 @@ function handleMessagesInteraction(
       return;
     }
     autoScrollPaused.value = true;
+    quoteJumpUserScrolled = true;
     scrollIntent = Math.sign(touchScrollY - touch.clientY);
     touchScrollY = touch.clientY;
   } else if (event instanceof KeyboardEvent) {
@@ -2126,8 +2960,10 @@ function handleMessagesInteraction(
       return;
     }
     autoScrollPaused.value = true;
+    quoteJumpUserScrolled = true;
   } else {
     autoScrollPaused.value = true;
+    quoteJumpUserScrolled = true;
     scrollIntent = 0;
     shouldStickToBottom.value = false;
   }
@@ -2145,18 +2981,21 @@ function handleMessagesScroll() {
   const scrollTop = Math.max(0, container.scrollTop);
   const previousTop = Math.min(lastMessagesScrollTop, maxScrollTop);
   const contentGrew = container.scrollHeight > lastMessagesScrollHeight + 1;
+  const hasHiddenNewer = Boolean(messageListRef.value?.hasHiddenNewer?.());
   const wasAtBottom =
+    !hasHiddenNewer &&
     lastMessagesScrollHeight > 0 &&
     lastMessagesScrollHeight -
       lastMessagesScrollTop -
       lastMessagesClientHeight <=
       2;
-  isAwayFromBottom.value = maxScrollTop - scrollTop > 2;
+  isAwayFromBottom.value = hasHiddenNewer || maxScrollTop - scrollTop > 2;
 
   // A growing message list can emit a scroll event before the browser has
   // adjusted scrollTop. Keep following when we were already at the bottom;
   // only explicit user interaction should pause auto-scroll.
   const causedByContentGrowth =
+    !hasHiddenNewer &&
     contentGrew &&
     wasAtBottom &&
     !autoScrollPaused.value &&
@@ -2167,7 +3006,7 @@ function handleMessagesScroll() {
     shouldStickToBottom.value = true;
     isAwayFromBottom.value = false;
     scrollToBottom();
-  } else if (isAwayFromBottom.value || scrollTop < previousTop) {
+  } else if (hasHiddenNewer || isAwayFromBottom.value || scrollTop < previousTop) {
     autoScrollPaused.value = true;
     shouldStickToBottom.value = false;
   } else if (
@@ -2204,6 +3043,12 @@ function loadMoreSessions(event?: Event) {
 }
 
 function maybeLoadEarlierOnScroll(container: HTMLElement) {
+  if (
+    typeof messageListRef !== "undefined" &&
+    messageListRef.value?.hasHiddenEarlier?.()
+  ) {
+    return;
+  }
   const sessionId = currSessionId.value;
   const pagination = activeSessionPagination.value;
   if (!sessionId || !pagination) return;
@@ -2218,11 +3063,13 @@ function scrollToBottom(resumeFollowing = false) {
     autoScrollPaused.value = false;
     shouldStickToBottom.value = true;
     scrollIntent = 0;
+    if (messageListRef.value?.hasHiddenNewer?.()) {
+      void messageListRef.value.jumpToLatestWindow?.();
+      isAwayFromBottom.value = false;
+      return;
+    }
   }
-  // Coalesce stream, mutation, and resize notifications into one scroll per frame.
-  if (autoScrollFrame !== null) return;
-  autoScrollFrame = window.requestAnimationFrame(() => {
-    autoScrollFrame = null;
+  const applyScroll = () => {
     const container = messagesContainer.value;
     // Recheck after rendering so queued stream updates cannot override user intent.
     if (
@@ -2237,6 +3084,21 @@ function scrollToBottom(resumeFollowing = false) {
     lastMessagesScrollHeight = container.scrollHeight;
     lastMessagesClientHeight = container.clientHeight;
     isAwayFromBottom.value = false;
+  };
+  // In background tabs rAF is throttled/paused; settle scroll directly so final state isn't stalled.
+  if (typeof document !== "undefined" && document.hidden) {
+    if (autoScrollFrame !== null) {
+      window.cancelAnimationFrame(autoScrollFrame);
+      autoScrollFrame = null;
+    }
+    applyScroll();
+    return;
+  }
+  // Coalesce stream, mutation, and resize notifications into one scroll per frame.
+  if (autoScrollFrame !== null) return;
+  autoScrollFrame = window.requestAnimationFrame(() => {
+    autoScrollFrame = null;
+    applyScroll();
   });
 }
 
@@ -3139,6 +4001,132 @@ async function stopCurrentSession() {
 
 .scroll-to-bottom:hover {
   background: rgb(var(--v-theme-surface-variant));
+}
+
+.return-reading-pill {
+  position: absolute;
+  top: -48px;
+  right: 24px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--v-theme-primary), 0.32);
+  background: rgba(var(--v-theme-surface), 0.94);
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 12px;
+  box-shadow: 0 6px 18px -10px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(8px);
+  pointer-events: auto;
+}
+
+@media (max-width: 640px) {
+  .return-reading-pill {
+    top: -88px;
+    right: 12px;
+    max-width: calc(100% - 24px);
+  }
+}
+
+.return-reading-pill__action,
+.return-reading-pill__dismiss {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.return-reading-pill__action:hover,
+.return-reading-pill__dismiss:hover {
+  background: rgba(var(--v-theme-on-surface), 0.08);
+}
+
+.stream-lifecycle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  align-self: center;
+  margin: 0 auto 8px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--v-theme-on-surface), 0.12);
+  background: rgba(var(--v-theme-surface), 0.9);
+  color: rgba(var(--v-theme-on-surface), 0.82);
+  font-size: 12px;
+  line-height: 1.4;
+  pointer-events: auto;
+}
+
+.stream-lifecycle-pill__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgb(var(--v-theme-primary));
+  animation: stream-pill-pulse 1.5s ease-in-out infinite;
+}
+
+.stream-lifecycle-pill.is-tool .stream-lifecycle-pill__dot {
+  background: rgb(var(--v-theme-info));
+}
+
+.stream-lifecycle-pill.is-reconnecting .stream-lifecycle-pill__dot {
+  background: rgb(var(--v-theme-warning));
+}
+
+.stream-lifecycle-pill.is-failed {
+  border-color: rgba(var(--v-theme-error), 0.36);
+  color: rgb(var(--v-theme-error));
+}
+
+.stream-lifecycle-pill.is-failed .stream-lifecycle-pill__dot {
+  background: rgb(var(--v-theme-error));
+  animation: none;
+}
+
+.stream-lifecycle-pill__retry,
+.stream-lifecycle-pill__dismiss {
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  background: rgba(var(--v-theme-error), 0.12);
+  color: inherit;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.stream-lifecycle-pill__dismiss {
+  background: transparent;
+  padding: 2px;
+}
+
+@keyframes stream-pill-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stream-lifecycle-pill__dot,
+  .scroll-running-dots span {
+    animation: none !important;
+  }
 }
 
 .scroll-running-dots {

@@ -5,7 +5,9 @@ import copy
 import json
 import os
 import re
+import stat as stat_mod
 import tempfile
+import threading
 import traceback
 import uuid
 import zipfile
@@ -82,6 +84,9 @@ class BackupService:
         self.backup_tasks: dict[str, dict] = {}
         self.backup_progress: dict[str, dict] = {}
         self.chunked_uploads = ChunkedUploadService(self.chunks_dir)
+        self._manifest_cache: dict[tuple[str, int, int], dict] = {}
+        self._manifest_cache_dir: str = self.backup_dir
+        self._manifest_cache_lock = threading.Lock()
 
     @staticmethod
     def _payload(data: object) -> dict[str, Any]:
@@ -177,43 +182,72 @@ class BackupService:
             with zipfile.ZipFile(zip_path, "r") as zf:
                 if "manifest.json" in zf.namelist():
                     manifest_data = zf.read("manifest.json")
-                    return json.loads(manifest_data.decode("utf-8"))
+                    manifest = json.loads(manifest_data.decode("utf-8"))
+                    return manifest if isinstance(manifest, dict) else None
                 return None
         except Exception as exc:
             logger.debug(f"读取备份 manifest 失败: {exc}")
         return None
 
-    def list_backups(self, *, page: int, page_size: int) -> dict:
-        if page < 1 or page_size < 1:
-            raise BackupServiceError("Page and page size must be positive")
-        self.ensure_cleanup_task_started()
+    def _scan_backups(self, *, page: int, page_size: int) -> dict:
         Path(self.backup_dir).mkdir(parents=True, exist_ok=True)
+        cache_lock = getattr(self, "_manifest_cache_lock", None)
+        if cache_lock is None:
+            cache_lock = threading.Lock()
+            self._manifest_cache_lock = cache_lock
+        with cache_lock:
+            if getattr(self, "_manifest_cache_dir", None) != self.backup_dir:
+                self._manifest_cache = {}
+                self._manifest_cache_dir = self.backup_dir
+            elif not hasattr(self, "_manifest_cache"):
+                self._manifest_cache = {}
+            cache_snapshot = dict(self._manifest_cache)
 
         backup_files = []
+        active_keys: set[tuple[str, int, int]] = set()
+        new_entries: dict[tuple[str, int, int], dict] = {}
         for filename in os.listdir(self.backup_dir):
             if not filename.endswith(".zip") or filename.startswith("."):
                 continue
 
             file_path = os.path.join(self.backup_dir, filename)
-            if not os.path.isfile(file_path):
+            try:
+                file_stat = os.stat(file_path)
+            except OSError:
+                continue
+            if not stat_mod.S_ISREG(file_stat.st_mode):
                 continue
 
-            manifest = self.get_backup_manifest(file_path)
+            cache_key = (filename, file_stat.st_mtime_ns, file_stat.st_size)
+            active_keys.add(cache_key)
+            if cache_key in cache_snapshot:
+                manifest = cache_snapshot[cache_key]
+            else:
+                manifest = self.get_backup_manifest(file_path)
+                if manifest is not None:
+                    new_entries[cache_key] = manifest
             if manifest is None:
                 logger.debug(f"跳过无效备份文件: {filename}")
                 continue
 
-            stat = os.stat(file_path)
             backup_files.append(
                 {
                     "filename": filename,
-                    "size": stat.st_size,
-                    "created_at": stat.st_mtime,
+                    "size": file_stat.st_size,
+                    "created_at": file_stat.st_mtime,
                     "type": manifest.get("origin", "exported"),
                     "astrbot_version": manifest.get("astrbot_version", "未知"),
                     "exported_at": manifest.get("exported_at"),
                 }
             )
+
+        with cache_lock:
+            if getattr(self, "_manifest_cache_dir", None) == self.backup_dir:
+                cache = self._manifest_cache
+                cache.update(new_entries)
+                for stale_key in list(cache.keys()):
+                    if stale_key not in active_keys:
+                        cache.pop(stale_key, None)
 
         backup_files.sort(key=lambda x: x["created_at"], reverse=True)
         start = (page - 1) * page_size
@@ -225,6 +259,32 @@ class BackupService:
             "page": page,
             "page_size": page_size,
         }
+
+    def list_backups(self, *, page: int, page_size: int) -> dict:
+        if page < 1 or page_size < 1:
+            raise BackupServiceError("Page and page size must be positive")
+        self.ensure_cleanup_task_started()
+        return self._scan_backups(page=page, page_size=page_size)
+
+    async def list_backups_async(self, *, page: int, page_size: int) -> dict:
+        """List backup archives without blocking the event loop on ZIP scans.
+
+        Args:
+            page: 1-based page index.
+            page_size: Number of items per page.
+
+        Returns:
+            Paginated backup archive listing dict.
+
+        Raises:
+            BackupServiceError: If page or page_size is not positive.
+        """
+        if page < 1 or page_size < 1:
+            raise BackupServiceError("Page and page size must be positive")
+        self.ensure_cleanup_task_started()
+        return await asyncio.to_thread(
+            self._scan_backups, page=page, page_size=page_size
+        )
 
     def export_backup(self) -> dict:
         task_id = str(uuid.uuid4())

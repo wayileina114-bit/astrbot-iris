@@ -1,12 +1,10 @@
 import {
-  createHighlighter,
+  SHIKI_THEMES,
+  escapeHtml,
   normalizeLimitedShikiLanguage,
-} from "./shikiLimitedBundle";
+} from "./shikiMeta";
 
-export const SHIKI_THEMES = {
-  light: "github-light",
-  dark: "github-dark",
-};
+export { SHIKI_THEMES, escapeHtml };
 
 let highlighterPromise;
 
@@ -14,27 +12,48 @@ function normalizeLanguage(language) {
   return normalizeLimitedShikiLanguage(language);
 }
 
-export function escapeHtml(value = "") {
-  return String(value)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+function resolveThemesForColorMode(colorMode = "auto") {
+  if (colorMode === "dark") return [SHIKI_THEMES.dark];
+  if (colorMode === "light") return [SHIKI_THEMES.light];
+  return [SHIKI_THEMES.light, SHIKI_THEMES.dark];
 }
 
 export async function getShikiHighlighter() {
   if (!highlighterPromise) {
-    highlighterPromise = createHighlighter({
-      themes: Object.values(SHIKI_THEMES),
-    });
+    highlighterPromise = import("./shikiLimitedBundle").then(
+      ({ createHighlighter }) =>
+        createHighlighter({
+          themes: [],
+          langs: [],
+        }),
+    );
   }
 
   return highlighterPromise;
 }
 
-export async function ensureShikiLanguages() {
+export async function ensureShikiLanguages(
+  languages = [],
+  colorMode = "auto",
+) {
   const highlighter = await getShikiHighlighter();
+  const normalizedLangs = [
+    ...new Set(
+      (Array.isArray(languages) ? languages : [languages])
+        .map((lang) => normalizeLanguage(lang))
+        .filter((lang) => lang && lang !== "text"),
+    ),
+  ];
+  const requestedThemes = resolveThemesForColorMode(colorMode);
+
+  await Promise.all([
+    requestedThemes.length
+      ? highlighter.loadTheme(...requestedThemes)
+      : Promise.resolve(),
+    normalizedLangs.length
+      ? highlighter.loadLanguage(...normalizedLangs)
+      : Promise.resolve(),
+  ]);
 
   return highlighter;
 }

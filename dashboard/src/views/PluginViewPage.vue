@@ -1,6 +1,6 @@
 <script setup>
 import axios from "axios";
-import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRaw, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { pluginApi } from "@/api/v1";
 import { fetchWithAuth } from "@/api/http";
@@ -10,6 +10,7 @@ import { useCustomizerStore } from "@/stores/customizer";
 import { useShellBusStore } from "@/stores/shellBus";
 import { useDelayedLoading } from "@/utils/livingMotion";
 import { observeSession } from "@/utils/sessionBoundary";
+import { getHostBuildId, recordIframeBuildMeta } from "@/utils/buildMeta";
 
 const BRIDGE_CHANNEL = "astrbot-plugin-page";
 
@@ -25,8 +26,11 @@ const customizer = useCustomizerStore();
 const shellBus = useShellBusStore();
 
 const loading = ref(true);
-const showLoadProgress = useDelayedLoading(loading);
+const iframeVisualReady = ref(false);
+const showLoadProgress = useDelayedLoading(() => loading.value || !iframeVisualReady.value);
+let paletteOpenedFromIframe = false;
 const errorMessage = ref("");
+const preloadError = ref(null);
 const plugin = ref(null);
 const page = ref(null);
 const iframeSrc = ref("");
@@ -622,6 +626,7 @@ const handleHostBridgeMessage = (message) => {
 
   if (message.type === "astrbot:host:shortcut") {
     if (message.shortcut === "commandPalette") {
+      paletteOpenedFromIframe = !shellBus.commandPaletteOpen;
       shellBus.toggleCommandPalette();
     } else if (message.shortcut === "consoleDrawer") {
       shellBus.toggleConsoleDrawer();
@@ -629,7 +634,58 @@ const handleHostBridgeMessage = (message) => {
     return true;
   }
 
+  if (message.type === "iris:preload-error" || message.kind === "preload_error") {
+    const rawMsg =
+      typeof message.message === "string" && message.message.trim()
+        ? message.message.trim().slice(0, 240)
+        : "";
+    preloadError.value = {
+      message: rawMsg || tm("messages.pluginViewPreloadError"),
+    };
+    return true;
+  }
+
+  if (message.type === "iris:build-meta") {
+    const entry =
+      typeof message.entry === "string" && message.entry.trim()
+        ? message.entry.trim().slice(0, 64)
+        : `${pluginName.value}/${pageName.value}`;
+    const buildId =
+      typeof message.buildId === "string"
+        ? message.buildId.trim().slice(0, 128)
+        : "";
+    if (buildId && typeof recordIframeBuildMeta === "function") {
+      const expectedHostBuildId =
+        typeof getHostBuildId === "function" ? getHostBuildId() : "";
+      const meta = recordIframeBuildMeta(entry, buildId, expectedHostBuildId);
+      if (meta.changed || meta.hostMismatch) {
+        if (typeof console !== "undefined" && typeof console.warn === "function") {
+          console.warn("[PluginViewPage] iframe build-meta drift detected", {
+            entry: meta.entry,
+            previousBuildId: meta.previousBuildId,
+            buildId: meta.buildId,
+            expectedHostBuildId: expectedHostBuildId || undefined,
+            changed: meta.changed,
+            hostMismatch: meta.hostMismatch,
+          });
+        }
+        if (meta.changed) {
+          preloadError.value = {
+            message: tm("messages.pluginViewBuildUpdated"),
+          };
+        }
+      }
+    }
+    return true;
+  }
+
   return false;
+};
+
+const reloadPluginFrame = () => {
+  preloadError.value = null;
+  authGeneration.value += 1;
+  void loadPluginView(false);
 };
 
 const handleBridgeRequest = async (message) => {
@@ -892,6 +948,7 @@ const handleWindowMessage = (event) => {
 
   if (message.kind === "ready") {
     iframeReady = true;
+    iframeVisualReady.value = true;
     sendIframeContext();
     return;
   }
@@ -902,6 +959,7 @@ const handleWindowMessage = (event) => {
 };
 
 const handleIframeLoad = () => {
+  iframeVisualReady.value = true;
   if (!loading.value && plugin.value && page.value && iframeSrc.value) {
     sendHostCapabilities(activeViewEpoch);
     if (iframeReady) {
@@ -916,8 +974,11 @@ const loadPluginView = async (signedOut = false) => {
   const targetPage = pageName.value;
   activeViewEpoch += 1;
   iframeReady = false;
+  iframeVisualReady.value = false;
+  paletteOpenedFromIframe = false;
   loading.value = true;
   errorMessage.value = "";
+  preloadError.value = null;
   plugin.value = null;
   page.value = null;
   iframeSrc.value = "";
@@ -1029,7 +1090,7 @@ watch([locale, () => customizer.uiTheme, () => customizer.isDark], () => {
 });
 watch(
   () => shellBus.commandPaletteOpen,
-  (open) => {
+  (open, wasOpen) => {
     if (open && !loading.value && iframeReady && iframeSrc.value) {
       postToIframe(
         {
@@ -1039,6 +1100,36 @@ watch(
         },
         activeViewEpoch,
       );
+      return;
+    }
+    if (
+      wasOpen &&
+      !open &&
+      !loading.value &&
+      iframeSrc.value &&
+      (paletteOpenedFromIframe ||
+        document.activeElement === iframeRef.value ||
+        document.activeElement === document.body)
+    ) {
+      paletteOpenedFromIframe = false;
+      const returnEpoch = activeViewEpoch;
+      void nextTick(() => {
+        if (returnEpoch !== activeViewEpoch) return;
+        const frame = iframeRef.value;
+        try {
+          frame?.focus?.();
+        } catch {
+          // Ignore focus failures on sandboxed frames.
+        }
+        if (iframeReady) {
+          postToIframe(
+            {
+              type: "astrbot:plugin:focusRestore",
+            },
+            returnEpoch,
+          );
+        }
+      });
     }
   },
 );
@@ -1048,7 +1139,38 @@ watch(
   <div class="plugin-view-page">
     <div v-if="showLoadProgress" class="iris-load-bar" role="progressbar" aria-busy="true" :aria-label="tm('status.loading')" />
 
-    <div v-if="loading" class="plugin-view-state" />
+    <div v-if="preloadError" class="plugin-view-preload-banner" role="alert">
+      <span class="plugin-view-preload-banner__text">
+        {{ preloadError.message }}
+      </span>
+      <div class="plugin-view-preload-banner__actions">
+        <v-btn
+          size="small"
+          color="primary"
+          variant="tonal"
+          @click="reloadPluginFrame"
+        >
+          {{ tm("buttons.reload") }}
+        </v-btn>
+        <v-btn
+          size="small"
+          variant="text"
+          @click="preloadError = null"
+        >
+          {{ tm("buttons.close") }}
+        </v-btn>
+      </div>
+    </div>
+
+    <div v-if="loading" class="plugin-view-state">
+      <div class="plugin-view-skeleton" aria-hidden="true">
+        <div class="plugin-view-skeleton__bar plugin-view-skeleton__bar--title" />
+        <div class="plugin-view-skeleton__grid">
+          <div class="plugin-view-skeleton__card" />
+          <div class="plugin-view-skeleton__card" />
+        </div>
+      </div>
+    </div>
 
     <div v-else-if="errorMessage" class="plugin-view-state">
       <v-alert type="error" variant="tonal" class="ma-6">
@@ -1056,17 +1178,30 @@ watch(
       </v-alert>
     </div>
 
-    <iframe
-      v-else
-      ref="iframeRef"
-      :key="authGeneration"
-      :src="iframeSrc"
-      :title="localizedPageTitle"
-      class="plugin-view-frame"
-      referrerpolicy="no-referrer"
-      sandbox="allow-scripts allow-forms allow-downloads"
-      @load="handleIframeLoad"
-    ></iframe>
+    <div v-else class="plugin-view-frame-shell">
+      <div
+        v-if="!iframeVisualReady"
+        class="plugin-view-skeleton plugin-view-skeleton--overlay"
+        aria-hidden="true"
+      >
+        <div class="plugin-view-skeleton__bar plugin-view-skeleton__bar--title" />
+        <div class="plugin-view-skeleton__grid">
+          <div class="plugin-view-skeleton__card" />
+          <div class="plugin-view-skeleton__card" />
+        </div>
+      </div>
+      <iframe
+        ref="iframeRef"
+        :key="authGeneration"
+        :src="iframeSrc"
+        :title="localizedPageTitle"
+        class="plugin-view-frame"
+        :class="{ 'is-ready': iframeVisualReady }"
+        referrerpolicy="no-referrer"
+        sandbox="allow-scripts allow-forms allow-downloads"
+        @load="handleIframeLoad"
+      ></iframe>
+    </div>
   </div>
 </template>
 
@@ -1081,11 +1216,88 @@ watch(
   flex-direction: column;
 }
 
+.plugin-view-frame-shell {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
 .plugin-view-frame {
   width: 100%;
   flex: 1;
   border: 0;
   background: transparent;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.plugin-view-frame.is-ready {
+  opacity: 1;
+}
+
+.plugin-view-skeleton {
+  width: min(760px, 90%);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 28px 24px;
+}
+
+.plugin-view-skeleton--overlay {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.plugin-view-skeleton__bar,
+.plugin-view-skeleton__card {
+  border-radius: 12px;
+  background: linear-gradient(
+    90deg,
+    rgba(128, 136, 160, 0.08) 25%,
+    rgba(128, 136, 160, 0.16) 50%,
+    rgba(128, 136, 160, 0.08) 75%
+  );
+  background-size: 200% 100%;
+  animation: plugin-skeleton-shimmer 1.6s ease-in-out infinite;
+}
+
+.plugin-view-skeleton__bar--title {
+  height: 22px;
+  width: 38%;
+}
+
+.plugin-view-skeleton__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.plugin-view-skeleton__card {
+  height: 112px;
+}
+
+@keyframes plugin-skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plugin-view-frame {
+    transition: none;
+  }
+  .plugin-view-skeleton__bar,
+  .plugin-view-skeleton__card {
+    animation: none;
+  }
 }
 
 .plugin-view-state {
@@ -1094,5 +1306,30 @@ watch(
   align-items: center;
   justify-content: center;
   gap: 12px;
+}
+
+.plugin-view-preload-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--obs-surface, rgba(var(--v-theme-surface), 0.96));
+  border-bottom: 1px solid var(--obs-edge-strong, rgba(var(--v-theme-on-surface), 0.14));
+  color: var(--obs-ink, rgb(var(--v-theme-on-surface)));
+  font-size: 13px;
+  z-index: 5;
+}
+
+.plugin-view-preload-banner__text {
+  flex: 1;
+  min-width: 0;
+}
+
+.plugin-view-preload-banner__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 </style>

@@ -309,6 +309,8 @@
     "pluginDisabled": "This plugin is closed. Open it before accessing its view.",
     "pluginViewNotFound": "Plugin view not found",
     "pluginViewLoadFailed": "Failed to load the plugin view",
+    "pluginViewPreloadError": "Plugin view assets failed to load (the app may have been updated). Click Reload to retry.",
+    "pluginViewBuildUpdated": "A newer plugin view bundle was detected. Click Reload to refresh cleanly.",
     "missingMarketPluginId": "This source record is missing legal plugin identifiers, so it cannot be installed from the market",
     "sourceBindSuccess": "Plugin source updated",
     "validatingPlugin": "Validating plugin...",

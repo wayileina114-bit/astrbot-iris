@@ -90,7 +90,7 @@ async def test_lifecycle_drains_stats_before_disposal(tmp_path, monkeypatch, met
     assert app.dashboard_shutdown_event.is_set()
     restart.assert_not_called()
     if method == "restart":
-        thread.assert_called_once_with(target=restart, name="restart", daemon=True)
+        thread.assert_called_once_with(target=restart, name="restart", daemon=False)
         thread.return_value.start.assert_called_once_with()
     else:
         thread.assert_not_called()

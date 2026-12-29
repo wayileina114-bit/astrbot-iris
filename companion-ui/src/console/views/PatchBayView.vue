@@ -4,7 +4,21 @@ import { Check as ReceiptCheck } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ArrowUpRight, Check, Copy, Cpu, RefreshCw, Save, Search, SlidersHorizontal, X } from '@lucide/vue';
 import type { PluginBridge, ThemePolarity } from '@shared/bridge';
-import { formatApiState } from '@shared/labels';
+import {
+  acknowledgePendingWrite,
+  classifySettingsSaveError,
+  classifySettingsSaveResponse,
+  clearPendingWrite,
+  clearPersistedFieldDraft,
+  clearPersistedSettingsScope,
+  getPendingWrite,
+  getPersistedFieldDraft,
+  reconcilePendingWrite,
+  setPendingWrite,
+  setPersistedFieldDraft,
+  type PendingWriteRecord,
+  type SettingsSaveOutcome,
+} from '@shared/settingsOutcome';
 import type { ModelRoutesSnapshot, SettingsSnapshot } from '@shared/types';
 import StatusLed from '@shared/components/StatusLed.vue';
 import OdSelect from '@shared/components/OdSelect.vue';
@@ -14,6 +28,7 @@ const props = defineProps<{
   bridgeReady?: boolean;
   refreshNonce?: number;
   theme?: ThemePolarity;
+  scopeKey?: string;
 }>();
 
 const emit = defineEmits<{
@@ -24,6 +39,8 @@ const emit = defineEmits<{
 interface EditableMeta {
   section: string;
   revision: string | number | undefined;
+  appliedRevision?: string | number | null;
+  reloadState?: string;
   fieldId: string;
   field: any;
 }
@@ -42,15 +59,30 @@ const { copied, copy } = useCopyFeedback();
 const errorText = ref('');
 const lastReadTime = ref('');
 const editableIndex = ref<Record<string, EditableMeta>>({});
+const editableIndexLoaded = ref(false);
+const editableIndexLoadingCount = ref(0);
+const editableIndexLoading = computed(() => editableIndexLoadingCount.value > 0);
 const failedSections = ref<string[]>([]);
 const isStale = ref(false);
 const editValue = ref('');
+const conflictNotice = ref('');
+const reloadWarning = ref('');
+const saveErrorNotice = ref('');
+const submitLocked = ref(false);
+const pendingRecord = ref<PendingWriteRecord | null>(null);
+const canAcknowledgePending = ref(false);
+const lastOutcome = ref<SettingsSaveOutcome | null>(null);
+let editableIndexEpoch = 0;
+const loadedSections = new Set<string>();
+const sectionByPath = new Map<string, string>();
+const sectionInflight = new Map<string, Promise<boolean>>();
+const effectiveScope = computed(() => props.scopeKey || 'default');
 
 const isLight = computed(() => props.theme === 'light');
 const PALETTE = computed(() =>
   isLight.value
-    ? ['#4652E0', '#0A8AA3', '#B87324', '#12A150', '#BE185D', '#6D28D9', '#D9482B']
-    : ['#8B96FF', '#63E6F0', '#F0BD6E', '#3DD68C', '#F472B6', '#B392FF', '#FF7A59'],
+    ? ['#4056CC', '#087C92', '#6945BB', '#137967', '#425D88', '#9046A3', '#0072B2']
+    : ['#94A4FF', '#63E6F0', '#B392FF', '#66D9B7', '#9EC1DD', '#DA9AEE', '#71B7FF'],
 );
 const FAULT_COLOR = computed(() => (isLight.value ? '#C03A20' : '#FF7A59'));
 const WARN_COLOR = computed(() => (isLight.value ? '#9A5B14' : '#F5A524'));
@@ -147,7 +179,7 @@ const catalog = computed(() => {
         task: r.task || r.id || '任务',
         group: g.name,
         model: r.model || r.note || '—',
-        provider: r.provider || '继承默认',
+        provider: r.provider || (stateKey === 'direct' ? '直接指定模型' : '继承默认'),
         state: r.state,
         path: r.path,
         fault: FAULTS.has(stateKey),
@@ -157,8 +189,21 @@ const catalog = computed(() => {
   }
   return rows;
 });
+const displayMode = ref<'diagram' | 'list'>(window.innerWidth <= 960 ? 'list' : 'diagram');
+const statusFilter = ref('all');
+function matchesFilter(r: (typeof catalog.value)[number], id: string) {
+  if (id === 'issues') return r.fault || r.warn;
+  if (id === 'direct') return r.state === 'direct' || (r.state === 'loaded' && r.moduleId !== 'global');
+  return id === 'all' || r.state === id;
+}
+const filters = computed(() => [
+  { id: 'all', label: '全部任务', count: catalog.value.length },
+  { id: 'automatic', label: '继承默认', count: catalog.value.filter(r => r.state === 'automatic').length },
+  { id: 'direct', label: '独立覆盖', count: catalog.value.filter(r => matchesFilter(r, 'direct')).length },
+  { id: 'issues', label: '存在异常', count: catalog.value.filter(r => r.fault || r.warn).length },
+]);
 const allRoutes = computed(() => {
-  const rows = catalog.value;
+  const rows = catalog.value.filter(r => matchesFilter(r, statusFilter.value));
   const q = search.value.trim().toLowerCase();
   return q ? rows.filter((r) => `${r.task} ${r.group} ${r.model} ${r.provider}`.toLowerCase().includes(q)) : rows;
 });
@@ -262,14 +307,19 @@ const sheetProviders = computed(() => {
 });
 const visibleLedger = computed(() => fullList.value ? filteredRows.value : sheet.value);
 function turn(next: number) {
+  if (isEditDirty.value || saving.value) return;
   page.value = Math.min(pages.value, Math.max(1, next));
   activeJack.value = providerFilter.value;
 }
 function selectProvider(id: string | null) {
+  if (isEditDirty.value || saving.value) {
+    emit('toast', 'warn', '请先保存或关闭当前编辑');
+    return;
+  }
   providerFilter.value = providerFilter.value === id ? null : id;
   turn(1);
 }
-watch(search, () => selectProvider(null));
+watch([search, statusFilter], () => selectProvider(null));
 watch(providerJacks, providers => {
   if (!providers.some(p => p.id === providerFilter.value)) providerFilter.value = null;
   page.value = Math.min(page.value, pages.value);
@@ -348,7 +398,7 @@ const selectedRoute = computed(() =>
 
 const selectedEditable = computed<EditableMeta | null>(() => {
   const r = selectedRoute.value;
-  if (!r || !r.path || r.owner !== '猫猫陪伴') return null;
+  if (!r || !r.path || r.group === 'GLOBAL') return null;
   return editableIndex.value[r.path] || null;
 });
 
@@ -378,13 +428,150 @@ const selectedBaseline = computed(() => {
   return raw == null ? '' : String(raw);
 });
 
-const isEditDirty = computed(() => Boolean(selectedEditable.value) && editValue.value !== selectedBaseline.value);
+const selectedKnownSection = computed(() => {
+  const path = selectedRoute.value?.path;
+  if (!path) return '';
+  return editableIndex.value[path]?.section || sectionByPath.get(path) || '';
+});
 
-watch(selectedEditable, (meta, prev) => {
-  if (meta && prev && meta.fieldId === prev.fieldId && editValue.value !== String(prev.field?.value ?? prev.field?.current ?? '')) {
-    return;
+const selectedPersistedDraft = computed(() => {
+  const path = selectedRoute.value?.path;
+  if (!path || selectedRoute.value?.group === 'GLOBAL') return undefined;
+  return getPersistedFieldDraft(
+    effectiveScope.value,
+    selectedKnownSection.value,
+    path,
+    selectedEditable.value?.revision,
+  );
+});
+
+const isEditDirty = computed(() => {
+  if (selectedEditable.value) {
+    return editValue.value !== selectedBaseline.value;
   }
-  editValue.value = meta ? String(meta.field?.value ?? meta.field?.current ?? '') : '';
+  return Boolean(selectedPersistedDraft.value);
+});
+
+let syncingDraftFromStore = false;
+
+function hydrateEditorForSelectedRoute() {
+  const route = selectedRoute.value;
+  const meta = selectedEditable.value;
+  syncingDraftFromStore = true;
+  try {
+    if (!route || !route.path || route.group === 'GLOBAL') {
+      editValue.value = '';
+      conflictNotice.value = '';
+      reloadWarning.value = '';
+      saveErrorNotice.value = '';
+      submitLocked.value = false;
+      pendingRecord.value = null;
+      canAcknowledgePending.value = false;
+      lastOutcome.value = null;
+      return;
+    }
+    const sec = meta?.section || sectionByPath.get(route.path) || '';
+    const pending = getPendingWrite(effectiveScope.value, sec, route.path);
+    const persisted = getPersistedFieldDraft(
+      effectiveScope.value,
+      sec,
+      route.path,
+      meta?.revision,
+    );
+
+    pendingRecord.value = pending ?? null;
+    if (pending) {
+      lastOutcome.value = pending.outcomeKind;
+      saveErrorNotice.value = '';
+      if (pending.outcomeKind === 'conflict') {
+        conflictNotice.value = pending.notice;
+        reloadWarning.value = '';
+        submitLocked.value =
+          pending.reconcileStatus === 'field_missing' ||
+          pending.reconcileStatus === 'value_diverged';
+        canAcknowledgePending.value = Boolean(pending.allowAcknowledge);
+      } else {
+        reloadWarning.value = pending.notice;
+        conflictNotice.value = '';
+        submitLocked.value = true;
+        canAcknowledgePending.value = Boolean(pending.allowAcknowledge);
+      }
+    } else {
+      conflictNotice.value = '';
+      reloadWarning.value = '';
+      submitLocked.value = false;
+      canAcknowledgePending.value = false;
+      if (persisted?.outcome === 'save_failed') {
+        saveErrorNotice.value = persisted.notice || '';
+        lastOutcome.value = 'save_failed';
+      } else {
+        saveErrorNotice.value = '';
+        lastOutcome.value = null;
+      }
+    }
+
+    if (meta) {
+      const baseline = String(meta.field?.value ?? meta.field?.current ?? '');
+      editValue.value = persisted ? String(persisted.value ?? '') : baseline;
+    } else if (persisted) {
+      // Partial section failure temporarily made selectedEditable null: NEVER discard user input!
+      editValue.value = String(persisted.value ?? '');
+    } else {
+      editValue.value = '';
+    }
+  } finally {
+    syncingDraftFromStore = false;
+  }
+}
+
+watch(editValue, (val) => {
+  if (syncingDraftFromStore) return;
+  const route = selectedRoute.value;
+  if (!route || !route.path || route.group === 'GLOBAL') return;
+  const meta = selectedEditable.value;
+  const sec = meta?.section || sectionByPath.get(route.path) || 'unknown';
+  const baseline = meta ? String(meta.field?.value ?? meta.field?.current ?? '') : null;
+  if (baseline !== null && val === baseline) {
+    // Clearing editable draft NEVER clears any active PendingWriteRecord.
+    clearPersistedFieldDraft(effectiveScope.value, sec, route.path);
+  } else {
+    setPersistedFieldDraft(
+      effectiveScope.value,
+      sec,
+      route.path,
+      meta?.revision ?? selectedPersistedDraft.value?.baseRevision ?? '',
+      val,
+      {
+        outcome: saveErrorNotice.value ? 'save_failed' : undefined,
+        notice: saveErrorNotice.value || undefined,
+      },
+    );
+  }
+});
+
+watch(selectedRoute, (route, prev) => {
+  if (route?.id !== prev?.id) {
+    conflictNotice.value = '';
+    reloadWarning.value = '';
+    saveErrorNotice.value = '';
+    submitLocked.value = false;
+    pendingRecord.value = null;
+    canAcknowledgePending.value = false;
+    lastOutcome.value = null;
+    hydrateEditorForSelectedRoute();
+  }
+  if (route && route.path && route.group !== 'GLOBAL') {
+    const knownSec = sectionByPath.get(route.path) || editableIndex.value[route.path]?.section;
+    if (knownSec) {
+      void fetchSettingsSections([knownSec], false);
+    } else if (!editableIndexLoaded.value) {
+      void fetchSettingsSections(SETTINGS_SECTIONS, false);
+    }
+  }
+});
+
+watch(selectedEditable, () => {
+  hydrateEditorForSelectedRoute();
 });
 
 const participationDiag = computed(() => {
@@ -436,52 +623,343 @@ function fieldIdOf(f: any): string {
   return String(f?.path || f?.key || f?.id || '');
 }
 
-async function loadEditableIndex() {
-  if (!props.bridge) return;
-  const next: Record<string, EditableMeta> = {};
-  const failed: string[] = [];
-  const results = await Promise.allSettled(
-    SETTINGS_SECTIONS.map((sec) => props.bridge!.apiGet<SettingsSnapshot>('page/settings', { section: sec })),
-  );
-  if (disposed) return;
-  results.forEach((res, idx) => {
-    const sec = SETTINGS_SECTIONS[idx];
-    if (res.status !== 'fulfilled' || res.value?.state !== 'available' || !Array.isArray(res.value.fields)) {
-      failed.push(sec);
-      return;
+function fetchSingleSection(sec: string, epoch: number, scope: string, force: boolean): Promise<boolean> {
+  if (!props.bridge || disposed) return Promise.resolve(false);
+  if (!force && loadedSections.has(sec)) return Promise.resolve(true);
+  const inflightKey = `${scope}\0${epoch}\0${sec}`;
+  const existing = sectionInflight.get(inflightKey);
+  if (existing) return existing;
+
+  const job = props.bridge
+    .apiGet<SettingsSnapshot>('page/settings', { section: sec })
+    .then((res) => {
+      if (disposed || epoch !== editableIndexEpoch || scope !== effectiveScope.value) return false;
+      if (res?.state !== 'available' || !Array.isArray(res.fields)) {
+        // Remove stale entries for this section from editableIndex (persisted drafts remain intact!).
+        const cleaned: Record<string, EditableMeta> = {};
+        for (const [k, v] of Object.entries(editableIndex.value)) {
+          if (v.section !== sec) cleaned[k] = v;
+        }
+        editableIndex.value = cleaned;
+        loadedSections.delete(sec);
+        if (!failedSections.value.includes(sec)) {
+          failedSections.value = [...failedSections.value, sec];
+        }
+        return false;
+      }
+      const next: Record<string, EditableMeta> = {};
+      for (const [k, v] of Object.entries(editableIndex.value)) {
+        if (v.section !== sec) next[k] = v;
+      }
+      for (const f of res.fields) {
+        const id = fieldIdOf(f);
+        if (id) {
+          sectionByPath.set(id, sec);
+          next[id] = {
+            section: sec,
+            revision: res.revision,
+            appliedRevision: res.applied_revision ?? null,
+            reloadState: typeof res.reload_state === 'string' ? res.reload_state : undefined,
+            fieldId: id,
+            field: f,
+          };
+        }
+      }
+      editableIndex.value = next;
+      loadedSections.add(sec);
+      failedSections.value = failedSections.value.filter((s) => s !== sec);
+      return true;
+    })
+    .catch(() => {
+      if (disposed || epoch !== editableIndexEpoch || scope !== effectiveScope.value) return false;
+      const cleaned: Record<string, EditableMeta> = {};
+      for (const [k, v] of Object.entries(editableIndex.value)) {
+        if (v.section !== sec) cleaned[k] = v;
+      }
+      editableIndex.value = cleaned;
+      loadedSections.delete(sec);
+      if (!failedSections.value.includes(sec)) {
+        failedSections.value = [...failedSections.value, sec];
+      }
+      return false;
+    })
+    .finally(() => {
+      if (sectionInflight.get(inflightKey) === job) {
+        sectionInflight.delete(inflightKey);
+      }
+    });
+
+  sectionInflight.set(inflightKey, job);
+  return job;
+}
+
+async function fetchSettingsSections(
+  sections: readonly string[],
+  force = false,
+): Promise<boolean> {
+  if (!props.bridge || disposed) return false;
+  const uniqueSections = Array.from(new Set(sections)).filter(Boolean);
+  if (!uniqueSections.length) return true;
+  const epoch = editableIndexEpoch;
+  const scope = effectiveScope.value;
+  editableIndexLoadingCount.value += 1;
+  try {
+    const outcomes = await Promise.all(
+      uniqueSections.map((sec) => fetchSingleSection(sec, epoch, scope, force)),
+    );
+    if (disposed || epoch !== editableIndexEpoch || scope !== effectiveScope.value) return false;
+    if (uniqueSections.length === SETTINGS_SECTIONS.length) {
+      editableIndexLoaded.value = true;
     }
-    for (const f of res.value.fields) {
-      const id = fieldIdOf(f);
-      if (id) next[id] = { section: sec, revision: res.value.revision, fieldId: id, field: f };
+    return outcomes.every(Boolean);
+  } finally {
+    editableIndexLoadingCount.value = Math.max(0, editableIndexLoadingCount.value - 1);
+  }
+}
+
+async function loadEditableIndex(onlySections?: readonly string[]): Promise<boolean> {
+  const targets = onlySections?.length ? onlySections : SETTINGS_SECTIONS;
+  return fetchSettingsSections(targets, true);
+}
+
+function rebaseOrClearDraft(meta: EditableMeta, path: string) {
+  const serverVal = String(meta.field?.value ?? meta.field?.current ?? '');
+  const persisted = getPersistedFieldDraft(effectiveScope.value, meta.section, path);
+  if (persisted) {
+    if (String(persisted.value ?? '') === serverVal) {
+      clearPersistedFieldDraft(effectiveScope.value, meta.section, path);
+      syncingDraftFromStore = true;
+      editValue.value = serverVal;
+      syncingDraftFromStore = false;
+    } else {
+      setPersistedFieldDraft(
+        effectiveScope.value,
+        meta.section,
+        path,
+        meta.revision,
+        persisted.value,
+      );
+      syncingDraftFromStore = true;
+      editValue.value = String(persisted.value ?? '');
+      syncingDraftFromStore = false;
     }
+  } else {
+    syncingDraftFromStore = true;
+    editValue.value = serverVal;
+    syncingDraftFromStore = false;
+  }
+}
+
+function resolvePostRefreshRecovery(routesOk: boolean, indexOk: boolean) {
+  if (!routesOk || !indexOk) return;
+  const route = selectedRoute.value;
+  const meta = selectedEditable.value;
+  const sec = meta?.section || selectedKnownSection.value;
+  const pending = route?.path
+    ? getPendingWrite(effectiveScope.value, sec, route.path)
+    : undefined;
+
+  if (pending) {
+    const rec = reconcilePendingWrite(pending, {
+      fieldFound: Boolean(meta),
+      currentValue: meta ? (meta.field?.value ?? meta.field?.current) : undefined,
+      currentRevision: meta?.revision,
+      appliedRevision: meta?.appliedRevision,
+      reloadState: meta?.reloadState,
+    });
+    saveErrorNotice.value = '';
+    if (rec.status === 'verified_match') {
+      pendingRecord.value = null;
+      canAcknowledgePending.value = false;
+      conflictNotice.value = '';
+      reloadWarning.value = '';
+      submitLocked.value = false;
+      lastOutcome.value = null;
+      if (route?.path && meta) rebaseOrClearDraft(meta, route.path);
+    } else {
+      pendingRecord.value = pending;
+      submitLocked.value = true;
+      canAcknowledgePending.value = rec.allowAcknowledge;
+      lastOutcome.value = pending.outcomeKind;
+      if (pending.outcomeKind === 'conflict') {
+        conflictNotice.value = rec.notice;
+        reloadWarning.value = '';
+      } else {
+        reloadWarning.value = rec.notice;
+        conflictNotice.value = '';
+      }
+      if (route?.path && meta) rebaseOrClearDraft(meta, route.path);
+    }
+    return;
+  }
+
+  pendingRecord.value = null;
+  canAcknowledgePending.value = false;
+  conflictNotice.value = '';
+  reloadWarning.value = '';
+  saveErrorNotice.value = '';
+  submitLocked.value = false;
+  lastOutcome.value = null;
+  if (route?.path && meta) {
+    rebaseOrClearDraft(meta, route.path);
+  }
+}
+
+function acknowledgePending() {
+  const route = selectedRoute.value;
+  if (!route?.path || !canAcknowledgePending.value || saving.value) return;
+  const meta = selectedEditable.value;
+  const sec = meta?.section || selectedKnownSection.value;
+  acknowledgePendingWrite(effectiveScope.value, sec, route.path);
+  pendingRecord.value = null;
+  canAcknowledgePending.value = false;
+  submitLocked.value = false;
+  conflictNotice.value = '';
+  reloadWarning.value = '';
+  lastOutcome.value = null;
+  if (meta) {
+    rebaseOrClearDraft(meta, route.path);
+  }
+}
+
+async function reloadAfterConflict() {
+  if (saving.value) return;
+  const sec = selectedKnownSection.value;
+  const { routesOk, indexOk } = await load({
+    manual: false,
+    refreshSections: sec ? [sec] : 'selected',
+    allowWhenDirty: true,
   });
-  editableIndex.value = next;
-  failedSections.value = failed;
+  if (disposed) return;
+  resolvePostRefreshRecovery(routesOk, indexOk);
+}
+
+async function verifyAfterReloadFailure() {
+  if (saving.value) return;
+  const sec = selectedKnownSection.value;
+  const { routesOk, indexOk } = await load({
+    manual: true,
+    refreshSections: sec ? [sec] : 'selected',
+    allowWhenDirty: true,
+  });
+  if (disposed) return;
+  resolvePostRefreshRecovery(routesOk, indexOk);
+}
+
+function closeQuickBar() {
+  if (saving.value) return;
+  const route = selectedRoute.value;
+  if (route?.path) {
+    // Abandon editable draft ONLY — NEVER clear any active PendingWriteRecord, lock, or warning!
+    clearPersistedFieldDraft(effectiveScope.value, selectedKnownSection.value, route.path);
+  }
+  saveErrorNotice.value = '';
+  syncingDraftFromStore = true;
+  editValue.value = selectedBaseline.value;
+  syncingDraftFromStore = false;
+  activeJack.value = providerFilter.value;
 }
 
 async function saveQuickRoute() {
   const meta = selectedEditable.value;
-  if (!props.bridge || !meta || !isEditDirty.value || saving.value) return;
+  if (!props.bridge || !meta || !isEditDirty.value || saving.value || submitLocked.value) return;
   const target = selectedRoute.value?.task || meta.fieldId;
+  const submittedValue = editValue.value;
+  const scope = effectiveScope.value;
   saved.reset();
+  conflictNotice.value = '';
+  reloadWarning.value = '';
+  saveErrorNotice.value = '';
+  canAcknowledgePending.value = false;
   saving.value = true;
   try {
     const res = await props.bridge.apiPost<SettingsSnapshot>('page/settings', {
       section: meta.section,
       revision: meta.revision,
-      changes: { [meta.fieldId]: editValue.value },
+      changes: { [meta.fieldId]: submittedValue },
     });
-    if (disposed) return;
-    if (res?.state === 'saved' || res?.state === 'available') {
-      emit('toast', 'ok', res.state === 'saved' ? `已更新「${target}」并重载插件` : `「${target}」配置未变化`);
+    if (disposed || scope !== effectiveScope.value) return;
+    const classified = classifySettingsSaveResponse(res, target);
+    lastOutcome.value = classified.outcome;
+    emit('toast', classified.toastTone, classified.toastText);
+
+    if (classified.outcome === 'saved' || classified.outcome === 'available') {
+      clearPersistedFieldDraft(scope, meta.section, meta.fieldId);
+      clearPendingWrite(scope, meta.section, meta.fieldId);
+      pendingRecord.value = null;
+      canAcknowledgePending.value = false;
+      submitLocked.value = false;
       saved.confirm();
       emit('saved');
-      await load();
+      // Single coordinated refresh targeting ONLY the known owning section (1 GET).
+      await load({
+        manual: false,
+        refreshSections: [meta.section],
+        allowWhenDirty: true,
+      });
+    } else if (classified.outcome === 'conflict') {
+      conflictNotice.value = classified.notice;
+      submitLocked.value = false;
+      canAcknowledgePending.value = false;
+      pendingRecord.value = setPendingWrite({
+        scope,
+        section: meta.section,
+        fieldPath: meta.fieldId,
+        baselineRevision: meta.revision,
+        submittedValue,
+        outcomeKind: 'conflict',
+        reloadUnconfirmed: false,
+        notice: classified.notice,
+      });
+      setPersistedFieldDraft(scope, meta.section, meta.fieldId, meta.revision, submittedValue);
+    } else if (classified.outcome === 'save_failed') {
+      saveErrorNotice.value = classified.notice;
+      submitLocked.value = false;
+      setPersistedFieldDraft(scope, meta.section, meta.fieldId, meta.revision, submittedValue, {
+        outcome: 'save_failed',
+        notice: classified.notice,
+      });
     } else {
-      emit('toast', 'warn', `保存未完成：${formatApiState(res?.state)}`);
+      // saved_reload_failed, timeout, or unknown: record decoupled PendingWriteRecord and NEVER auto-POST.
+      reloadWarning.value = classified.notice;
+      submitLocked.value = true;
+      canAcknowledgePending.value = false;
+      pendingRecord.value = setPendingWrite({
+        scope,
+        section: meta.section,
+        fieldPath: meta.fieldId,
+        baselineRevision: meta.revision,
+        submittedValue,
+        outcomeKind:
+          classified.outcome === 'saved_reload_failed'
+            ? 'saved_reload_failed'
+            : classified.outcome === 'timeout'
+              ? 'timeout'
+              : 'unknown',
+        reloadUnconfirmed: classified.outcome === 'saved_reload_failed',
+        notice: classified.notice,
+      });
+      setPersistedFieldDraft(scope, meta.section, meta.fieldId, meta.revision, submittedValue);
     }
-  } catch {
-    emit('toast', 'err', '保存失败，请确认插件接口已就绪');
+  } catch (err) {
+    if (disposed || scope !== effectiveScope.value) return;
+    const classified = classifySettingsSaveError(err, target);
+    lastOutcome.value = classified.outcome;
+    reloadWarning.value = classified.notice;
+    submitLocked.value = true;
+    canAcknowledgePending.value = false;
+    pendingRecord.value = setPendingWrite({
+      scope,
+      section: meta.section,
+      fieldPath: meta.fieldId,
+      baselineRevision: meta.revision,
+      submittedValue,
+      outcomeKind: classified.outcome === 'timeout' ? 'timeout' : 'unknown',
+      reloadUnconfirmed: false,
+      notice: classified.notice,
+    });
+    setPersistedFieldDraft(scope, meta.section, meta.fieldId, meta.revision, submittedValue);
+    emit('toast', classified.toastTone, classified.toastText);
   } finally {
     saving.value = false;
   }
@@ -494,56 +972,129 @@ function selectRouteJack(id: string) {
 }
 
 async function revealRoute(event: MouseEvent, id: string) {
+  if (saving.value || isEditDirty.value) {
+    emit('toast', 'warn', '请先保存或关闭当前编辑');
+    return;
+  }
   const panel = (event.currentTarget as HTMLElement).closest('.pb-wrap');
   selectRouteJack(id);
   await nextTick();
-  if (panel?.isConnected) panel.scrollIntoView({
-    block: 'start',
-    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
-  });
+  const editor = panel?.querySelector<HTMLElement>('.pb-quick-bar');
+  editor?.focus({ preventScroll: true });
 }
 
 let disposed = false;
-onBeforeUnmount(() => { disposed = true; });
+const SCOPE_RESET_EVENTS = ['iris:auth-changed', 'iris:session-reset'];
+function onScopeReset() {
+  clearPersistedSettingsScope(effectiveScope.value);
+  editableIndexEpoch += 1;
+  loadedSections.clear();
+  sectionInflight.clear();
+  sectionByPath.clear();
+  editableIndexLoaded.value = false;
+  editableIndex.value = {};
+  failedSections.value = [];
+  conflictNotice.value = '';
+  reloadWarning.value = '';
+  saveErrorNotice.value = '';
+  submitLocked.value = false;
+  pendingRecord.value = null;
+  canAcknowledgePending.value = false;
+  lastOutcome.value = null;
+}
 
-async function load(manual = false) {
-  if (disposed) return;
-  if (!props.bridge || loading.value) return;
+onBeforeUnmount(() => {
+  disposed = true;
+  for (const name of SCOPE_RESET_EVENTS) {
+    document.removeEventListener(name, onScopeReset);
+  }
+});
+
+interface LoadOptions {
+  manual?: boolean;
+  refreshSections?: readonly string[] | 'selected' | 'all' | 'none';
+  allowWhenDirty?: boolean;
+}
+
+async function load(
+  manualOrOpts: boolean | LoadOptions = false,
+): Promise<{ routesOk: boolean; indexOk: boolean }> {
+  const opts: LoadOptions =
+    typeof manualOrOpts === 'boolean' ? { manual: manualOrOpts } : manualOrOpts;
+  const manual = Boolean(opts.manual);
+  const allowWhenDirty = Boolean(opts.allowWhenDirty);
+  if (disposed || !props.bridge || loading.value) {
+    return { routesOk: false, indexOk: false };
+  }
+  if (manual && !allowWhenDirty && isEditDirty.value) {
+    emit('toast', 'warn', '已保留当前编辑，保存或撤销后可刷新模型分工');
+    return { routesOk: false, indexOk: false };
+  }
   if (manual) refreshed.reset();
   loading.value = true;
   errorText.value = '';
+  let routesOk = false;
+  let indexOk = true;
   try {
     const data = await props.bridge.apiGet<ModelRoutesSnapshot>('page/model-routes');
-    if (disposed) return;
+    if (disposed) return { routesOk: false, indexOk: false };
     if (data?.state === 'available') {
-      if (manual && isEditDirty.value) {
-        emit('toast', 'warn', '已保留当前编辑，保存或撤销后可刷新模型分工');
-        return;
-      }
+      routesOk = true;
       snapshot.value = data;
       lastReadTime.value = new Date().toLocaleTimeString();
-      await loadEditableIndex();
-      if (disposed) return;
+      editableIndexLoaded.value = false;
+      editableIndexEpoch += 1;
+      loadedSections.clear();
+      sectionInflight.clear();
       if (manual) refreshed.confirm();
       isStale.value = false;
-    } else throw new Error('unavailable');
+    } else {
+      throw new Error('unavailable');
+    }
   } catch {
-    if (disposed) return;
+    if (disposed) return { routesOk: false, indexOk: false };
     errorText.value = snapshot.value ? '模型配置刷新失败，上次读取 ' + lastReadTime.value : '暂时无法读取模型分工';
     isStale.value = Boolean(snapshot.value);
+    routesOk = false;
+    indexOk = false;
   } finally {
     loading.value = false;
     hasLoaded.value = true;
   }
+
+  if (routesOk && !disposed) {
+    const refreshSpec = opts.refreshSections ?? 'selected';
+    if (refreshSpec === 'none') {
+      indexOk = true;
+    } else if (Array.isArray(refreshSpec)) {
+      indexOk = await fetchSettingsSections(refreshSpec, true);
+    } else if (refreshSpec === 'all') {
+      indexOk = await fetchSettingsSections(SETTINGS_SECTIONS, true);
+    } else if (selectedRoute.value?.path && selectedRoute.value.group !== 'GLOBAL') {
+      const knownSec = selectedKnownSection.value;
+      indexOk = await fetchSettingsSections(
+        knownSec ? [knownSec] : SETTINGS_SECTIONS,
+        true,
+      );
+    } else {
+      // Read-only first paint with no editable route selected: 0 page/settings GETs!
+      indexOk = true;
+    }
+  }
+
+  return { routesOk, indexOk };
 }
 
 watch(() => props.refreshNonce, () => {
   if (saving.value || isEditDirty.value) emit('toast', 'warn', '已保留当前编辑，保存或撤销后可刷新模型分工');
-  else void load(true);
+  else void load({ manual: true, refreshSections: 'selected' });
 });
 onMounted(() => {
+  for (const name of SCOPE_RESET_EVENTS) {
+    document.addEventListener(name, onScopeReset);
+  }
   pbReduceMq?.addEventListener?.('change', onPbReducedMotion);
-  if (props.bridgeReady !== false) void load();
+  if (props.bridgeReady !== false) void load({ manual: false, refreshSections: 'none' });
 });
 
 onBeforeUnmount(() => {
@@ -553,7 +1104,7 @@ onBeforeUnmount(() => {
 watch(
   () => props.bridgeReady,
   (ready) => {
-    if (ready && !snapshot.value) void load();
+    if (ready && !snapshot.value) void load({ manual: false, refreshSections: 'none' });
   },
 );
 </script>
@@ -569,25 +1120,38 @@ watch(
       </form>
     </dialog>
     <!-- Polarity-Native Optical Patch Bay (Ceramic well in Light / Midnight slate in Dark) -->
-    <section class="pb-bay od-prism-top">
+    <div class="pb-work" :class="{ editing: selectedRoute }">
+    <div class="pb-main">
+    <section class="pb-bay">
       <div v-if="showProgress" class="iris-load-bar" role="progressbar" aria-busy="true" aria-label="正在加载模型配线" />
       <header class="pb-head">
         <div class="pb-title">
           <Cpu :size="15" />
-          <strong>MODEL PATCH BAY</strong>
-          <span class="mono pb-sub">{{ allRoutes.length }} JACKS · {{ providerJacks.length }} PROVIDERS</span>
+          <strong>任务与模型</strong>
+          <span class="pb-sub">{{ providerJacks.length }} 个提供商</span>
         </div>
         <div class="pb-tools">
+          <div class="pb-mode" role="group" aria-label="分工视图">
+            <button type="button" :aria-pressed="displayMode === 'diagram'" @click="displayMode = 'diagram'">配线</button>
+            <button type="button" :aria-pressed="displayMode === 'list'" @click="displayMode = 'list'">列表</button>
+          </div>
           <label class="pb-search">
             <Search :size="12" />
-            <input v-model="search" type="text" placeholder="检索任务或模型…" />
+            <input v-model="search" :disabled="saving || isEditDirty" aria-label="检索任务或模型" type="search" placeholder="检索任务或模型…" />
           </label>
-          <button type="button" class="pb-refresh" :disabled="loading" @click="load(true)">
+          <button type="button" class="pb-refresh" aria-label="刷新模型分工" :disabled="loading || saving || isEditDirty" @click="load(true)">
             <ReceiptCheck v-if="!loading && refreshed.done.value" class="motion-check motion-ok" :size="13"/><RefreshCw v-else :size="13" :class="{ 'is-spinning': loading }" />
           </button>
         </div>
       </header>
 
+      <div class="pb-filters" role="group" aria-label="路由状态">
+        <button v-for="f in filters" :key="f.id" type="button" :aria-pressed="statusFilter === f.id"
+          :disabled="saving || isEditDirty" :class="{ 'has-issues': f.id === 'issues' && f.count }"
+          @click="statusFilter = f.id">
+          {{ f.label }} <strong>{{ f.count }}</strong>
+        </button>
+      </div>
       <p v-if="errorText" class="pb-err mono" :class="{ 'is-stale': isStale }">{{ errorText }}</p>
 
       <div v-if="participationDiag" class="pb-diag" :class="`is-${participationDiag.tone}`" role="status">
@@ -598,61 +1162,6 @@ watch(
         </span>
       </div>
 
-      <!-- Quick Reassign Dock when a route jack is selected -->
-      <Transition name="pb-bar"><div v-if="selectedRoute" class="pb-fold"><div><div class="pb-quick-bar">
-        <div class="pb-quick-info">
-          <SlidersHorizontal :size="13" />
-          <strong>{{ selectedRoute.task }}</strong>
-          <button type="button" class="mono pb-quick-path pb-copy" :title="selectedRoute.path || selectedRoute.group" @click="copyText(selectedRoute.path || selectedRoute.group)">
-            <Check v-if="copied === (selectedRoute.path || selectedRoute.group)" class="motion-check motion-ok" :size="12"/><Copy v-else :size="12"/>
-            <span class="truncate">{{ selectedRoute.path || selectedRoute.group }}</span>
-          </button>
-        </div>
-        <div v-if="selectedEditable" class="pb-quick-controls">
-          <OdSelect
-            v-if="selectedIsSelect || selectedOptions.length > 0"
-            v-model="editValue" :disabled="saving"
-            class="pb-quick-sel"
-            :options="[
-              ...(!selectedOptions.some((o) => o.value === '') ? [{ label: '留空（继承默认）', value: '' }] : []),
-              ...selectedOptions,
-              ...(editValue && !selectedOptions.some((o) => o.value === editValue) ? [{ label: editValue, value: editValue }] : []),
-            ]"
-            :title="editValue || '继承默认'"
-          />
-          <input v-else v-model="editValue" :disabled="saving" class="od-input pb-quick-sel" type="text" :placeholder="selectedBaseline || '输入模型/提供商'" />
-          <button type="button" class="od-btn od-btn--sm od-btn--primary" :disabled="!isEditDirty || saving" @click="saveQuickRoute">
-            <ReceiptCheck v-if="!saving && saved.done.value" class="motion-check" :size="12"/><Save v-else :class="{ 'is-spinning': saving }" :size="12" /><span>{{ saving ? '保存中…' : saved.done.value ? '已保存' : '保存并重载' }}</span>
-          </button>
-          <button type="button" class="od-btn od-btn--sm od-btn--icon" aria-label="关闭" @click="activeJack = providerFilter">
-            <X :size="13" />
-          </button>
-        </div>
-        <div v-else class="pb-quick-readonly">
-          <span>{{
-            selectedRoute.group === 'GLOBAL'
-              ? '由宿主「配置文件 / 模型提供商」托管'
-              : loading ? '正在读取可调选项…'
-              : failedSections.length
-                ? '部分设置接口读取失败，请刷新重试'
-                : '该项需在对应模块设置中修改'
-          }}</span>
-          <button
-            v-if="selectedRoute.fault || selectedRoute.warn || selectedRoute.group === 'GLOBAL'"
-            type="button"
-            class="od-btn od-btn--sm pb-jump-btn"
-            @click="jumpToProvider(selectedRoute.provider)"
-          >
-            <span>前往服务商配置</span>
-            <ArrowUpRight :size="12" />
-          </button>
-          <button type="button" class="od-btn od-btn--sm od-btn--icon" aria-label="关闭" @click="activeJack = providerFilter">
-            <X :size="13" />
-          </button>
-        </div>
-      </div>
-
-      </div></div></Transition>
       <Transition name="motion-settle">
       <div v-if="!hasLoaded && !errorText && !sheet.length" key="pb-loading" />
       <div v-else key="pb-body">
@@ -660,13 +1169,15 @@ watch(
         <button v-if="providerFilter" type="button" class="od-btn od-btn--sm pb-clear" @click="selectProvider(null)">
           <span class="truncate">{{ providerFilter }}</span><X :size="12" /> 清除筛选
         </button>
-        <span v-else>组件配线 · {{ modules.length }} 个组件 / {{ sheet.length }} 个接口</span>
-        <span class="pb-range mono" aria-live="polite">{{ page }} / {{ pages }}</span>
-        <button class="od-btn od-btn--sm pb-prev" type="button" :disabled="page === 1" @click="turn(page - 1)">上一页</button>
-        <button class="od-btn od-btn--sm pb-next" type="button" :disabled="page === pages" @click="turn(page + 1)">下一页</button>
+        <span v-else>{{ modules.length }} 个组件 · {{ filteredRows.length }} 项</span>
+        <template v-if="pages > 1">
+          <span class="pb-range mono" aria-live="polite">{{ page }} / {{ pages }}</span>
+          <button class="od-btn od-btn--sm pb-prev" type="button" :disabled="saving || isEditDirty || page === 1" @click="turn(page - 1)">上一页</button>
+          <button class="od-btn od-btn--sm pb-next" type="button" :disabled="saving || isEditDirty || page === pages" @click="turn(page + 1)">下一页</button>
+        </template>
       </nav>
       <p v-else-if="!loading && !errorText" class="pb-empty">没有匹配的任务</p>
-      <div v-if="sheet.length" :key="page" class="pb-matrix">
+      <div v-if="sheet.length && displayMode === 'diagram'" :key="page" class="pb-matrix">
         <div class="pb-banks">
           <div v-for="block in patchCables.blocks" :key="block.bank.key" class="pb-slot" :style="{height: block.slot+'px'}">
             <div class="pb-bank" :class="{ 'is-open': opened.has(block.bank.key) }"
@@ -723,6 +1234,7 @@ watch(
             :d="c.d"
             fill="none"
             :stroke="c.color"
+            :stroke-dasharray="c.fault ? '5 4' : c.warn ? '2 4' : undefined"
             :stroke-width="cableFocus ? (c.lit ? 2.6 : 1) : 1.75"
             :stroke-opacity="cableFocus ? (c.lit ? 0.98 : 0.06) : 0.68"
             stroke-linecap="round"
@@ -790,7 +1302,7 @@ watch(
       </div>
 
       <!-- Provider filters below the compact mobile banks. -->
-      <div v-if="providerJacks.length" class="pb-chips">
+      <div v-if="providerJacks.length && displayMode === 'diagram'" class="pb-chips">
         <button
           type="button"
           class="pb-chip mono"
@@ -814,7 +1326,7 @@ watch(
       </Transition>
     </section>
 
-    <section v-if="filteredRows.length" class="pb-ledger" aria-label="模型分工列表">
+    <section v-if="filteredRows.length && displayMode === 'list'" class="pb-ledger" aria-label="模型分工列表">
       <header class="pb-ledger-head">
         <strong>路由明细</strong>
         <span class="mono">{{ visibleLedger.length }} 条</span>
@@ -828,7 +1340,7 @@ watch(
         </thead>
         <tbody>
           <tr v-for="r in visibleLedger" :key="r.id" class="pb-row" :class="{ 'is-selected': activeJack === r.id }" @click="revealRoute($event, r.id)">
-            <td><button class="pb-task" type="button" @click.stop="expandBank(r.moduleId, true); revealRoute($event, r.id)">{{ r.group }}</button></td>
+            <td><button class="pb-task" type="button" @click.stop="revealRoute($event, r.id)">{{ r.group }}</button></td>
             <td><button class="pb-task" type="button" @click.stop="revealRoute($event, r.id)">{{ r.task }}</button></td>
             <td class="mono">{{ r.model }}</td>
             <td>
@@ -859,11 +1371,105 @@ watch(
         </tbody>
       </table>
     </section>
+    </div>
+      <!-- Quick Reassign Dock when a route jack is selected -->
+      <Transition name="pb-bar"><div v-if="selectedRoute" class="pb-fold"><div><aside class="pb-quick-bar" tabindex="-1" aria-label="路由详情">
+        <div class="pb-quick-info">
+          <SlidersHorizontal :size="13" />
+          <small>{{ selectedRoute.group }} · {{ stateLabel(selectedRoute.state) }}</small>
+          <strong>{{ selectedRoute.task }}</strong>
+          <span>{{ selectedRoute.model }} · {{ selectedRoute.provider }}</span>
+          <button type="button" class="mono pb-quick-path pb-copy" :title="selectedRoute.path || selectedRoute.group" @click="copyText(selectedRoute.path || selectedRoute.group)">
+            <Check v-if="copied === (selectedRoute.path || selectedRoute.group)" class="motion-check motion-ok" :size="12"/><Copy v-else :size="12"/>
+            <span class="truncate">{{ selectedRoute.path || selectedRoute.group }}</span>
+          </button>
+        </div>
+        <div v-if="selectedEditable" class="pb-quick-controls">
+          <OdSelect
+            v-if="selectedIsSelect || selectedOptions.length > 0"
+            v-model="editValue" :disabled="saving"
+            class="pb-quick-sel"
+            :options="[
+              ...(!selectedOptions.some((o) => o.value === '') ? [{ label: '留空（继承默认）', value: '' }] : []),
+              ...selectedOptions,
+              ...(editValue && !selectedOptions.some((o) => o.value === editValue) ? [{ label: editValue, value: editValue }] : []),
+            ]"
+            :title="editValue || '继承默认'"
+          />
+          <input v-else v-model="editValue" :disabled="saving" class="od-input pb-quick-sel" type="text" :placeholder="selectedBaseline || '输入模型/提供商'" />
+          <button type="button" class="od-btn od-btn--sm od-btn--primary" :disabled="!isEditDirty || saving || submitLocked" @click="saveQuickRoute">
+            <ReceiptCheck v-if="!saving && saved.done.value" class="motion-check" :size="12"/><Save v-else :class="{ 'is-spinning': saving }" :size="12" /><span>{{ saving ? '保存中…' : submitLocked ? '请先刷新核对' : saved.done.value ? '已保存' : '保存并重载' }}</span>
+          </button>
+          <button type="button" class="od-btn od-btn--sm pb-close" :disabled="saving" @click="closeQuickBar">
+            <X :size="13" /><span>{{ isEditDirty ? '放弃修改' : '关闭' }}</span>
+          </button>
+        </div>
+        <div v-else class="pb-quick-readonly">
+          <span>{{
+            selectedRoute.group === 'GLOBAL'
+              ? '由宿主「配置文件 / 模型提供商」托管'
+              : editableIndexLoading || loading ? '正在读取可调选项…'
+              : failedSections.length
+                ? (selectedPersistedDraft
+                  ? `部分设置接口读取失败，已保留未保存草稿「${String(selectedPersistedDraft.value || '留空')}」，请重试读取`
+                  : '部分设置接口读取失败，请重试读取')
+                : '该项需在对应模块设置中修改'
+          }}</span>
+          <button
+            v-if="failedSections.length && selectedRoute.group !== 'GLOBAL'"
+            type="button"
+            class="od-btn od-btn--sm"
+            :disabled="saving || editableIndexLoading"
+            @click="loadEditableIndex(failedSections)"
+          >
+            <span>重试读取</span>
+          </button>
+          <button
+            v-if="selectedRoute.fault || selectedRoute.warn || selectedRoute.group === 'GLOBAL'"
+            type="button"
+            class="od-btn od-btn--sm pb-jump-btn"
+            @click="jumpToProvider(selectedRoute.provider)"
+          >
+            <span>前往服务商配置</span>
+            <ArrowUpRight :size="12" />
+          </button>
+          <button type="button" class="od-btn od-btn--sm pb-close" :disabled="saving" @click="closeQuickBar">
+            <X :size="13" /><span>{{ isEditDirty ? '放弃修改' : '关闭' }}</span>
+          </button>
+        </div>
+        <div v-if="saveErrorNotice" class="pb-quick-notice is-warn" role="alert">
+          <span>{{ saveErrorNotice }}</span>
+        </div>
+        <div v-if="conflictNotice" class="pb-quick-notice is-warn" role="alert">
+          <span>{{ conflictNotice }}</span>
+          <div class="pb-quick-controls">
+            <button type="button" class="od-btn od-btn--sm" :disabled="saving || editableIndexLoading || loading" @click="reloadAfterConflict">
+              重新读取最新值
+            </button>
+            <button v-if="canAcknowledgePending" type="button" class="od-btn od-btn--sm" :disabled="saving || editableIndexLoading || loading" @click="acknowledgePending">
+              确认已知晓并解锁
+            </button>
+          </div>
+        </div>
+        <div v-if="reloadWarning" class="pb-quick-notice is-warn" role="alert">
+          <span>{{ reloadWarning }}</span>
+          <div class="pb-quick-controls">
+            <button type="button" class="od-btn od-btn--sm" :disabled="saving || loading || editableIndexLoading" @click="verifyAfterReloadFailure">
+              刷新核对
+            </button>
+            <button v-if="canAcknowledgePending" type="button" class="od-btn od-btn--sm" :disabled="saving || loading || editableIndexLoading" @click="acknowledgePending">
+              确认已知晓并解锁
+            </button>
+          </div>
+        </div>
+      </aside>
+      </div></div></Transition>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.pb-wrap { display: flex; flex-direction: column; gap: 14px; }
+.pb-wrap { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .pb-bay {
   position: relative;
   border-radius: 16px;
@@ -915,6 +1521,20 @@ watch(
   gap: 6px;
 }
 .pb-quick-readonly span { font-size: 11.5px; color: var(--text-muted); }
+.pb-quick-notice {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  background: color-mix(in srgb, var(--status-warn, #f5a524) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-warn, #f5a524) 36%, transparent);
+  color: var(--text-primary);
+}
 .pb-quick-sel {
   width: auto;
   min-width: 190px;
@@ -933,7 +1553,7 @@ watch(
 
 .pb-matrix {
   display: grid;
-  grid-template-columns: minmax(158px, .78fr) clamp(120px, 27vw, 430px) minmax(160px, 1.1fr);
+  grid-template-columns: minmax(158px, .78fr) clamp(120px, 27%, 430px) minmax(160px, 1.1fr);
   align-items: start;
   padding-block: 4px;
 }
@@ -1135,7 +1755,7 @@ watch(
 
 @media (min-width: 721px) and (max-width: 960px) {
   .pb-matrix {
-    grid-template-columns: minmax(148px, 0.92fr) clamp(64px, 16vw, 180px) minmax(148px, 1fr);
+    grid-template-columns: minmax(148px, 0.92fr) clamp(64px, 16%, 180px) minmax(148px, 1fr);
   }
   .pb-open { padding: 10px 9px; gap: 7px; }
   .pb-open strong { font-size: 13px; }
@@ -1188,4 +1808,48 @@ watch(
 .pb-diag.is-warn { border-color: rgba(245, 165, 36, 0.35); }
 .pb-diag-title { color: var(--text-primary); font-weight: 600; }
 .pb-diag-detail { color: var(--text-muted); font-size: 10.5px; min-width: 0; flex: 1; }
+.pb-wrap { container-type: inline-size; }
+.pb-work { display: grid; align-items: start; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.pb-main { display: grid; gap: 12px; min-width: 0; }
+.pb-bay { background: var(--bg-surface); box-shadow: none; border-radius: 14px; }
+.pb-title { color: var(--text-primary); font-size: 16px; letter-spacing: 0; }
+.pb-sub { font-size: 12px; font-weight: 400; }
+.pb-tools, .pb-quick-controls { flex-wrap: wrap; min-width: 0; }
+.pb-mode { display: flex; padding: 3px; border-radius: 9px; background: var(--bg-input); }
+.pb-mode button, .pb-filters button {
+  font: inherit; font-size: 13px; border: none; color: var(--text-secondary);
+  background: transparent; padding: 6px 13px; border-radius: 7px; cursor: pointer;
+}
+.pb-mode button[aria-pressed=true] { color: var(--text-primary); background: var(--bg-elevated); box-shadow: var(--shadow-card); }
+.pb-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }
+.pb-filters strong { margin-left: 6px; font-variant-numeric: tabular-nums; }
+.pb-filters button[aria-pressed=true], .pb-filters button:hover { background: var(--bg-active); color: var(--accent-indigo); }
+.pb-filters button.has-issues { color: var(--status-err); }
+.pb-table { font-size: 13px; }
+.pb-fold { position: sticky; bottom: 8px; z-index: 4; min-width: 0; }
+.pb-fold > div { min-width: 0; }
+.pb-quick-bar { margin-bottom: 0; padding: 15px; box-shadow: var(--shadow-float); overflow-wrap: anywhere; }
+.pb-quick-bar:focus { outline: none; }
+.pb-quick-info { min-width: 0; font-size: 13px; }
+.pb-quick-info small { font-size: 12px; color: var(--text-secondary); }
+.pb-quick-info span { color: var(--text-secondary); }
+.pb-quick-info strong { font-size: 16px; color: var(--text-primary); }
+.pb-quick-path, .pb-quick-sel { max-width: 100%; min-width: 0; }
+.pb-quick-sel { width: 100%; }
+.pb-quick-controls, .pb-quick-readonly { width: 100%; }
+@container (min-width: 850px) {
+  .pb-work.editing { grid-template-columns: minmax(0, 1fr) 256px; }
+  .pb-fold { top: 16px; bottom: auto; }
+  .pb-quick-bar, .pb-quick-info { flex-direction: column; align-items: stretch; gap: 12px; }
+  .pb-quick-info svg { display: none; }
+}
+@container (max-width: 600px) {
+  .pb-bay { padding: 12px; }
+  .pb-filters { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .pb-filters button { text-align: left; padding: 8px; }
+  .pb-pages > span:first-child { flex-basis: 100%; }
+  .pb-quick-bar { max-height: 47vh; overflow-y: auto; }
+  .pb-table td, .pb-table th { padding: 8px 4px; }
+}
+
 </style>

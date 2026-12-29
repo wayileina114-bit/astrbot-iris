@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, reactive, ref, type Ref } from "vue";
 import { useI18n } from "@/i18n/composables";
 import { chatApi, fileApi } from "@/api/v1";
-import { fetchWithAuth } from "@/api/http";
+import { fetchWithAuth, getToken } from "@/api/http";
 import type { Session } from "@/composables/useSessions";
 
 export type TransportMode = "sse" | "websocket";
@@ -25,6 +25,7 @@ export interface MessagePart {
   message_id?: string | number;
   selected_text?: string;
   embedded_url?: string;
+  media_failed?: boolean;
   embedded_file?: { url?: string; filename?: string; attachment_id?: string };
   attachment_id?: string;
   filename?: string;
@@ -156,8 +157,16 @@ interface SendButtonInteractionOptions {
 
 interface UseMessagesOptions {
   currentSessionId: Ref<string>;
-  onSessionsChanged?: () => Promise<void> | void;
+  onSessionsChanged?: () => Promise<unknown> | unknown;
   onStreamUpdate?: (sessionId: string) => void;
+}
+
+export interface BlobLedgerEntry {
+  url: string;
+  bytes: number;
+  refKeys: Set<string>;
+  sessions: Set<string>;
+  source: "download" | "local";
 }
 
 export function useMessages(options: UseMessagesOptions) {
@@ -174,7 +183,34 @@ export function useMessages(options: UseMessagesOptions) {
   const chatWebSockets: Record<string, WebSocket> = {};
   const closingChatWebSockets = new WeakSet<WebSocket>();
   const deferredBotAnchors = new WeakMap<ChatRecord, ChatRecord>();
+  const deltaBatcher = createStreamDeltaBatcher({
+    onApply: (record, kind, text, sessionId) => {
+      markMessageStarted(record);
+      if (kind === "reasoning") {
+        appendReasoningPart(record, text);
+      } else {
+        appendPlain(record, text, true);
+      }
+      if (sessionId) {
+        options.onStreamUpdate?.(sessionId);
+      }
+    },
+  });
   const attachmentBlobCache = new Map<string, Promise<string>>();
+  const attachmentBlobUrls = new Map<string, string>();
+  const attachmentBlobStaleUrls = new Map<
+    string,
+    { url: string; sessionId: string }
+  >();
+  const attachmentBlobBytes = new Map<string, number>();
+  const attachmentBlobSessions = new Map<string, Set<string>>();
+  const attachmentBlobWaiters = new Map<string, number>();
+  const blobUrlLedger = new Map<string, BlobLedgerEntry>();
+  const sessionBlobUrls = new Map<string, Set<string>>();
+  const MAX_ATTACHMENT_BLOB_CACHE = 120;
+  const MAX_ATTACHMENT_BLOB_BYTES = 64 * 1024 * 1024;
+  let attachmentBlobTotalBytes = 0;
+  let mediaCacheDisposed = false;
   const sessionLoadEpochs = reactive<Record<string, number>>({});
   const loadingSessionId = ref<string | null>(null);
   const sessionProjects = reactive<Record<string, ChatSessionProject | null>>(
@@ -193,12 +229,103 @@ export function useMessages(options: UseMessagesOptions) {
   );
 
   onBeforeUnmount(() => {
+    mediaCacheDisposed = true;
+    deltaBatcher.dispose();
     cleanupConnections();
-    for (const promise of attachmentBlobCache.values()) {
-      promise.then((url) => URL.revokeObjectURL(url)).catch(() => {});
+    const revoked = new Set<string>();
+    for (const url of Array.from(blobUrlLedger.keys())) {
+      revoked.add(url);
+      revokePhysicalBlobUrl(url, false);
     }
+    for (const url of attachmentBlobUrls.values()) {
+      if (!revoked.has(url)) {
+        revoked.add(url);
+        URL.revokeObjectURL(url);
+      }
+    }
+    for (const entry of attachmentBlobStaleUrls.values()) {
+      if (entry.url && !revoked.has(entry.url)) {
+        revoked.add(entry.url);
+        URL.revokeObjectURL(entry.url);
+      }
+    }
+    for (const [key, promise] of attachmentBlobCache.entries()) {
+      if (!attachmentBlobUrls.has(key) && !attachmentBlobStaleUrls.has(key)) {
+        promise
+          .then((url) => {
+            if (url && !revoked.has(url)) {
+              revoked.add(url);
+              URL.revokeObjectURL(url);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+    blobUrlLedger.clear();
+    sessionBlobUrls.clear();
+    attachmentBlobUrls.clear();
+    attachmentBlobStaleUrls.clear();
     attachmentBlobCache.clear();
+    attachmentBlobBytes.clear();
+    attachmentBlobSessions.clear();
+    attachmentBlobWaiters.clear();
+    attachmentBlobTotalBytes = 0;
   });
+
+  const streamErrorBySession = reactive<Record<string, string | null>>({});
+  const reconnectingBySession = reactive<Record<string, boolean>>({});
+
+  function clearSessionStreamError(sessionId: string) {
+    if (!sessionId) return;
+    streamErrorBySession[sessionId] = null;
+  }
+
+  function getSessionStreamLifecycle(sessionId: string): {
+    phase: "idle" | "thinking" | "generating" | "tool" | "reconnecting" | "failed";
+    error: string | null;
+  } {
+    if (!sessionId) return { phase: "idle", error: null };
+    if (reconnectingBySession[sessionId]) {
+      return { phase: "reconnecting", error: null };
+    }
+    if (isSessionRunning(sessionId)) {
+      const records = messagesBySession[sessionId] || [];
+      let latestBot: ChatRecord | null = null;
+      for (let i = records.length - 1; i >= 0; i -= 1) {
+        if (!isUserMessage(records[i])) {
+          latestBot = records[i];
+          break;
+        }
+      }
+      if (!latestBot) {
+        return { phase: "thinking", error: null };
+      }
+      const content = messageContent(latestBot);
+      const parts = messageParts(latestBot);
+      const hasRunningTool = parts.some(
+        (part) =>
+          part.type === "tool_call" &&
+          Array.isArray(part.tool_calls) &&
+          part.tool_calls.some((call) => !call.finished_ts),
+      );
+      if (hasRunningTool) {
+        return { phase: "tool", error: null };
+      }
+      if (content.isLoading || parts.length === 0) {
+        return { phase: "thinking", error: null };
+      }
+      const lastPart = parts[parts.length - 1];
+      if (lastPart && lastPart.type === "think") {
+        return { phase: "thinking", error: null };
+      }
+      return { phase: "generating", error: null };
+    }
+    const err = streamErrorBySession[sessionId];
+    if (err) {
+      return { phase: "failed", error: err };
+    }
+    return { phase: "idle", error: null };
+  }
 
   function isSessionRunning(sessionId: string) {
     return Object.values(activeConnections).some(
@@ -234,8 +361,391 @@ export function useMessages(options: UseMessagesOptions) {
     );
   }
 
-  async function resolvePartMedia(part: MessagePart): Promise<void> {
-    if (part.embedded_url) return;
+  function getPartMediaCacheKey(part: MessagePart): string {
+    if (part.attachment_id) return `att:${part.attachment_id}`;
+    const storedFilename =
+      typeof part.stored_filename === "string" ? part.stored_filename : "";
+    const lookupFilename = storedFilename || part.filename || "";
+    return lookupFilename ? `file:${lookupFilename}` : "";
+  }
+
+  function trackPhysicalBlobUrl(
+    url: string,
+    bytes: number,
+    meta: { refKey?: string; sessionId?: string; source: "download" | "local" },
+  ) {
+    if (!url || typeof blobUrlLedger === "undefined") return;
+    const safeBytes =
+      typeof bytes === "number" && Number.isFinite(bytes) && bytes > 0
+        ? bytes
+        : 0;
+    let entry = blobUrlLedger.get(url);
+    if (!entry) {
+      entry = {
+        url,
+        bytes: safeBytes,
+        refKeys: new Set<string>(),
+        sessions: new Set<string>(),
+        source: meta.source,
+      };
+      blobUrlLedger.set(url, entry);
+      if (typeof attachmentBlobTotalBytes === "number") {
+        attachmentBlobTotalBytes += entry.bytes;
+      }
+    } else if (entry.bytes === 0 && safeBytes > 0) {
+      entry.bytes = safeBytes;
+      if (typeof attachmentBlobTotalBytes === "number") {
+        attachmentBlobTotalBytes += safeBytes;
+      }
+    }
+    if (meta.refKey) {
+      entry.refKeys.add(meta.refKey);
+    }
+    if (meta.sessionId) {
+      entry.sessions.add(meta.sessionId);
+      if (typeof sessionBlobUrls !== "undefined") {
+        let urls = sessionBlobUrls.get(meta.sessionId);
+        if (!urls) {
+          urls = new Set<string>();
+          sessionBlobUrls.set(meta.sessionId, urls);
+        }
+        urls.add(url);
+      }
+    }
+  }
+
+  function hasActiveWaitersForEntry(entry: BlobLedgerEntry): boolean {
+    if (typeof attachmentBlobWaiters === "undefined") return false;
+    for (const refKey of entry.refKeys) {
+      if ((attachmentBlobWaiters.get(refKey) || 0) > 0) return true;
+    }
+    return false;
+  }
+
+  function revokePhysicalBlobUrl(url: string, clearInactiveParts = false): boolean {
+    if (!url) return false;
+    if (typeof blobUrlLedger === "undefined") {
+      URL.revokeObjectURL(url);
+      return true;
+    }
+    const entry = blobUrlLedger.get(url);
+    if (!entry) return false;
+    blobUrlLedger.delete(url);
+    if (typeof attachmentBlobTotalBytes === "number") {
+      attachmentBlobTotalBytes = Math.max(0, attachmentBlobTotalBytes - entry.bytes);
+    }
+    for (const sid of Array.from(entry.sessions)) {
+      if (typeof sessionBlobUrls !== "undefined") {
+        const urls = sessionBlobUrls.get(sid);
+        if (urls) {
+          urls.delete(url);
+          if (urls.size === 0) sessionBlobUrls.delete(sid);
+        }
+      }
+      if (clearInactiveParts) {
+        const records = messagesBySession[sid];
+        if (records) {
+          for (const record of records) {
+            for (const part of record.content?.message || []) {
+              if (part.embedded_url === url) {
+                part.embedded_url = undefined;
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const refKey of Array.from(entry.refKeys)) {
+      if (attachmentBlobUrls.get(refKey) === url) {
+        attachmentBlobUrls.delete(refKey);
+      }
+      if (
+        typeof attachmentBlobStaleUrls !== "undefined" &&
+        attachmentBlobStaleUrls.get(refKey)?.url === url
+      ) {
+        attachmentBlobStaleUrls.delete(refKey);
+      }
+      attachmentBlobCache.delete(refKey);
+      if (typeof attachmentBlobBytes !== "undefined") {
+        attachmentBlobBytes.delete(refKey);
+      }
+      if (typeof attachmentBlobSessions !== "undefined") {
+        attachmentBlobSessions.delete(refKey);
+      }
+    }
+    URL.revokeObjectURL(url);
+    return true;
+  }
+
+  function registerLocalBlobUrl(sessionId: string, url: string, bytes = 0) {
+    if (!url || !url.startsWith("blob:")) return;
+    if (typeof mediaCacheDisposed === "boolean" && mediaCacheDisposed) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    trackPhysicalBlobUrl(url, bytes, {
+      sessionId: sessionId || undefined,
+      source: "local",
+    });
+    evictUnusedBlobCacheEntries();
+  }
+
+  function getBlobLedgerSnapshot() {
+    let sumBytes = 0;
+    const urls: string[] = [];
+    for (const [url, entry] of blobUrlLedger.entries()) {
+      sumBytes += entry.bytes;
+      urls.push(url);
+    }
+    return {
+      uniqueUrlCount: blobUrlLedger.size,
+      trackedBytes: attachmentBlobTotalBytes,
+      exactSumBytes: sumBytes,
+      urls,
+    };
+  }
+
+  function revokeBlobCacheKey(key: string, clearInactiveParts = false) {
+    const staleEntry =
+      typeof attachmentBlobStaleUrls !== "undefined"
+        ? attachmentBlobStaleUrls.get(key)
+        : undefined;
+    const url = attachmentBlobUrls.get(key) || staleEntry?.url;
+    const hadLedger =
+      typeof blobUrlLedger !== "undefined" && Boolean(url && blobUrlLedger.has(url));
+
+    if (hadLedger && url) {
+      revokePhysicalBlobUrl(url, clearInactiveParts);
+      return;
+    }
+
+    const wasCounted =
+      attachmentBlobUrls.has(key) ||
+      Boolean(
+        typeof attachmentBlobStaleUrls !== "undefined" &&
+          attachmentBlobStaleUrls.has(key),
+      );
+    attachmentBlobUrls.delete(key);
+    if (typeof attachmentBlobStaleUrls !== "undefined") {
+      attachmentBlobStaleUrls.delete(key);
+    }
+    attachmentBlobCache.delete(key);
+    if (typeof attachmentBlobBytes !== "undefined") {
+      const bytes = attachmentBlobBytes.get(key) || 0;
+      attachmentBlobBytes.delete(key);
+      if (wasCounted && typeof attachmentBlobTotalBytes === "number") {
+        attachmentBlobTotalBytes = Math.max(0, attachmentBlobTotalBytes - bytes);
+      }
+    }
+    const sessions =
+      typeof attachmentBlobSessions !== "undefined"
+        ? attachmentBlobSessions.get(key)
+        : undefined;
+    if (clearInactiveParts && url && sessions) {
+      for (const sid of sessions) {
+        const records = messagesBySession[sid];
+        if (!records) continue;
+        for (const record of records) {
+          for (const part of record.content?.message || []) {
+            if (part.embedded_url === url) {
+              part.embedded_url = undefined;
+            }
+          }
+        }
+      }
+    }
+    if (typeof attachmentBlobSessions !== "undefined") {
+      attachmentBlobSessions.delete(key);
+    }
+    if (url) {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function syncSessionBlobRefs(sessionId: string) {
+    const records = messagesBySession[sessionId];
+    const retainedKeys = new Set<string>();
+    const retainedUrls = new Set<string>();
+    if (records) {
+      for (const record of records) {
+        for (const part of record.content?.message || []) {
+          if (part.embedded_url) retainedUrls.add(part.embedded_url);
+          const key = getPartMediaCacheKey(part);
+          if (key && part.embedded_url) retainedKeys.add(key);
+        }
+      }
+    }
+    if (typeof blobUrlLedger !== "undefined" && typeof sessionBlobUrls !== "undefined") {
+      const trackedForSession = sessionBlobUrls.get(sessionId);
+      if (trackedForSession) {
+        for (const url of Array.from(trackedForSession)) {
+          if (retainedUrls.has(url)) continue;
+          trackedForSession.delete(url);
+          const entry = blobUrlLedger.get(url);
+          if (!entry) continue;
+          entry.sessions.delete(sessionId);
+          for (const refKey of entry.refKeys) {
+            attachmentBlobSessions.get(refKey)?.delete(sessionId);
+          }
+          if (entry.sessions.size === 0 && !hasActiveWaitersForEntry(entry)) {
+            revokePhysicalBlobUrl(url, false);
+          }
+        }
+        if (trackedForSession.size === 0) {
+          sessionBlobUrls.delete(sessionId);
+        }
+      }
+    } else {
+      for (const [key, sessions] of Array.from(attachmentBlobSessions.entries())) {
+        if (!sessions.has(sessionId) || retainedKeys.has(key)) continue;
+        sessions.delete(sessionId);
+        const waiters = attachmentBlobWaiters.get(key) || 0;
+        if (sessions.size === 0 && waiters === 0) {
+          revokeBlobCacheKey(key, false);
+        }
+      }
+    }
+    evictUnusedBlobCacheEntries();
+  }
+
+  function evictUnusedBlobCacheEntries() {
+    const useLedger =
+      typeof blobUrlLedger !== "undefined" &&
+      typeof sessionBlobUrls !== "undefined";
+    const overCount = () =>
+      useLedger
+        ? Math.max(attachmentBlobCache.size, blobUrlLedger.size) > MAX_ATTACHMENT_BLOB_CACHE
+        : attachmentBlobCache.size > MAX_ATTACHMENT_BLOB_CACHE;
+    const overBytes = () =>
+      typeof attachmentBlobTotalBytes === "number" &&
+      typeof MAX_ATTACHMENT_BLOB_BYTES === "number" &&
+      attachmentBlobTotalBytes > MAX_ATTACHMENT_BLOB_BYTES;
+    if (!overCount() && !overBytes()) return;
+
+    const currentSid =
+      typeof options !== "undefined" ? options?.currentSessionId?.value || "" : "";
+
+    if (useLedger) {
+      // Incremental O(evicted) eviction using ledger + sessionBlobUrls — zero O(S*M*P) rescan!
+      // Pass 1: Evict completely unreferenced entries (including stale-epoch entries) in LRU order first.
+      for (const key of Array.from(attachmentBlobCache.keys())) {
+        if (!overCount() && !overBytes()) return;
+        const staleEntry = attachmentBlobStaleUrls.get(key);
+        const url = attachmentBlobUrls.get(key) || staleEntry?.url;
+        if (!url) continue;
+        const entry = blobUrlLedger.get(url);
+        if (!entry || entry.sessions.size > 0 || hasActiveWaitersForEntry(entry)) {
+          continue;
+        }
+        revokePhysicalBlobUrl(url, false);
+      }
+      if (overCount() || overBytes()) {
+        for (const [url, entry] of Array.from(blobUrlLedger.entries())) {
+          if (!overCount() && !overBytes()) return;
+          if (entry.sessions.size > 0 || hasActiveWaitersForEntry(entry)) continue;
+          revokePhysicalBlobUrl(url, false);
+        }
+      }
+      if (!overCount() && !overBytes()) return;
+
+      // Pass 2: Fast bail-out if active session alone holds all tracked blobs (no inactive sessions exist!).
+      if (!currentSid) return;
+      const activeUrls = sessionBlobUrls.get(currentSid);
+      const hasInactiveSessions =
+        sessionBlobUrls.size > (activeUrls && activeUrls.size > 0 ? 1 : 0);
+      if (!hasInactiveSessions) return;
+
+      for (const key of Array.from(attachmentBlobCache.keys())) {
+        if (!overCount() && !overBytes()) return;
+        const url = attachmentBlobUrls.get(key);
+        if (!url || activeUrls?.has(url)) continue;
+        const entry = blobUrlLedger.get(url);
+        if (!entry || entry.sessions.has(currentSid) || hasActiveWaitersForEntry(entry)) {
+          continue;
+        }
+        revokePhysicalBlobUrl(url, true);
+      }
+      if (overCount() || overBytes()) {
+        for (const [url, entry] of Array.from(blobUrlLedger.entries())) {
+          if (!overCount() && !overBytes()) return;
+          if (activeUrls?.has(url) || entry.sessions.has(currentSid) || hasActiveWaitersForEntry(entry)) {
+            continue;
+          }
+          revokePhysicalBlobUrl(url, true);
+        }
+      }
+      return;
+    }
+
+    // Legacy partial-VM fallback (when blobUrlLedger is not injected).
+    const activeSessionUrls = new Set<string>();
+    const anySessionUrls = new Set<string>();
+    for (const [sid, records] of Object.entries(messagesBySession)) {
+      for (const record of records || []) {
+        for (const part of record.content?.message || []) {
+          if (!part.embedded_url) continue;
+          anySessionUrls.add(part.embedded_url);
+          if (!currentSid || sid === currentSid) {
+            activeSessionUrls.add(part.embedded_url);
+          }
+        }
+      }
+    }
+
+    for (const key of Array.from(attachmentBlobCache.keys())) {
+      if (!overCount() && !overBytes()) return;
+      const staleEntry =
+        typeof attachmentBlobStaleUrls !== "undefined"
+          ? attachmentBlobStaleUrls.get(key)
+          : undefined;
+      const url = attachmentBlobUrls.get(key) || staleEntry?.url;
+      if (!url || anySessionUrls.has(url)) continue;
+      if (
+        typeof attachmentBlobWaiters !== "undefined" &&
+        (attachmentBlobWaiters.get(key) || 0) > 0
+      ) {
+        continue;
+      }
+      if (typeof revokeBlobCacheKey === "function") {
+        revokeBlobCacheKey(key, false);
+      } else {
+        attachmentBlobUrls.delete(key);
+        if (typeof attachmentBlobStaleUrls !== "undefined") {
+          attachmentBlobStaleUrls.delete(key);
+        }
+        attachmentBlobCache.delete(key);
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    if (!currentSid) return;
+    for (const key of Array.from(attachmentBlobCache.keys())) {
+      if (!overCount() && !overBytes()) return;
+      const url = attachmentBlobUrls.get(key);
+      if (!url || activeSessionUrls.has(url)) continue;
+      if (
+        typeof attachmentBlobWaiters !== "undefined" &&
+        (attachmentBlobWaiters.get(key) || 0) > 0
+      ) {
+        continue;
+      }
+      if (typeof revokeBlobCacheKey === "function") {
+        revokeBlobCacheKey(key, true);
+      } else {
+        attachmentBlobUrls.delete(key);
+        attachmentBlobCache.delete(key);
+        URL.revokeObjectURL(url);
+      }
+    }
+  }
+
+  async function resolvePartMedia(
+    part: MessagePart,
+    isStale?: () => boolean,
+    sessionId = "",
+  ): Promise<void> {
+    if (part.embedded_url || isStale?.()) return;
+    if (typeof mediaCacheDisposed === "boolean" && mediaCacheDisposed) return;
     let url: string;
     let cacheKey: string;
     const storedFilename =
@@ -250,43 +760,292 @@ export function useMessages(options: UseMessagesOptions) {
     } else {
       return;
     }
+
+    const hasRefMaps =
+      typeof attachmentBlobBytes !== "undefined" &&
+      typeof attachmentBlobSessions !== "undefined" &&
+      typeof attachmentBlobWaiters !== "undefined";
+
     let promise = attachmentBlobCache.get(cacheKey);
-    if (!promise) {
+    if (promise) {
+      // Refresh LRU position on hit across both cache maps.
+      attachmentBlobCache.delete(cacheKey);
+      attachmentBlobCache.set(cacheKey, promise);
+      const existingUrl = attachmentBlobUrls.get(cacheKey);
+      if (existingUrl) {
+        attachmentBlobUrls.delete(cacheKey);
+        attachmentBlobUrls.set(cacheKey, existingUrl);
+      }
+    } else {
       if (!part.attachment_id && lookupFilename) {
-        promise = fileApi
-          .getByName(lookupFilename)
-          .then((resp) => URL.createObjectURL(resp.data));
+        promise = fileApi.getByName(lookupFilename).then((resp) => {
+          const blob = resp.data;
+          if (hasRefMaps && typeof blob?.size === "number") {
+            attachmentBlobBytes.set(cacheKey, blob.size);
+          }
+          return URL.createObjectURL(blob);
+        });
       } else {
         promise = fetchWithAuth(url).then(async (resp) => {
           if (!resp.ok) throw new Error(`Media request failed: ${resp.status}`);
-          return URL.createObjectURL(await resp.blob());
+          const blob = await resp.blob();
+          if (hasRefMaps && typeof blob?.size === "number") {
+            attachmentBlobBytes.set(cacheKey, blob.size);
+          }
+          return URL.createObjectURL(blob);
         });
       }
       attachmentBlobCache.set(cacheKey, promise);
     }
+
+    if (hasRefMaps) {
+      attachmentBlobWaiters.set(
+        cacheKey,
+        (attachmentBlobWaiters.get(cacheKey) || 0) + 1,
+      );
+    }
+
     try {
-      part.embedded_url = await promise;
+      const resolvedUrl = await promise;
+      if (hasRefMaps) {
+        const nextWaiters = Math.max(
+          0,
+          (attachmentBlobWaiters.get(cacheKey) || 1) - 1,
+        );
+        if (nextWaiters === 0) attachmentBlobWaiters.delete(cacheKey);
+        else attachmentBlobWaiters.set(cacheKey, nextWaiters);
+      }
+
+      const disposed =
+        typeof mediaCacheDisposed === "boolean" && mediaCacheDisposed;
+      const stale = Boolean(isStale?.());
+      const resolvedBytes = hasRefMaps
+        ? attachmentBlobBytes.get(cacheKey) || 0
+        : 0;
+      const useLedger = typeof blobUrlLedger !== "undefined";
+
+      // Check staleness/disposal BEFORE writing into attachmentBlobUrls!
+      if (disposed || stale) {
+        const sessionGone = Boolean(sessionId && !messagesBySession[sessionId]);
+        const otherWaiters = hasRefMaps
+          ? attachmentBlobWaiters.get(cacheKey) || 0
+          : 0;
+        const otherSessions = hasRefMaps
+          ? attachmentBlobSessions.get(cacheKey)?.size || 0
+          : 0;
+        if (
+          !attachmentBlobUrls.has(cacheKey) &&
+          otherWaiters === 0 &&
+          otherSessions === 0
+        ) {
+          if (disposed || sessionGone) {
+            attachmentBlobCache.delete(cacheKey);
+            if (typeof attachmentBlobStaleUrls !== "undefined") {
+              attachmentBlobStaleUrls.delete(cacheKey);
+            }
+            if (hasRefMaps) attachmentBlobBytes.delete(cacheKey);
+            if (useLedger && blobUrlLedger.has(resolvedUrl)) {
+              revokePhysicalBlobUrl(resolvedUrl, false);
+            } else {
+              URL.revokeObjectURL(resolvedUrl);
+            }
+          } else if (typeof attachmentBlobStaleUrls !== "undefined") {
+            const wasStaleTracked = attachmentBlobStaleUrls.has(cacheKey);
+            attachmentBlobStaleUrls.set(cacheKey, {
+              url: resolvedUrl,
+              sessionId,
+            });
+            if (useLedger) {
+              trackPhysicalBlobUrl(resolvedUrl, resolvedBytes, {
+                refKey: cacheKey,
+                sessionId: undefined,
+                source: "download",
+              });
+            } else if (!wasStaleTracked && typeof attachmentBlobTotalBytes === "number") {
+              attachmentBlobTotalBytes += resolvedBytes;
+            }
+            evictUnusedBlobCacheEntries();
+          }
+        }
+        return;
+      }
+
+      const hadStaleEntry =
+        typeof attachmentBlobStaleUrls !== "undefined" &&
+        attachmentBlobStaleUrls.has(cacheKey);
+      if (typeof attachmentBlobStaleUrls !== "undefined") {
+        attachmentBlobStaleUrls.delete(cacheKey);
+      }
+      const isNewEntry = !attachmentBlobUrls.has(cacheKey) && !hadStaleEntry;
+      attachmentBlobUrls.delete(cacheKey);
+      attachmentBlobUrls.set(cacheKey, resolvedUrl);
+      if (useLedger) {
+        trackPhysicalBlobUrl(resolvedUrl, resolvedBytes, {
+          refKey: cacheKey,
+          sessionId: sessionId || undefined,
+          source: "download",
+        });
+      } else if (hasRefMaps && isNewEntry && typeof attachmentBlobTotalBytes === "number") {
+        attachmentBlobTotalBytes += resolvedBytes;
+      }
+      if (hasRefMaps && sessionId) {
+        let set = attachmentBlobSessions.get(cacheKey);
+        if (!set) {
+          set = new Set<string>();
+          attachmentBlobSessions.set(cacheKey, set);
+        }
+        set.add(sessionId);
+      }
+      part.media_failed = false;
+      part.embedded_url = resolvedUrl;
+      evictUnusedBlobCacheEntries();
     } catch (e) {
+      if (hasRefMaps) {
+        const nextWaiters = Math.max(
+          0,
+          (attachmentBlobWaiters.get(cacheKey) || 1) - 1,
+        );
+        if (nextWaiters === 0) attachmentBlobWaiters.delete(cacheKey);
+        else attachmentBlobWaiters.set(cacheKey, nextWaiters);
+      }
       attachmentBlobCache.delete(cacheKey);
+      attachmentBlobUrls.delete(cacheKey);
+      if (hasRefMaps) {
+        attachmentBlobBytes.delete(cacheKey);
+        attachmentBlobSessions.delete(cacheKey);
+      }
+      if (!isStale?.()) {
+        part.media_failed = true;
+      }
       console.error("Failed to resolve media:", cacheKey, e);
     }
   }
 
-  async function resolveRecordMedia(records: ChatRecord[]) {
+  async function resolveRecordMedia(
+    records: ChatRecord[],
+    guard?: { sessionId?: string; epoch?: number },
+  ) {
     const mediaTypes = ["image", "record", "video"];
     const tasks: Promise<void>[] = [];
+    const sessionId = guard?.sessionId || "";
     for (const record of records) {
+      const isStale = guard?.sessionId
+        ? () => {
+            if (
+              guard.epoch != null &&
+              sessionLoadEpochs[guard.sessionId!] !== guard.epoch
+            ) {
+              return true;
+            }
+            const currentRecords = messagesBySession[guard.sessionId!];
+            if (!currentRecords) return true;
+            if (record.id != null) {
+              return !currentRecords.some(
+                (item) =>
+                  item === record ||
+                  (item.id != null && String(item.id) === String(record.id)),
+              );
+            }
+            return !currentRecords.includes(record);
+          }
+        : undefined;
       for (const part of record.content?.message || []) {
         if (
           mediaTypes.includes(part.type) &&
           !part.embedded_url &&
           (part.attachment_id || part.stored_filename || part.filename)
         ) {
-          tasks.push(resolvePartMedia(part));
+          tasks.push(resolvePartMedia(part, isStale, sessionId));
         }
       }
     }
     await Promise.all(tasks);
+  }
+
+  function ensureSessionMediaResolved(sessionId: string) {
+    if (!sessionId || !messagesBySession[sessionId]?.length) return;
+    const epoch = sessionLoadEpochs[sessionId] || 0;
+    void resolveRecordMedia(messagesBySession[sessionId], { sessionId, epoch });
+  }
+
+  function releaseSession(sessionId: string) {
+    if (!sessionId) return;
+    sessionLoadEpochs[sessionId] = (sessionLoadEpochs[sessionId] || 0) + 1;
+    if (loadingSessionId.value === sessionId) {
+      loadingMessagesState.value = false;
+      loadingSessionId.value = null;
+    }
+    for (const [messageId, connection] of Object.entries(activeConnections)) {
+      if (connection.sessionId !== sessionId) continue;
+      if (connection.botRecord) {
+        deltaBatcher.discard(connection.botRecord);
+      }
+      connection.abort?.abort();
+      delete activeConnections[messageId];
+    }
+    const ws = chatWebSockets[sessionId];
+    if (ws) {
+      closeTrackedWebSocket(ws);
+      delete chatWebSockets[sessionId];
+    }
+    delete loadedSessions[sessionId];
+    delete messagesBySession[sessionId];
+    delete paginationBySession[sessionId];
+    delete sessionDetails[sessionId];
+    delete sessionProjects[sessionId];
+    if (typeof blobUrlLedger !== "undefined" && typeof sessionBlobUrls !== "undefined") {
+      const tracked = sessionBlobUrls.get(sessionId);
+      if (tracked) {
+        for (const url of Array.from(tracked)) {
+          const entry = blobUrlLedger.get(url);
+          if (!entry) continue;
+          entry.sessions.delete(sessionId);
+          for (const refKey of entry.refKeys) {
+            attachmentBlobSessions.get(refKey)?.delete(sessionId);
+          }
+          if (entry.sessions.size === 0 && !hasActiveWaitersForEntry(entry)) {
+            revokePhysicalBlobUrl(url, false);
+          }
+        }
+        sessionBlobUrls.delete(sessionId);
+      }
+    } else {
+      for (const [key, sessions] of Array.from(attachmentBlobSessions.entries())) {
+        if (!sessions.delete(sessionId)) continue;
+        const waiters = attachmentBlobWaiters.get(key) || 0;
+        if (sessions.size === 0 && waiters === 0) {
+          revokeBlobCacheKey(key, false);
+        }
+      }
+    }
+    for (const [key, entry] of Array.from(attachmentBlobStaleUrls.entries())) {
+      if (entry.sessionId && entry.sessionId !== sessionId) continue;
+      const waiters = attachmentBlobWaiters.get(key) || 0;
+      const sessions = attachmentBlobSessions.get(key)?.size || 0;
+      if (waiters === 0 && sessions === 0) {
+        revokeBlobCacheKey(key, false);
+      }
+    }
+  }
+
+  function releaseAllSessions() {
+    const allIds = new Set<string>([
+      ...Object.keys(messagesBySession),
+      ...Object.keys(loadedSessions),
+      ...Object.keys(paginationBySession),
+      ...Object.keys(sessionDetails),
+      ...Object.keys(sessionProjects),
+      ...Array.from(sessionBlobUrls.keys()),
+    ]);
+    for (const sid of allIds) {
+      releaseSession(sid);
+    }
+    for (const url of Array.from(blobUrlLedger.keys())) {
+      const entry = blobUrlLedger.get(url);
+      if (entry && entry.sessions.size === 0 && !hasActiveWaitersForEntry(entry)) {
+        revokePhysicalBlobUrl(url, false);
+      }
+    }
   }
 
   async function loadSessionMessages(
@@ -294,8 +1053,8 @@ export function useMessages(options: UseMessagesOptions) {
     resumeRuns = true,
     showLoading = true,
     preserveLoadedPages = false,
-  ) {
-    if (!sessionId) return;
+  ): Promise<{ ok: boolean; notFound?: boolean }> {
+    if (!sessionId) return { ok: false };
     if (showLoading) {
       loadingMessagesState.value = true;
       loadingSessionId.value = sessionId;
@@ -308,9 +1067,23 @@ export function useMessages(options: UseMessagesOptions) {
         page_size: 50,
       });
       if (response.data?.status !== "ok") {
-        throw new Error(
+        const message = String(
           response.data?.message || "Failed to load session messages",
         );
+        const missing =
+          typeof isSessionMissingError === "function"
+            ? isSessionMissingError(null, message)
+            : /not found|deleted|不存在/i.test(message);
+        if (missing) {
+          if (
+            sessionLoadEpochs[sessionId] === epoch &&
+            typeof releaseSession === "function"
+          ) {
+            releaseSession(sessionId);
+          }
+          return { ok: false, notFound: true };
+        }
+        throw new Error(message);
       }
       const payload = response.data?.data || {};
       const history = payload.history || [];
@@ -318,8 +1091,7 @@ export function useMessages(options: UseMessagesOptions) {
         (record: any): ChatRecord => normalizeHistoryRecord(record),
       );
       attachThreads(records, payload.threads || []);
-      await resolveRecordMedia(records);
-      if (sessionLoadEpochs[sessionId] !== epoch) return;
+      if (sessionLoadEpochs[sessionId] !== epoch) return { ok: false };
       const previousPagination = paginationBySession[sessionId];
       if (preserveLoadedPages && previousPagination?.page > 1) {
         const refreshedById = new Map(
@@ -360,14 +1132,37 @@ export function useMessages(options: UseMessagesOptions) {
           loading: false,
         };
       }
+      if (typeof syncSessionBlobRefs === "function") {
+        syncSessionBlobRefs(sessionId);
+      }
+      // Commit text and placeholders immediately; fill slow media asynchronously.
+      void resolveRecordMedia(messagesBySession[sessionId] || [], {
+        sessionId,
+        epoch,
+      });
       sessionProjects[sessionId] = normalizeSessionProject(payload.project);
       if (payload.session) sessionDetails[sessionId] = payload.session;
       loadedSessions[sessionId] = true;
       if (resumeRuns && Array.isArray(payload.active_runs)) {
         await restoreNextActiveRun(sessionId, payload.active_runs);
       }
+      return { ok: true };
     } catch (error) {
-      if (sessionLoadEpochs[sessionId] !== epoch) return;
+      if (sessionLoadEpochs[sessionId] !== epoch) return { ok: false };
+      const missing =
+        typeof isSessionMissingError === "function"
+          ? isSessionMissingError(error)
+          : ((error as { response?: { status?: number } })?.response?.status ===
+              404 ||
+              /not found|deleted|不存在/i.test(
+                String((error as Error)?.message || ""),
+              ));
+      if (missing) {
+        if (typeof releaseSession === "function") {
+          releaseSession(sessionId);
+        }
+        return { ok: false, notFound: true };
+      }
       console.error("Failed to load session messages:", error);
       messagesBySession[sessionId] = messagesBySession[sessionId] || [];
       const previousPagination = paginationBySession[sessionId];
@@ -379,6 +1174,7 @@ export function useMessages(options: UseMessagesOptions) {
         loading: false,
         error: String((error as Error)?.message || error),
       };
+      return { ok: false };
     } finally {
       if (
         showLoading &&
@@ -391,8 +1187,13 @@ export function useMessages(options: UseMessagesOptions) {
     }
   }
 
-  async function loadEarlierMessages(sessionId: string) {
+  async function loadEarlierMessages(
+    sessionId: string,
+    loadOptions?: { signal?: AbortSignal },
+  ) {
     if (!sessionId) return;
+    const signal = loadOptions?.signal;
+    if (signal?.aborted) return;
     const state = paginationBySession[sessionId];
     if (!state || !state.has_more || state.loading) return;
     const epoch = sessionLoadEpochs[sessionId] || 0;
@@ -400,11 +1201,15 @@ export function useMessages(options: UseMessagesOptions) {
     state.loading = true;
     state.error = undefined;
     try {
-      const response = await chatApi.getSession(sessionId, {
-        page: nextPage,
-        page_size: state.page_size,
-      });
-      if (sessionLoadEpochs[sessionId] !== epoch) return;
+      const response = await chatApi.getSession(
+        sessionId,
+        {
+          page: nextPage,
+          page_size: state.page_size,
+        },
+        signal ? { signal } : undefined,
+      );
+      if (sessionLoadEpochs[sessionId] !== epoch || signal?.aborted) return;
       if (response.data?.status !== "ok") {
         throw new Error(
           response.data?.message || "Failed to load earlier messages",
@@ -413,8 +1218,7 @@ export function useMessages(options: UseMessagesOptions) {
       const payload = response.data?.data || {};
       const records = (payload.history || []).map(normalizeHistoryRecord);
       attachThreads(records, payload.threads || []);
-      await resolveRecordMedia(records);
-      if (sessionLoadEpochs[sessionId] !== epoch) return;
+      if (sessionLoadEpochs[sessionId] !== epoch || signal?.aborted) return;
       const existing = messagesBySession[sessionId] || [];
       const existingIds = new Set(
         existing
@@ -429,8 +1233,23 @@ export function useMessages(options: UseMessagesOptions) {
       state.page = Number(payload.page) || nextPage;
       state.total = Number(payload.total) || state.total;
       state.has_more = Boolean(payload.has_more);
+      if (freshRecords.length > 0) {
+        const reactiveFresh = messagesBySession[sessionId].slice(
+          0,
+          freshRecords.length,
+        );
+        void resolveRecordMedia(reactiveFresh, { sessionId, epoch });
+      }
     } catch (error) {
-      if (sessionLoadEpochs[sessionId] !== epoch) return;
+      const errObj = error as { name?: string; code?: string } | null;
+      const aborted =
+        Boolean(signal?.aborted) ||
+        errObj?.name === "AbortError" ||
+        errObj?.name === "CanceledError" ||
+        errObj?.code === "ERR_CANCELED";
+      if (sessionLoadEpochs[sessionId] !== epoch || aborted) {
+        return;
+      }
       state.error = String((error as Error)?.message || error);
       console.error("Failed to load earlier session messages:", error);
     } finally {
@@ -464,7 +1283,10 @@ export function useMessages(options: UseMessagesOptions) {
     messagesBySession[sessionId] = records;
     const restoredRecords = messagesBySession[sessionId];
     const reactiveBotRecord = restoredRecords[restoredRecords.length - 1];
-    await resolveRecordMedia([reactiveBotRecord]);
+    void resolveRecordMedia([reactiveBotRecord], {
+      sessionId,
+      epoch: sessionLoadEpochs[sessionId] || 0,
+    });
     startResumeStream(sessionId, run.run_id, reactiveBotRecord);
   }
 
@@ -646,6 +1468,7 @@ export function useMessages(options: UseMessagesOptions) {
     );
     if (index < 0) return;
     messagesBySession[sessionId] = records.slice(0, index + 1);
+    syncSessionBlobRefs(sessionId);
   }
 
   function continueEditedMessage({
@@ -745,10 +1568,16 @@ export function useMessages(options: UseMessagesOptions) {
         throw new Error(payload?.message || "Regenerate failed.");
       }
       await readSseStream(response.body, (payload) => {
-        processStreamPayload(botRecord, payload, undefined, connection);
-        options.onStreamUpdate?.(sessionId);
+        if (
+          processStreamPayload(botRecord, payload, undefined, connection) !==
+          false
+        ) {
+          options.onStreamUpdate?.(sessionId);
+        }
       });
+      deltaBatcher.flush(botRecord);
     } catch (error) {
+      deltaBatcher.flush(botRecord);
       if (!abort.signal.aborted) {
         appendPlain(
           botRecord,
@@ -757,6 +1586,7 @@ export function useMessages(options: UseMessagesOptions) {
         console.error("Regenerate failed:", error);
       }
     } finally {
+      deltaBatcher.flush(botRecord);
       if (activeConnections[connection.messageId]?.abort === abort) {
         delete activeConnections[connection.messageId];
       }
@@ -770,6 +1600,7 @@ export function useMessages(options: UseMessagesOptions) {
   }
 
   function cleanupConnections() {
+    deltaBatcher.flushAll();
     Object.values(activeConnections).forEach((connection) => {
       connection.abort?.abort();
     });
@@ -779,6 +1610,12 @@ export function useMessages(options: UseMessagesOptions) {
     });
     Object.keys(chatWebSockets).forEach((sessionId) => {
       delete chatWebSockets[sessionId];
+    });
+    Object.keys(streamErrorBySession).forEach((sessionId) => {
+      delete streamErrorBySession[sessionId];
+    });
+    Object.keys(reconnectingBySession).forEach((sessionId) => {
+      delete reconnectingBySession[sessionId];
     });
   }
 
@@ -833,6 +1670,8 @@ export function useMessages(options: UseMessagesOptions) {
     llmCheckpointId: string | null = null,
   ) {
     const abort = new AbortController();
+    streamErrorBySession[sessionId] = null;
+    reconnectingBySession[sessionId] = false;
     const connection: ActiveConnection = {
       sessionId,
       messageId,
@@ -867,17 +1706,26 @@ export function useMessages(options: UseMessagesOptions) {
           throw new Error(`SSE connection failed: ${response.status}`);
         }
         await readSseStream(response.body, (payload) => {
-          processStreamPayload(botRecord, payload, userRecord, connection);
-          options.onStreamUpdate?.(sessionId);
+          if (
+            processStreamPayload(botRecord, payload, userRecord, connection) !==
+            false
+          ) {
+            options.onStreamUpdate?.(sessionId);
+          }
         });
+        deltaBatcher.flush(botRecord);
       })
       .catch((error) => {
+        deltaBatcher.flush(botRecord);
         if (abort.signal.aborted) return;
+        const errMessage = String(error?.message || error);
+        streamErrorBySession[sessionId] = errMessage;
         ensureBotRecordVisible(connection);
-        appendPlain(botRecord, `\n\n${String(error?.message || error)}`);
+        appendPlain(botRecord, `\n\n${errMessage}`);
         console.error("SSE chat failed:", error);
       })
       .finally(async () => {
+        deltaBatcher.flush(botRecord);
         if (activeConnections[messageId]?.abort === abort) {
           delete activeConnections[messageId];
           await options.onSessionsChanged?.();
@@ -911,6 +1759,9 @@ export function useMessages(options: UseMessagesOptions) {
         attempt < 5 && !abort.signal.aborted;
         attempt += 1
       ) {
+        if (attempt > 0) {
+          reconnectingBySession[sessionId] = true;
+        }
         let retryable = true;
         try {
           const response = await fetchWithAuth(
@@ -930,20 +1781,32 @@ export function useMessages(options: UseMessagesOptions) {
             throw new Error(`Resume stream failed: ${response.status}`);
           }
 
+          reconnectingBySession[sessionId] = false;
+          streamErrorBySession[sessionId] = null;
           await readSseStream(response.body, (payload) => {
-            processStreamPayload(botRecord, payload, undefined, connection);
-            options.onStreamUpdate?.(sessionId);
+            if (
+              processStreamPayload(botRecord, payload, undefined, connection) !==
+              false
+            ) {
+              options.onStreamUpdate?.(sessionId);
+            }
             const payloadType = payload?.type || payload?.t;
             if (payloadType === "end") receivedEnd = true;
           });
+          deltaBatcher.flush(botRecord);
           if (receivedEnd) break;
           lastError = new Error("Resume stream closed before completion.");
         } catch (error) {
-          if (abort.signal.aborted) return;
+          deltaBatcher.flush(botRecord);
+          if (abort.signal.aborted) {
+            reconnectingBySession[sessionId] = false;
+            return;
+          }
           lastError = error;
         }
 
         if (!retryable || attempt === 4 || abort.signal.aborted) break;
+        reconnectingBySession[sessionId] = true;
         await new Promise<void>((resolve) => {
           const timeout = window.setTimeout(resolve, 250 * 2 ** attempt);
           abort.signal.addEventListener(
@@ -957,7 +1820,11 @@ export function useMessages(options: UseMessagesOptions) {
         });
       }
 
+      reconnectingBySession[sessionId] = false;
       if (!receivedEnd && lastError && !abort.signal.aborted) {
+        streamErrorBySession[sessionId] = String(
+          (lastError as Error)?.message || lastError,
+        );
         console.error("Resume chat stream failed:", lastError);
       }
 
@@ -984,6 +1851,8 @@ export function useMessages(options: UseMessagesOptions) {
     selectedModel: string,
   ) {
     const ws = getOrCreateChatWebSocket(sessionId);
+    streamErrorBySession[sessionId] = null;
+    reconnectingBySession[sessionId] = false;
 
     const connection: ActiveConnection = {
       sessionId,
@@ -1031,7 +1900,14 @@ export function useMessages(options: UseMessagesOptions) {
       return existing;
     }
 
-    const token = localStorage.getItem("token") || "";
+    let token = "";
+    try {
+      token =
+        (typeof getToken === "function" ? getToken() : localStorage.getItem("token")) ||
+        "";
+    } catch {
+      token = "";
+    }
     const ws = new WebSocket(chatApi.unifiedWebSocketUrl(), ["astrbot", "bearer." + token]);
     chatWebSockets[sessionId] = ws;
 
@@ -1041,7 +1917,9 @@ export function useMessages(options: UseMessagesOptions) {
     ws.onerror = () => {
       for (const connection of getWebSocketConnections(sessionId, ws)) {
         if (!connection.botRecord) continue;
+        deltaBatcher.flush(connection.botRecord);
         connection.errorShown = true;
+        streamErrorBySession[sessionId] = "WebSocket connection failed.";
         ensureBotRecordVisible(connection);
         appendPlain(connection.botRecord, "\n\nWebSocket connection failed.");
       }
@@ -1053,12 +1931,16 @@ export function useMessages(options: UseMessagesOptions) {
 
       const connections = getWebSocketConnections(sessionId, ws);
       for (const connection of connections) {
+        if (connection.botRecord) {
+          deltaBatcher.flush(connection.botRecord);
+        }
         if (
           !connection.completed &&
           !connection.errorShown &&
           !closingChatWebSockets.has(ws) &&
           connection.botRecord
         ) {
+          streamErrorBySession[sessionId] = "WebSocket connection closed.";
           ensureBotRecordVisible(connection);
           appendPlain(connection.botRecord, "\n\nWebSocket connection closed.");
         }
@@ -1109,32 +1991,58 @@ export function useMessages(options: UseMessagesOptions) {
   }
 
   function handleWebSocketMessage(sessionId: string, event: MessageEvent) {
+    let payload: any;
     try {
-      const payload = JSON.parse(event.data);
-      const payloadMessageId =
-        payload?.message_id == null ? "" : String(payload.message_id);
-      let connection = payloadMessageId
-        ? activeConnections[payloadMessageId]
-        : undefined;
-      if (!connection) {
+      payload = JSON.parse(event.data);
+    } catch (error) {
+      const errType = error instanceof Error ? error.name : typeof error;
+      console.error(`[WS] JSON parse error (${errType})`);
+      return;
+    }
+    try {
+      const hasMessageId =
+        payload?.message_id != null && String(payload.message_id) !== "";
+      const payloadMessageId = hasMessageId ? String(payload.message_id) : "";
+      let connection: ActiveConnection | undefined;
+      if (hasMessageId) {
+        const matched = activeConnections[payloadMessageId];
+        if (
+          matched?.transport === "websocket" &&
+          matched.sessionId === sessionId
+        ) {
+          connection = matched;
+        }
+      } else {
         const candidates = getWebSocketConnections(sessionId);
-        connection = candidates[0];
+        if (candidates.length === 1) {
+          connection = candidates[0];
+        }
       }
       if (connection?.transport !== "websocket" || !connection.botRecord) {
         return;
       }
-      processStreamPayload(
-        connection.botRecord,
-        payload,
-        connection.userRecord,
-        connection,
-      );
-      options.onStreamUpdate?.(sessionId);
+      if (
+        processStreamPayload(
+          connection.botRecord,
+          payload,
+          connection.userRecord,
+          connection,
+        ) !== false
+      ) {
+        options.onStreamUpdate?.(sessionId);
+      }
       if (payload.type === "end" || payload.t === "end") {
         void finishWebSocketStream(sessionId, connection.messageId);
       }
     } catch (error) {
-      console.error("Failed to parse WebSocket payload:", error);
+      const errType = error instanceof Error ? error.name : typeof error;
+      const payloadType =
+        payload && typeof payload === "object"
+          ? String(payload.type || payload.t || "unknown")
+          : typeof payload;
+      console.error(
+        `[WS] payload handler error (${errType}), type=${payloadType}`,
+      );
     }
   }
 
@@ -1145,6 +2053,9 @@ export function useMessages(options: UseMessagesOptions) {
       connection.messageId !== messageId
     ) {
       return;
+    }
+    if (connection.botRecord) {
+      deltaBatcher.flush(connection.botRecord);
     }
     connection.completed = true;
     delete activeConnections[messageId];
@@ -1209,7 +2120,7 @@ export function useMessages(options: UseMessagesOptions) {
     payload: any,
     userRecord?: ChatRecord,
     connection?: ActiveConnection,
-  ) {
+  ): boolean {
     const normalized =
       payload?.ct === "chat"
         ? { ...payload, type: payload.type || payload.t }
@@ -1245,20 +2156,21 @@ export function useMessages(options: UseMessagesOptions) {
           }
         }
       }
-      return;
+      return true;
     }
     if (msgType === "run_started") {
       if (connection) {
         connection.runId = String(data?.run_id || connection.messageId);
         ensureBotRecordVisible(connection);
       }
-      return;
+      return true;
     }
-    if (msgType === "session_id" || msgType === "session_bound") return;
+    if (msgType === "session_id" || msgType === "session_bound") return false;
     if (connection && msgType !== "user_message_saved" && msgType !== "end") {
       ensureBotRecordVisible(connection);
     }
     if (msgType === "run_snapshot") {
+      deltaBatcher.discard(botRecord);
       const snapshot = data && typeof data === "object" ? data : {};
       const snapshotRecord = normalizeHistoryRecord({
         id: `active-run-${snapshot.run_id || "unknown"}`,
@@ -1270,8 +2182,16 @@ export function useMessages(options: UseMessagesOptions) {
         snapshotRecord.content.message.length === 0;
       botRecord.content = snapshotRecord.content;
       botRecord.llm_checkpoint_id = snapshotRecord.llm_checkpoint_id;
-      void resolveRecordMedia([botRecord]);
-      return;
+      void resolveRecordMedia(
+        [botRecord],
+        connection?.sessionId
+          ? {
+              sessionId: connection.sessionId,
+              epoch: sessionLoadEpochs[connection.sessionId] || 0,
+            }
+          : undefined,
+      );
+      return true;
     }
     if (msgType === "user_message_saved") {
       if (userRecord) {
@@ -1280,9 +2200,10 @@ export function useMessages(options: UseMessagesOptions) {
         userRecord.llm_checkpoint_id =
           data?.llm_checkpoint_id || userRecord.llm_checkpoint_id;
       }
-      return;
+      return true;
     }
     if (msgType === "message_saved") {
+      deltaBatcher.flush(botRecord);
       markMessageStarted(botRecord);
       botRecord.id = data?.id || botRecord.id;
       botRecord.created_at = data?.created_at || botRecord.created_at;
@@ -1291,19 +2212,25 @@ export function useMessages(options: UseMessagesOptions) {
       if (data?.refs) {
         messageContent(botRecord).refs = data.refs;
       }
-      return;
+      return true;
     }
     if (msgType === "agent_stats" || chainType === "agent_stats") {
+      deltaBatcher.flush(botRecord);
       markMessageStarted(botRecord);
       messageContent(botRecord).agentStats = data;
-      return;
+      return true;
     }
     if (msgType === "error") {
+      deltaBatcher.flush(botRecord);
       markMessageStarted(botRecord);
+      if (connection?.sessionId) {
+        streamErrorBySession[connection.sessionId] = String(data || "Stream error");
+      }
       appendPlain(botRecord, `\n\n${String(data)}`);
-      return;
+      return true;
     }
     if (msgType === "complete" || msgType === "break") {
+      deltaBatcher.flush(botRecord);
       markMessageStarted(botRecord);
       const finalText = payloadText(data);
       const existingText = botRecord.content.message
@@ -1320,41 +2247,67 @@ export function useMessages(options: UseMessagesOptions) {
       } else if (finalText && !hasPlainText(botRecord)) {
         appendPlain(botRecord, finalText, false);
       }
-      return;
+      return true;
     }
     if (msgType === "end") {
+      deltaBatcher.flush(botRecord);
       markMessageStarted(botRecord);
-      return;
+      return true;
     }
 
     if (msgType === "plain") {
-      markMessageStarted(botRecord);
       if (chainType === "reasoning") {
-        appendReasoningPart(botRecord, payloadText(data));
-        return;
+        const chunk = payloadText(data);
+        if (!chunk) return false;
+        deltaBatcher.enqueue(
+          botRecord,
+          "reasoning",
+          chunk,
+          connection?.sessionId || "",
+        );
+        return false;
       }
       if (chainType === "tool_call") {
+        deltaBatcher.flush(botRecord);
+        markMessageStarted(botRecord);
         upsertToolCall(botRecord, parseJsonSafe(data));
-        return;
+        return true;
       }
       if (chainType === "tool_call_result") {
+        deltaBatcher.flush(botRecord);
+        markMessageStarted(botRecord);
         finishToolCall(botRecord, parseJsonSafe(data));
-        return;
+        return true;
       }
-      appendPlain(botRecord, payloadText(data), normalized.streaming !== false);
-      return;
+      const chunk = payloadText(data);
+      if (normalized.streaming !== false) {
+        if (!chunk) return false;
+        deltaBatcher.enqueue(
+          botRecord,
+          "plain",
+          chunk,
+          connection?.sessionId || "",
+        );
+        return false;
+      }
+      deltaBatcher.flush(botRecord);
+      markMessageStarted(botRecord);
+      appendPlain(botRecord, chunk, false);
+      return true;
     }
 
     if (msgType === "actionrow" && data && typeof data === "object") {
+      deltaBatcher.flush(botRecord);
       markMessageStarted(botRecord);
       messageContent(botRecord).message.push({
         type: "actionrow",
         ...(data as Record<string, unknown>),
       });
-      return;
+      return true;
     }
 
     if (["image", "record", "file", "video"].includes(msgType)) {
+      deltaBatcher.flush(botRecord);
       markMessageStarted(botRecord);
       const rawFilename = String(data)
         .replace("[IMAGE]", "")
@@ -1375,14 +2328,21 @@ export function useMessages(options: UseMessagesOptions) {
       if (storedFilename && storedFilename !== filename) {
         mediaPart.stored_filename = storedFilename;
       }
+      messageContent(botRecord).message.push(mediaPart);
       if (msgType !== "file") {
-        resolvePartMedia(mediaPart).then(() => {
-          messageContent(botRecord).message.push(mediaPart);
-        });
-      } else {
-        messageContent(botRecord).message.push(mediaPart);
+        void resolveRecordMedia(
+          [botRecord],
+          connection?.sessionId
+            ? {
+                sessionId: connection.sessionId,
+                epoch: sessionLoadEpochs[connection.sessionId] || 0,
+              }
+            : undefined,
+        );
       }
+      return true;
     }
+    return true;
   }
 
   return {
@@ -1395,12 +2355,19 @@ export function useMessages(options: UseMessagesOptions) {
     sessionProjects,
     activeMessages,
     isSessionRunning,
+    getSessionStreamLifecycle,
+    clearSessionStreamError,
     isUserMessage,
     isMessageStreaming,
     messageContent,
     messageParts,
     loadSessionMessages,
     loadEarlierMessages,
+    ensureSessionMediaResolved,
+    registerLocalBlobUrl,
+    getBlobLedgerSnapshot,
+    releaseSession,
+    releaseAllSessions,
     createLocalExchange,
     sendMessageStream,
     sendButtonInteraction,
@@ -1611,35 +2578,93 @@ function partToPayload(part: MessagePart) {
   };
 }
 
-async function readSseStream(
+export async function readSseStream(
   body: ReadableStream<Uint8Array>,
   onPayload: (payload: any) => void,
 ) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let pendingCR = false;
+
+  let parseErrorCount = 0;
+  let handlerErrorCount = 0;
+
+  const emitEvents = (flush = false) => {
+    if (flush && pendingCR) {
+      buffer += "\n";
+      pendingCR = false;
+    }
+    const events = buffer.split("\n\n");
+    buffer = flush ? "" : (events.pop() ?? "");
+
+    for (const event of events) {
+      if (!event) continue;
+      const dataLines: string[] = [];
+      for (const line of event.split("\n")) {
+        if (!line || line.startsWith(":")) continue;
+        if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).replace(/^ /, ""));
+        }
+      }
+      if (!dataLines.length) continue;
+      const data = dataLines.join("\n");
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(data);
+      } catch (error) {
+        parseErrorCount += 1;
+        const errType = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `[SSE] JSON parse error (${errType}), count=${parseErrorCount}, length=${data.length}`,
+        );
+        continue;
+      }
+      try {
+        onPayload(parsed);
+      } catch (error) {
+        handlerErrorCount += 1;
+        const errType = error instanceof Error ? error.name : typeof error;
+        const payloadType =
+          parsed && typeof parsed === "object"
+            ? String(
+                (parsed as Record<string, unknown>).type ||
+                  (parsed as Record<string, unknown>).t ||
+                  "unknown",
+              )
+            : typeof parsed;
+        console.error(
+          `[SSE] payload handler error (${errType}), type=${payloadType}, count=${handlerErrorCount}`,
+        );
+      }
+    }
+  };
+
+  const appendNormalized = (chunk: string) => {
+    if (!chunk) return;
+    let text = chunk;
+    if (pendingCR) {
+      pendingCR = false;
+      buffer += "\n";
+      if (text.startsWith("\n")) {
+        text = text.slice(1);
+      }
+    }
+    if (text.endsWith("\r")) {
+      pendingCR = true;
+      text = text.slice(0, -1);
+    }
+    buffer += text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  };
 
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split("\n\n");
-    buffer = events.pop() || "";
-
-    for (const event of events) {
-      const data = event
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
-      if (!data) continue;
-      try {
-        onPayload(JSON.parse(data));
-      } catch (error) {
-        console.error("Failed to parse SSE payload:", error, data);
-      }
-    }
+    appendNormalized(decoder.decode(value, { stream: true }));
+    emitEvents(false);
   }
+  appendNormalized(decoder.decode());
+  emitEvents(true);
 }
 
 function normalizePartsInternal(parts: unknown): MessagePart[] {
@@ -1774,4 +2799,200 @@ export function parseJsonSafe(value: unknown) {
   } catch {
     return value;
   }
+}
+
+export type StreamDeltaKind = "plain" | "reasoning";
+
+interface PendingStreamDelta {
+  kind: StreamDeltaKind;
+  text: string;
+  sessionId: string;
+}
+
+export function createStreamDeltaBatcher(config: {
+  onApply: (
+    record: ChatRecord,
+    kind: StreamDeltaKind,
+    text: string,
+    sessionId: string,
+  ) => void;
+  isHidden?: () => boolean;
+  scheduleRaf?: (cb: () => void) => number;
+  cancelRaf?: (id: number) => void;
+  scheduleTimer?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  cancelTimer?: (id: ReturnType<typeof setTimeout>) => void;
+}) {
+  const pending = new Map<ChatRecord, PendingStreamDelta>();
+  let rafId: number | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let visibilityBound = false;
+
+  const isDocHidden = () =>
+    config.isHidden
+      ? config.isHidden()
+      : typeof document !== "undefined" && Boolean(document.hidden);
+
+  const reqRaf =
+    config.scheduleRaf ??
+    (typeof requestAnimationFrame === "function"
+      ? (cb: () => void) => requestAnimationFrame(cb)
+      : null);
+  const clrRaf =
+    config.cancelRaf ??
+    (typeof cancelAnimationFrame === "function"
+      ? (id: number) => cancelAnimationFrame(id)
+      : null);
+  const reqTimer =
+    config.scheduleTimer ??
+    ((cb: () => void, ms: number) => setTimeout(cb, ms));
+  const clrTimer =
+    config.cancelTimer ??
+    ((id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+
+  function clearScheduled() {
+    if (rafId !== null && clrRaf) {
+      clrRaf(rafId);
+      rafId = null;
+    }
+    if (timerId !== null) {
+      clrTimer(timerId);
+      timerId = null;
+    }
+  }
+
+  function onVisibilityChange() {
+    if (pending.size > 0 && isDocHidden() && rafId !== null) {
+      // Tab went hidden while an rAF flush was pending: switch to timer flush
+      // so background streams never stall waiting for an inactive rAF tick.
+      clearScheduled();
+      timerId = reqTimer(() => {
+        timerId = null;
+        flushAll();
+      }, 0);
+    }
+  }
+
+  function ensureVisibilityListener() {
+    if (
+      visibilityBound ||
+      typeof document === "undefined" ||
+      typeof document.addEventListener !== "function"
+    ) {
+      return;
+    }
+    visibilityBound = true;
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+
+  function scheduleFlush() {
+    if (rafId !== null || timerId !== null) return;
+    ensureVisibilityListener();
+    if (!isDocHidden() && reqRaf) {
+      rafId = reqRaf(() => {
+        rafId = null;
+        flushAll();
+      });
+    } else {
+      timerId = reqTimer(() => {
+        timerId = null;
+        flushAll();
+      }, 16);
+    }
+  }
+
+  function flush(record: ChatRecord) {
+    const entry = pending.get(record);
+    if (!entry) return;
+    pending.delete(record);
+    if (pending.size === 0) {
+      clearScheduled();
+    }
+    if (entry.text) {
+      config.onApply(record, entry.kind, entry.text, entry.sessionId);
+    }
+  }
+
+  function flushAll() {
+    clearScheduled();
+    if (pending.size === 0) return;
+    const entries = Array.from(pending.entries());
+    pending.clear();
+    for (const [record, entry] of entries) {
+      if (entry.text) {
+        config.onApply(record, entry.kind, entry.text, entry.sessionId);
+      }
+    }
+  }
+
+  function discard(record: ChatRecord) {
+    pending.delete(record);
+    if (pending.size === 0) {
+      clearScheduled();
+    }
+  }
+
+  function enqueue(
+    record: ChatRecord,
+    kind: StreamDeltaKind,
+    text: string,
+    sessionId: string,
+  ) {
+    if (!text) return;
+    const existing = pending.get(record);
+    if (existing && existing.kind !== kind) {
+      // Preserve strict ordering when transitioning between reasoning and plain text.
+      flush(record);
+    }
+    const current = pending.get(record);
+    if (current) {
+      current.text += text;
+      if (sessionId) current.sessionId = sessionId;
+    } else {
+      pending.set(record, { kind, text, sessionId });
+    }
+    scheduleFlush();
+  }
+
+  function dispose() {
+    flushAll();
+    if (
+      visibilityBound &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      visibilityBound = false;
+    }
+  }
+
+  return {
+    enqueue,
+    flush,
+    flushAll,
+    discard,
+    dispose,
+    hasPending: (record?: ChatRecord) =>
+      record ? pending.has(record) : pending.size > 0,
+  };
+}
+
+export function isSessionMissingError(
+  error: unknown,
+  responseMessage?: string,
+): boolean {
+  const status = (error as { response?: { status?: number } })?.response
+    ?.status;
+  if (status === 404 || status === 410) return true;
+  const msg = String(
+    responseMessage ||
+      (error as { response?: { data?: { message?: string } } })?.response?.data
+        ?.message ||
+      (error as { message?: string })?.message ||
+      "",
+  ).toLowerCase();
+  return (
+    msg.includes("not found") ||
+    msg.includes("deleted") ||
+    msg.includes("不存在")
+  );
 }

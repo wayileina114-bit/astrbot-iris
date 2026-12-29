@@ -6,7 +6,6 @@ import json
 import math
 import re
 import sqlite3
-import sys
 import time
 import unicodedata
 from collections import defaultdict
@@ -222,10 +221,11 @@ def _resolve_desk_hub_path(
     ctx_snap = getattr(ctx_store, "desk_snapshot_path", None)
     if ctx_snap is not None:
         candidates.append(Path(ctx_snap))
-    desk_mod = sys.modules.get("data.plugins.astrbot_plugin_cat_companion.desk_mri_api")
-    if desk_mod is not None and callable(getattr(desk_mod, "_desk_directory", None)):
-        with suppress(Exception):
-            candidates.append(Path(desk_mod._desk_directory()) / "desk_hub.json")
+    from .desk_mri_hooks import resolve_desk_directory
+
+    hook_dir = resolve_desk_directory()
+    if hook_dir is not None:
+        candidates.append(hook_dir / "desk_hub.json")
     for st in (event_store, soul_store, ctx_store):
         db_p = getattr(st, "db_path", None)
         if db_p is not None:

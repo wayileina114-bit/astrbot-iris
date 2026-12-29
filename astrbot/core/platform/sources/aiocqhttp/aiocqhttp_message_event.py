@@ -766,17 +766,16 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
         loop = asyncio.get_running_loop()
         last_sent = loop.time() - 0.3
         iterator = generator.__aiter__()
-        pending = asyncio.create_task(anext(iterator))
+        # A task holding StopAsyncIteration would keep the entire send frame.
+        end = object()
+        pending = asyncio.create_task(anext(iterator, end))
         try:
             while True:
-                done, _ = await asyncio.wait({pending})
-                finished = False
-                chain = None
-                if done:
-                    try:
-                        chain = pending.result()
-                    except StopAsyncIteration:
-                        finished = True
+                await asyncio.wait({pending})
+                chain = pending.result()
+                finished = chain is end
+                if finished:
+                    chain = None
 
                 outgoing = []
                 if getattr(chain, "type", None) == "content_blocked":
@@ -822,8 +821,7 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
                     await self.send(message)
                 if finished:
                     break
-                if done:
-                    pending = asyncio.create_task(anext(iterator))
+                pending = asyncio.create_task(anext(iterator, end))
         finally:
             if not pending.done():
                 pending.cancel()

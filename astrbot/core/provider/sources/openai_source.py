@@ -37,6 +37,7 @@ from astrbot.core.agent.message import (
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.companion.prompt_cache import (
     canonicalize_tool_schemas,
+    compute_wire_prefix_fingerprint,
     extract_cache_usage,
 )
 from astrbot.core.exceptions import EmptyModelOutputError, ProviderContentBlockedError
@@ -71,6 +72,49 @@ from .request_retry import (
 chat_completion_timing: ContextVar[dict[str, float] | None] = ContextVar(
     "chat_completion_timing", default=None
 )
+
+_REASONING_TAG_RE = re.compile(r"<(think|thinking)>(.*?)</\1>", re.DOTALL)
+_TRAILING_REASONING_CLOSE_RE = re.compile(r"</(?:think|thinking)>\s*$")
+_PRIMITIVE_COPY_TYPES = (str, int, float, bool)
+
+
+def _cow_copy_value(value: Any) -> Any:
+    if value is None or type(value) in _PRIMITIVE_COPY_TYPES:
+        return value
+    return copy.deepcopy(value)
+
+
+def _cow_detach_contexts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy-on-Write detach message dicts without deep-copying nested multimodal payloads."""
+    detached: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            detached.append(msg)
+            continue
+        copy_msg = dict(msg)
+        content = copy_msg.get("content")
+        if isinstance(content, list) and any(
+            isinstance(part, dict)
+            and ("_no_save" in part or "_cache_boundary" in part)
+            for part in content
+        ):
+            copy_msg["content"] = [
+                dict(part)
+                if isinstance(part, dict)
+                and ("_no_save" in part or "_cache_boundary" in part)
+                else part
+                for part in content
+            ]
+        detached.append(copy_msg)
+    return detached
+
+
+def _callable_accepts_param(fn: Any, param_name: str) -> bool:
+    sig = inspect.signature(fn)
+    return param_name in sig.parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in sig.parameters.values()
+    )
 
 
 class _FirstByteStream(httpx.AsyncByteStream):
@@ -120,6 +164,11 @@ def _attach_httpx_timing_hooks(client: Any, *, has_proxy: bool) -> Any:
             # HTTP retries within this adapter call supersede earlier headers.
             attempt.pop("ttfb_ms", None)
             attempt.pop("request_sent_ms", None)
+            if attempt.get("_http_request_started"):
+                reset_attempt = getattr(obs_timing, "reset_transport_attempt", None)
+                if callable(reset_attempt):
+                    reset_attempt()
+            attempt["_http_request_started"] = True
             obs_timing.record_transport_meta(has_proxy=bool(has_proxy))
             pool_begin_ns = obs_timing.mark_if_absent("t_pool_begin")
             if pool_begin_ns is None:
@@ -220,7 +269,8 @@ def _attach_httpx_timing_hooks(client: Any, *, has_proxy: bool) -> Any:
                         if state["headers_wait_perf_ns"] is not None:
                             obs_timing.record_transport_meta(
                                 headers_wait_ms=(perf_ns - state["headers_wait_perf_ns"])
-                                / 1e6
+                                / 1e6,
+                                overwrite=True,
                             )
                         if (started := attempt.get("transport_started")) is not None:
                             attempt["ttfb_ms"] = (time.monotonic() - started) * 1000
@@ -773,6 +823,126 @@ class ProviderOpenAIOfficial(Provider):
 
         self.reasoning_key = "reasoning_content"
         self._agy_session_manager = AgyCliSessionManager()
+        self._cached_query_sig: tuple[Any, bool] = (
+            getattr(self._query, "__func__", self._query),
+            _callable_accepts_param(self._query, "request_api_key"),
+        )
+        self._cached_query_stream_sig: tuple[Any, bool] = (
+            getattr(self._query_stream, "__func__", self._query_stream),
+            _callable_accepts_param(self._query_stream, "request_api_key"),
+        )
+        self._last_wire_prefix_hashes: dict[str, str] = {}
+
+    def _accepts_request_api_key(self, fn: Any, cache_attr: str) -> bool:
+        target = getattr(fn, "__func__", fn)
+        cached = getattr(self, cache_attr, None)
+        if cached is not None and cached[0] is target:
+            return cached[1]
+        accepts = _callable_accepts_param(fn, "request_api_key")
+        setattr(self, cache_attr, (target, accepts))
+        return accepts
+
+    def _canonical_openai_tools(
+        self, tools: Any, *, omit_empty_param_field: bool
+    ) -> list[dict[str, Any]]:
+        if isinstance(tools, ToolSet):
+            return tools.openai_schema(
+                omit_empty_parameter_field=omit_empty_param_field,
+                strip_local_flags=True,
+            )
+        tool_list = tools.get_func_desc_openai_style(
+            omit_empty_parameter_field=omit_empty_param_field,
+        )
+        if not tool_list:
+            return []
+
+        return canonicalize_tool_schemas(
+            ToolSet._strip_local_flags_canonical(tool) for tool in tool_list
+        )
+
+    def _record_wire_prefix_telemetry(
+        self,
+        payloads: dict[str, Any],
+        conversation_id: str | None,
+        obs_timing: Any,
+    ) -> None:
+        if obs_timing is None or not getattr(obs_timing, "enabled", False):
+            return
+        try:
+            wire_hash, wire_chars = compute_wire_prefix_fingerprint(payloads)
+            key = str(conversation_id).strip() if conversation_id is not None else ""
+            drift = False
+            baseline = True
+            if key:
+                history = getattr(self, "_last_wire_prefix_hashes", None)
+                if history is None:
+                    history = {}
+                    self._last_wire_prefix_hashes = history
+                prev_hash = history.get(key)
+                baseline = prev_hash is None
+                drift = prev_hash is not None and prev_hash != wire_hash
+                if len(history) >= 128 and key not in history:
+                    history.pop(next(iter(history)))
+                history[key] = wire_hash
+            obs_timing.record_transport_meta(
+                wire_prefix_hash=wire_hash,
+                wire_prefix_chars=wire_chars,
+                prefix_hash_drift=drift,
+                wire_prefix_baseline=baseline,
+                overwrite=True,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _record_cache_usage_telemetry(obs_timing: Any, raw_usage: Any) -> None:
+        """Record sanitized prompt-cache token counts on TurnTiming without content."""
+        if raw_usage is None or obs_timing is None or not getattr(obs_timing, "enabled", False):
+            return
+        try:
+            values = (
+                raw_usage
+                if isinstance(raw_usage, dict)
+                else raw_usage.model_dump()
+                if callable(getattr(raw_usage, "model_dump", None))
+                else None
+            )
+            if not isinstance(values, dict):
+                return
+            normalized = extract_cache_usage(values)
+            cached = normalized["cached_tokens"]
+            prompt_tokens = normalized["prompt_tokens"]
+            if not prompt_tokens:
+                miss_tokens = values.get("prompt_cache_miss_tokens")
+                if (
+                    isinstance(miss_tokens, int)
+                    and not isinstance(miss_tokens, bool)
+                    and miss_tokens >= 0
+                ):
+                    prompt_tokens = cached + miss_tokens
+            meta: dict[str, Any] = {}
+            if prompt_tokens > 0:
+                meta["prompt_tokens"] = prompt_tokens
+            cache_hit = normalized["prefix_cache_hit"]
+            if cache_hit is not None:
+                meta["prefix_cache_hit"] = cache_hit
+                meta["cached_tokens"] = cached
+            if meta:
+                obs_timing.record_transport_meta(overwrite=True, **meta)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _reset_obs_transport_attempt(obs_timing: Any) -> None:
+        """Reset stale per-attempt transport marks when retrying on the same turn."""
+        if obs_timing is None or not getattr(obs_timing, "enabled", False):
+            return
+        try:
+            reset_attempt = getattr(obs_timing, "reset_transport_attempt", None)
+            if callable(reset_attempt):
+                reset_attempt()
+        except Exception:
+            pass
 
     def _client_for_key(self, key: str | None):
         """Select request-local SDK options while reusing the HTTP connection pool."""
@@ -1084,22 +1254,11 @@ class ProviderOpenAIOfficial(Provider):
         if tools:
             model = payloads.get("model", "").lower()
             omit_empty_param_field = "gemini" in model
-            tool_list = tools.get_func_desc_openai_style(
-                omit_empty_parameter_field=omit_empty_param_field,
+            canonical_tools = self._canonical_openai_tools(
+                tools, omit_empty_param_field=omit_empty_param_field
             )
-
-            def strip_local(mapping):
-                # Transport markers must not churn the provider tool prefix.
-                return {
-                    key: strip_local(value) if isinstance(value, dict) else value
-                    for key, value in mapping.items()
-                    if key not in {"_no_save", "cache_control"}
-                }
-
-            if tool_list:
-                payloads["tools"] = canonicalize_tool_schemas(
-                    strip_local(tool) for tool in tool_list
-                )
+            if canonical_tools:
+                payloads["tools"] = canonical_tools
                 payloads["tool_choice"] = payloads.get("tool_choice", "auto")
 
         # 不在默认参数中的参数放在 extra_body 中
@@ -1134,6 +1293,11 @@ class ProviderOpenAIOfficial(Provider):
 
         timing = chat_completion_timing.get()
         obs_timing = get_turn_timing() if timing is not None else None
+        if obs_timing is not None and getattr(obs_timing, "enabled", False):
+            get_ms = getattr(obs_timing, "get_milestone_ns", None)
+            if callable(get_ms) and get_ms("t_headers") is not None:
+                self._reset_obs_transport_attempt(obs_timing)
+        self._record_wire_prefix_telemetry(payloads, conversation_id, obs_timing)
         wire_ns: int | None = None
 
         def create_completion():
@@ -1185,6 +1349,7 @@ class ProviderOpenAIOfficial(Provider):
         llm_response = await self._parse_openai_completion(completion, tools)
         if obs_timing is not None and obs_timing.enabled:
             try:
+                self._record_cache_usage_telemetry(obs_timing, completion.usage)
                 recv_ns = obs_timing.now_ns()
                 obs_timing.mark_if_absent("t_first_content", at_ns=recv_ns)
                 if llm_response.reasoning_content:
@@ -1246,22 +1411,11 @@ class ProviderOpenAIOfficial(Provider):
         if tools:
             model = payloads.get("model", "").lower()
             omit_empty_param_field = "gemini" in model
-            tool_list = tools.get_func_desc_openai_style(
-                omit_empty_parameter_field=omit_empty_param_field,
+            canonical_tools = self._canonical_openai_tools(
+                tools, omit_empty_param_field=omit_empty_param_field
             )
-
-            def strip_local(mapping):
-                # Transport markers must not churn the provider tool prefix.
-                return {
-                    key: strip_local(value) if isinstance(value, dict) else value
-                    for key, value in mapping.items()
-                    if key not in {"_no_save", "cache_control"}
-                }
-
-            if tool_list:
-                payloads["tools"] = canonicalize_tool_schemas(
-                    strip_local(tool) for tool in tool_list
-                )
+            if canonical_tools:
+                payloads["tools"] = canonical_tools
                 payloads["tool_choice"] = payloads.get("tool_choice", "auto")
 
         # 不在默认参数中的参数放在 extra_body 中
@@ -1295,7 +1449,13 @@ class ProviderOpenAIOfficial(Provider):
 
         timing = chat_completion_timing.get()
         obs_timing = get_turn_timing() if timing is not None else None
+        if obs_timing is not None and getattr(obs_timing, "enabled", False):
+            get_ms = getattr(obs_timing, "get_milestone_ns", None)
+            if callable(get_ms) and get_ms("t_headers") is not None:
+                self._reset_obs_transport_attempt(obs_timing)
+        self._record_wire_prefix_telemetry(payloads, conversation_id, obs_timing)
         wire_ns: int | None = None
+        last_raw_usage: Any = None
         first_event_recorded = False
         first_content_recorded = False
         first_reasoning_recorded = False
@@ -1465,16 +1625,19 @@ class ProviderOpenAIOfficial(Provider):
                             )
                             _y = True
                     if chunk.usage:
+                        last_raw_usage = chunk.usage
                         llm_response.usage = self._extract_usage(chunk.usage)
                     elif choice and (choice_usage := getattr(choice, "usage", None)):
                         # Workaround for some providers that only return usage in choices[].usage, e.g. MoonshotAI
                         # See https://github.com/AstrBotDevs/AstrBot/issues/6614
+                        last_raw_usage = choice_usage
                         llm_response.usage = self._extract_usage(choice_usage)
                         state.current_completion_snapshot.usage = choice_usage
                     if _y:
                         # Later deltas must not mutate a frame held by the caller.
                         yield copy.copy(llm_response)
         except Exception as exc:
+            self._record_cache_usage_telemetry(obs_timing, last_raw_usage)
             if (
                 llm_response.usage is not None
                 and llm_response.usage.total > 0
@@ -1490,6 +1653,10 @@ class ProviderOpenAIOfficial(Provider):
                 # Preserve the SDK snapshot for truncated and rejected completions.
                 # Parsing below retains reported usage and terminal rejection status.
                 final_completion = state.current_completion_snapshot
+            self._record_cache_usage_telemetry(
+                obs_timing,
+                getattr(final_completion, "usage", None) or last_raw_usage,
+            )
             choices = final_completion.choices or []
             unfinished = bool(choices and choices[0].finish_reason is None)
             if unfinished and choices[0].message.tool_calls:
@@ -1728,19 +1895,14 @@ class ProviderOpenAIOfficial(Provider):
             ):
                 # Some compatible providers wrap reasoning in <think> or <thinking> tags.
                 # we use regex to remove them, and store then in reasoning_content field
-                reasoning_pattern = re.compile(
-                    r"<(think|thinking)>(.*?)</\1>", re.DOTALL
-                )
-                matches = reasoning_pattern.findall(completion_text)
+                matches = _REASONING_TAG_RE.findall(completion_text)
                 if matches:
                     llm_response.reasoning_content = "\n".join(
                         [match[1].strip() for match in matches],
                     )
-                    completion_text = reasoning_pattern.sub("", completion_text)
+                    completion_text = _REASONING_TAG_RE.sub("", completion_text)
                 # Also clean up trailing reasoning closing tags from some models.
-                completion_text = re.sub(
-                    r"</(?:think|thinking)>\s*$", "", completion_text
-                )
+                completion_text = _TRAILING_REASONING_CLOSE_RE.sub("", completion_text)
             if not preserve_whitespace:
                 completion_text = completion_text.strip()
             llm_response.result_chain = MessageChain().message(completion_text)
@@ -1876,7 +2038,7 @@ class ProviderOpenAIOfficial(Provider):
                 audio_urls,
                 extra_user_content_parts,
             )
-        context_query = copy.deepcopy(self._ensure_message_to_dicts(contexts))
+        context_query = _cow_detach_contexts(self._ensure_message_to_dicts(contexts))
         if new_record:
             context_query.append(new_record)
         if system_prompt:
@@ -1924,14 +2086,16 @@ class ProviderOpenAIOfficial(Provider):
         }
         payloads.update(
             {
-                key: copy.deepcopy(value)
+                key: _cow_copy_value(value)
                 for key, value in kwargs.items()
                 if key in self.default_params and key not in reserved
             }
         )
         request_extra_body = kwargs.get("extra_body")
         if isinstance(request_extra_body, dict):
-            payloads.update(copy.deepcopy(request_extra_body))
+            payloads.update(
+                {key: _cow_copy_value(value) for key, value in request_extra_body.items()}
+            )
 
         self._finally_convert_payload(payloads)
         self._get_agy_session_manager().bind_payload_meta(payloads, agy_meta)
@@ -2266,6 +2430,7 @@ class ProviderOpenAIOfficial(Provider):
                     if retry_cnt > 0:
                         _obs = get_turn_timing()
                         if _obs is not None and _obs.enabled:
+                            self._reset_obs_transport_attempt(_obs)
                             _obs.record_transport_meta(
                                 retry_scope="provider_adapter", overwrite=True
                             )
@@ -2274,13 +2439,8 @@ class ProviderOpenAIOfficial(Provider):
                         payloads.get("model"),
                         kwargs,
                     )
-                    query_signature = inspect.signature(self._query)
-                    if (
-                        "request_api_key" in query_signature.parameters
-                        or any(
-                            parameter.kind is inspect.Parameter.VAR_KEYWORD
-                            for parameter in query_signature.parameters.values()
-                        )
+                    if self._accepts_request_api_key(
+                        self._query, "_cached_query_sig"
                     ):
                         query_kwargs["request_api_key"] = chosen_key
                     llm_response = await self._query(
@@ -2396,6 +2556,7 @@ class ProviderOpenAIOfficial(Provider):
                     if retry_cnt > 0:
                         _obs = get_turn_timing()
                         if _obs is not None and _obs.enabled:
+                            self._reset_obs_transport_attempt(_obs)
                             _obs.record_transport_meta(
                                 retry_scope="provider_adapter", overwrite=True
                             )
@@ -2404,13 +2565,8 @@ class ProviderOpenAIOfficial(Provider):
                         payloads.get("model"),
                         kwargs,
                     )
-                    query_signature = inspect.signature(self._query_stream)
-                    if (
-                        "request_api_key" in query_signature.parameters
-                        or any(
-                            parameter.kind is inspect.Parameter.VAR_KEYWORD
-                            for parameter in query_signature.parameters.values()
-                        )
+                    if self._accepts_request_api_key(
+                        self._query_stream, "_cached_query_stream_sig"
                     ):
                         query_kwargs["request_api_key"] = chosen_key
                     async with aclosing(

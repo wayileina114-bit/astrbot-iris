@@ -1,5 +1,9 @@
+<script lang="ts">
+let fallbackRackScopeSeq = 0;
+</script>
+
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   Clapperboard,
   Cpu,
@@ -14,6 +18,7 @@ import type { PluginBridge } from '@shared/bridge';
 import type { ScreenId } from '@shared/types';
 import SettingsView from './SettingsView.vue';
 import PatchBayView from './PatchBayView.vue';
+import { clearPersistedSettingsScope } from '@shared/settingsOutcome';
 
 const props = defineProps<{
   bridge: PluginBridge | null;
@@ -22,6 +27,7 @@ const props = defineProps<{
   refreshNonce: number;
   initialModule?: string;
   initialSubtab?: string;
+  scopeKey?: string;
 }>();
 
 const emit = defineEmits<{
@@ -43,6 +49,13 @@ const MODULES: Array<{ id: ModuleId; ch: string; label: string; icon: any; darkS
 ];
 
 const active = ref<ModuleId>((props.initialModule as ModuleId) || 'memory');
+const fallbackRackScopeKey = ref(`rack:${++fallbackRackScopeSeq}`);
+const rackScopeKey = computed(() => props.scopeKey || fallbackRackScopeKey.value);
+const RACK_SCOPE_EVENTS = ['iris:auth-changed', 'iris:session-reset'];
+function handleRackScopeReset() {
+  clearPersistedSettingsScope(rackScopeKey.value);
+  fallbackRackScopeKey.value = `rack:${++fallbackRackScopeSeq}`;
+}
 watch(() => props.initialModule, (val) => {
   if (val && MODULES.some((m) => m.id === val)) active.value = val as ModuleId;
 });
@@ -78,18 +91,26 @@ function reveal(smooth = false) {
 }
 watch(active, () => reveal(true), { flush: 'post' });
 onMounted(() => {
+  for (const name of RACK_SCOPE_EVENTS) {
+    document.addEventListener(name, handleRackScopeReset);
+  }
   observer = new ResizeObserver(() => reveal());
   observer.observe(rail.value!);
   observer.observe(rail.value!.parentElement!);
 });
-onBeforeUnmount(() => observer?.disconnect());
+onBeforeUnmount(() => {
+  for (const name of RACK_SCOPE_EVENTS) {
+    document.removeEventListener(name, handleRackScopeReset);
+  }
+  observer?.disconnect();
+});
 </script>
 
 <template>
   <div class="rk-shell">
     <!-- Local 184px Module Index (segmented bar on narrow screens) -->
     <aside class="rk-index" aria-label="机架模块">
-      <div class="rk-index-head mono">RACK // MODULES</div>
+      <div class="rk-index-head mono">机架中枢</div>
       <nav ref="rail" v-slide class="rk-nav" @scroll.passive="edges">
         <button
           v-for="m in MODULES"
@@ -102,7 +123,6 @@ onBeforeUnmount(() => observer?.disconnect());
         >
           <component :is="m.icon" :size="14" />
           <span class="rk-item-label">{{ m.label }}</span>
-          <span class="rk-ch mono">{{ m.ch }}</span>
         </button>
       </nav>
     </aside>
@@ -116,6 +136,7 @@ onBeforeUnmount(() => observer?.disconnect());
         <PatchBayView
           v-if="active === 'routing'"
           key="routing"
+          :scope-key="rackScopeKey"
           :refresh-nonce="refreshNonce"
           :bridge="bridge"
           :bridge-ready="bridgeReady"
@@ -126,6 +147,7 @@ onBeforeUnmount(() => observer?.disconnect());
         <SettingsView
           v-else
           :key="active"
+          :scope-key="rackScopeKey"
           :screen="(active as ScreenId)"
           :initial-subtab="initialSubtab"
           :bridge="bridge"
@@ -142,7 +164,7 @@ onBeforeUnmount(() => observer?.disconnect());
 <style scoped>
 .rk-shell {
   display: grid;
-  grid-template-columns: 188px minmax(0, 1fr);
+  grid-template-columns: 158px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   overflow: hidden;
@@ -174,13 +196,13 @@ onBeforeUnmount(() => observer?.disconnect());
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 7px;
-  height: 34px;
+  height: 38px;
   padding: 0 8px;
   border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   text-align: left;
   transition: background-color 150ms var(--ease-out), color 150ms ease, border-color 150ms ease, box-shadow 200ms var(--ease-out), transform 150ms var(--spring-snappy);
 }

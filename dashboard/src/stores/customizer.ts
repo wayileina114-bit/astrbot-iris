@@ -34,18 +34,26 @@ export const useCustomizerStore = defineStore('customizer', {
 
     SET_UI_THEME(payload: string) {
       this.uiTheme = payload;
-      localStorage.setItem('uiTheme', payload);
       const mode: ThemeMode = payload === 'PurpleThemeDark' ? 'dark' : 'light';
       this.themeMode = mode;
-      localStorage.setItem('themeMode', mode);
+      try {
+        localStorage.setItem('uiTheme', payload);
+        localStorage.setItem('themeMode', mode);
+      } catch {
+        // Ignore storage restrictions.
+      }
     },
 
     SET_THEME_MODE(mode: ThemeMode) {
       this.themeMode = mode;
-      localStorage.setItem('themeMode', mode);
       const uiTheme = resolveUiTheme(mode);
       this.uiTheme = uiTheme;
-      localStorage.setItem('uiTheme', uiTheme);
+      try {
+        localStorage.setItem('themeMode', mode);
+        localStorage.setItem('uiTheme', uiTheme);
+      } catch {
+        // Ignore storage restrictions.
+      }
     },
 
     TOGGLE_CHAT_SIDEBAR() {

@@ -1329,7 +1329,10 @@ async def test_dashboard_static_dist_files_are_served(
     assert "window.__astrbotStaticTest" in asset_response.text
     assert asset_response.headers["cache-control"] == "no-cache"
     assert hashed_asset_response.status_code == 200
-    assert hashed_asset_response.headers["cache-control"] == "no-cache"
+    assert (
+        hashed_asset_response.headers["cache-control"]
+        == "public, max-age=31536000, immutable"
+    )
     assert word_suffix_asset_response.status_code == 200
     assert word_suffix_asset_response.headers["cache-control"] == "no-cache"
     assert version_response.status_code == 200

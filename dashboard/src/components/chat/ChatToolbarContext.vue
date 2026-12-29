@@ -3,9 +3,11 @@ import { computed, onMounted } from "vue";
 import { pluginApi } from "@/api/v1";
 import ProviderModelMenu from "@/components/chat/ProviderModelMenu.vue";
 import { pluginSidebarState } from "@/composables/usePluginSidebarItems";
+import { useModuleI18n } from "@/i18n/composables";
 import { useChatHeaderStore } from "@/stores/chatHeader";
 import { useShellBusStore } from "@/stores/shellBus";
 
+const { tm } = useModuleI18n("features/chat");
 const chatHeader = useChatHeaderStore();
 const shellBus = useShellBusStore();
 
@@ -56,11 +58,12 @@ const title = computed(() => {
       class="chat-companion-toggle"
       :class="{ 'is-active': shellBus.companionDrawerOpen }"
       :aria-pressed="shellBus.companionDrawerOpen"
-      title="打开/收起伴生同频侧栏"
+      :title="tm('companion.toggleTitle')"
+      :aria-label="tm('companion.toggleTitle')"
       @click="shellBus.toggleCompanionDrawer()"
     >
       <span class="chat-companion-dot" aria-hidden="true" />
-      <span>伴生同频</span>
+      <span>{{ tm("companion.label") }}</span>
     </button>
   </div>
 </template>

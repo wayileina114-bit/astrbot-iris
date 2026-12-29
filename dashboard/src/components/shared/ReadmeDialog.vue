@@ -6,12 +6,15 @@ import DOMPurify from "dompurify";
 import { pluginApi, statsApi } from "@/api/v1";
 import { useI18n } from "@/i18n/composables";
 import { copyToClipboard } from "@/utils/clipboard";
-import {
-  escapeHtml,
-  ensureShikiLanguages,
-  normalizeShikiLanguage,
-  renderShikiCode,
-} from "@/utils/shiki";
+
+function escapeHtml(value = "") {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
 
 // 1. 在 setup 作用域创建 MarkdownIt 实例
 const md = new MarkdownIt({
@@ -38,6 +41,8 @@ const props = defineProps({
   show: { type: Boolean, default: false },
   pluginName: { type: String, default: "" },
   repoUrl: { type: String, default: null },
+  initialContent: { type: String, default: null },
+  initialLocale: { type: String, default: "" },
   mode: {
     type: String,
     default: "readme",
@@ -170,16 +175,24 @@ async function updateRenderedHtml() {
   }
 
   let highlighter = null;
+  let shikiModule = null;
   const env = {};
   const tokens = md.parse(source, env);
+  const fenceTokens = tokens.filter((token) => token.type === "fence");
 
-  try {
-    const languages = tokens
-      .filter((token) => token.type === "fence")
-      .map((token) => normalizeShikiLanguage(token.info));
-    highlighter = await ensureShikiLanguages(languages);
-  } catch (err) {
-    console.error("Failed to initialize Shiki for README dialog:", err);
+  if (fenceTokens.length > 0) {
+    try {
+      shikiModule = await import("@/utils/shiki");
+      const languages = fenceTokens.map((token) =>
+        shikiModule.normalizeShikiLanguage(token.info),
+      );
+      highlighter = await shikiModule.ensureShikiLanguages(
+        languages,
+        isDark.value ? "dark" : "light",
+      );
+    } catch (err) {
+      console.error("Failed to initialize Shiki for README dialog:", err);
+    }
   }
 
   if (renderId !== lastRenderId.value) return;
@@ -188,13 +201,21 @@ async function updateRenderedHtml() {
 
   md.renderer.rules.fence = (tokens, idx) => {
     const token = tokens[idx];
-    const lang = normalizeShikiLanguage(token.info);
+    const lang = shikiModule
+      ? shikiModule.normalizeShikiLanguage(token.info)
+      : String(token.info || "").trim().split(/\s+/)[0] || "text";
     const code = token.content;
     const escapedLangLabel =
       lang && lang !== "text" ? escapeHtml(lang) : "";
-    const highlighted = highlighter
-      ? renderShikiCode(highlighter, code, lang, isDark.value ? "dark" : "light")
-      : `<pre class="shiki shiki-fallback"><code>${escapeHtml(code)}</code></pre>`;
+    const highlighted =
+      highlighter && shikiModule
+        ? shikiModule.renderShikiCode(
+            highlighter,
+            code,
+            lang,
+            isDark.value ? "dark" : "light",
+          )
+        : `<pre class="shiki shiki-fallback"><code>${escapeHtml(code)}</code></pre>`;
     const html = sanitizeHighlightedBlock(`<div class="code-block-wrapper">
       ${escapedLangLabel ? `<span class="code-lang-label">${escapedLangLabel}</span>` : ""}
       <button class="copy-code-btn" title="${t("core.common.copy")}">
@@ -315,15 +336,49 @@ async function fetchContent() {
   }
 }
 
+function canReuseInitialFirstNotice() {
+  return (
+    props.mode === "first-notice" &&
+    typeof props.initialContent === "string" &&
+    (!props.initialLocale || props.initialLocale === locale.value)
+  );
+}
+
 watch(
   [() => props.show, () => props.pluginName, () => props.mode],
   ([show, name]) => {
     if (!show) return;
     if (requiresPluginName.value && !name) return;
+    if (canReuseInitialFirstNotice()) {
+      lastRequestId.value += 1;
+      loading.value = false;
+      error.value = null;
+      if (props.initialContent.trim().length > 0) {
+        content.value = props.initialContent;
+        isEmpty.value = false;
+      } else {
+        content.value = null;
+        isEmpty.value = true;
+      }
+      return;
+    }
     fetchContent();
   },
   { immediate: true },
 );
+
+watch(locale, () => {
+  if (!props.show || props.mode !== "first-notice") return;
+  if (canReuseInitialFirstNotice()) {
+    lastRequestId.value += 1;
+    loading.value = false;
+    error.value = null;
+    content.value = props.initialContent.trim().length > 0 ? props.initialContent : null;
+    isEmpty.value = !content.value;
+    return;
+  }
+  fetchContent();
+});
 
 watch([content, locale, isDark], () => {
   updateRenderedHtml();
@@ -455,6 +510,15 @@ const showActionArea = computed(() => {
           <p class="text-body-2 text-center text-medium-emphasis">
             {{ error }}
           </p>
+          <v-btn
+            color="primary"
+            variant="tonal"
+            prepend-icon="mdi-refresh"
+            class="mt-4"
+            @click="fetchContent"
+          >
+            {{ t("core.actions.refresh") }}
+          </v-btn>
         </div>
 
         <div

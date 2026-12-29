@@ -87,6 +87,9 @@
       "sessionSeparation": "会话隔离设置已更新"
     },
     "error": {
+      "update": "更新失败!",
+      "add": "添加失败!",
+      "providerNotEnabled": "该提供商未被用户启用",
       "sessionSeparation": "获取会话隔离配置失败",
       "fetchStatus": "获取模型提供商状态失败",
       "testError": "测试 {id} 失败: {error}"

@@ -36,12 +36,14 @@ const props = defineProps<{
   theme: ThemePolarity;
   refreshNonce: number;
   focusNodeId?: string;
+  origin?: import('@shared/types').ReadingOrigin;
 }>();
 
 const emit = defineEmits<{
   navigate: [screen: ScreenId];
   toast: [tone: 'ok' | 'warn' | 'err', text: string];
   focusConsumed: [];
+  returnReading: [];
 }>();
 
 const KIND_META: Record<string, { label: string; color: string }> = {
@@ -123,7 +125,18 @@ const showScanProgress = useDelayedLoading(() => !snapshot.value && loading.valu
 const scanFailed = ref(false);
 const activeKind = ref('all');
 const query = ref('');
-const drawerOpen = ref(true);
+const drawerOpen = ref(false);
+const clues = computed(() => {
+  const origin = props.origin;
+  if (!origin) return [];
+  return (snapshot.value?.nodes || []).flatMap(node => {
+    if (node.id === origin.id || node.id === 'memory-' + origin.id) return [{ node, reason: '同一标识', rank: 1 }];
+    if (origin.day && node.day_key === origin.day) return [{ node, reason: '同日', rank: 2 }];
+    if (origin.title && node.label && node.label.length >= 2 && origin.title.includes(node.label))
+      return [{ node, reason: '标题相近', rank: 3 }];
+    return [];
+  }).sort((a, b) => a.rank - b.rank);
+});
 const drawerTab = ref<'semantics' | 'telemetry'>('semantics');
 const listOpen = ref(false);
 const isFullscreen = ref(false);
@@ -211,7 +224,8 @@ let mriReducedMotion = Boolean(mriReduceMq?.matches);
 let mriInView = true;
 let mriIo: IntersectionObserver | undefined;
 let animRaf: number | null = null;
-let animStartMs = 0;
+let animElapsedMs = 0;
+let lastAnimFrameMs: number | null = null;
 
 function getSpring(id: string): SpringOffset {
   let s = springOffsets.get(id);
@@ -255,6 +269,7 @@ function stopAnimLoop() {
     cancelAnimationFrame(animRaf);
     animRaf = null;
   }
+  lastAnimFrameMs = null;
 }
 
 function stepPhysics(nowMs: number) {
@@ -279,12 +294,20 @@ function stepPhysics(nowMs: number) {
 
 function tickAnim(ts: number) {
   animRaf = null;
-  if (!needsAnimLoop()) return;
-  if (!animStartMs) animStartMs = ts;
+  if (!needsAnimLoop()) {
+    lastAnimFrameMs = null;
+    return;
+  }
+  if (lastAnimFrameMs !== null) {
+    animElapsedMs += Math.min(50, Math.max(0, ts - lastAnimFrameMs));
+  }
+  lastAnimFrameMs = ts;
   stepPhysics(ts);
   draw(ts);
   if (needsAnimLoop()) {
     animRaf = requestAnimationFrame(tickAnim);
+  } else {
+    lastAnimFrameMs = null;
   }
 }
 
@@ -611,6 +634,21 @@ const moodEntries = computed(() => {
     .map((item) => ({ ...item, value: mv[item.key] }));
 });
 
+const warmthHistory = computed(() => {
+  const data = snapshot.value;
+  const history = data?.mood_history?.length ? data.mood_history : data?.mood_curve || [];
+  return history.map(row => typeof row === 'number' ? row : row?.warmth ?? row?.valence)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    .map(v => Math.round(Math.max(0, Math.min(1, v)) * 100));
+});
+
+function radarPoint(index: number, value: number) {
+  const angle = index * 2 * Math.PI / moodEntries.value.length - Math.PI / 2;
+  const radius = 44 * Math.min(1, Math.max(0, value));
+  return [50 + radius * Math.cos(angle), 50 + radius * Math.sin(angle)].join(',');
+}
+const moodPolygon = computed(() => moodEntries.value.map((m, i) => radarPoint(i, m.value)).join(' '));
+
 function nodeColor(node: MriNode): string {
   const raw = node.color || KIND_META[node.kind]?.color || '#7cb8ff';
   return typeof raw === 'string' && raw.trim() ? raw.trim() : '#7cb8ff';
@@ -668,6 +706,92 @@ function scheduleDraw() {
   });
 }
 
+const bgCache: { canvas: HTMLCanvasElement | null; w: number; h: number; dpr: number } = {
+  canvas: null,
+  w: 0,
+  h: 0,
+  dpr: 0,
+};
+const glowSpriteCache = new Map<string, HTMLCanvasElement>();
+const GLOW_SPRITE_SIZE = 64;
+const MAX_GLOW_SPRITES = 64;
+let sweepSpriteCache: HTMLCanvasElement | null = null;
+
+function ensureBgCache(w: number, h: number, dpr: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const tw = Math.round(w * dpr);
+  const th = Math.round(h * dpr);
+  if (bgCache.canvas && bgCache.w === tw && bgCache.h === th && bgCache.dpr === dpr) {
+    return bgCache.canvas;
+  }
+  const off = bgCache.canvas || document.createElement('canvas');
+  off.width = tw;
+  off.height = th;
+  const octx = off.getContext('2d');
+  if (!octx) return null;
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const bgGrad = octx.createRadialGradient(w * 0.5, h * 0.46, 20, w * 0.5, h * 0.46, Math.max(w, h) * 0.65);
+  bgGrad.addColorStop(0, '#101420');
+  bgGrad.addColorStop(0.65, '#090B10');
+  bgGrad.addColorStop(1, '#08090C');
+  octx.fillStyle = bgGrad;
+  octx.fillRect(0, 0, w, h);
+  bgCache.canvas = off;
+  bgCache.w = tw;
+  bgCache.h = th;
+  bgCache.dpr = dpr;
+  return off;
+}
+
+function getGlowSprite(color: string): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const hit = glowSpriteCache.get(color);
+  if (hit) return hit;
+  if (glowSpriteCache.size >= MAX_GLOW_SPRITES) {
+    const oldest = glowSpriteCache.keys().next().value;
+    if (oldest !== undefined) glowSpriteCache.delete(oldest);
+  }
+  const off = document.createElement('canvas');
+  off.width = GLOW_SPRITE_SIZE;
+  off.height = GLOW_SPRITE_SIZE;
+  const octx = off.getContext('2d');
+  if (!octx) return null;
+  const half = GLOW_SPRITE_SIZE / 2;
+  const g = octx.createRadialGradient(half, half, half * 0.08, half, half, half);
+  g.addColorStop(0, colorWithAlpha(color, 1));
+  g.addColorStop(0.45, colorWithAlpha(color, 0.36));
+  g.addColorStop(1, colorWithAlpha(color, 0));
+  octx.fillStyle = g;
+  octx.fillRect(0, 0, GLOW_SPRITE_SIZE, GLOW_SPRITE_SIZE);
+  glowSpriteCache.set(color, off);
+  return off;
+}
+
+function getSweepSprite(): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  if (sweepSpriteCache) return sweepSpriteCache;
+  const size = 256;
+  const off = document.createElement('canvas');
+  off.width = size;
+  off.height = size;
+  const octx = off.getContext('2d');
+  if (!octx) return null;
+  const half = size / 2;
+  const arcSpan = Math.PI * 0.28;
+  const g = octx.createRadialGradient(half, half, half * 0.07, half, half, half);
+  g.addColorStop(0, 'rgba(92, 211, 230, 0)');
+  g.addColorStop(0.65, 'rgba(92, 211, 230, 0.055)');
+  g.addColorStop(1, 'rgba(92, 211, 230, 0.015)');
+  octx.fillStyle = g;
+  octx.beginPath();
+  octx.moveTo(half, half);
+  octx.arc(half, half, half, -arcSpan, 0);
+  octx.closePath();
+  octx.fill();
+  sweepSpriteCache = off;
+  return off;
+}
+
 function draw(frameMs = performance.now()) {
   zoomPercent.value = Math.round(cam.zoom * 100);
   const canvas = canvasRef.value;
@@ -686,32 +810,31 @@ function draw(frameMs = performance.now()) {
   if (!ctx) return;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  // Always-dark precision optical scanner bay in both Dark and Light themes
-  const bgGrad = ctx.createRadialGradient(w * 0.5, h * 0.46, 20, w * 0.5, h * 0.46, Math.max(w, h) * 0.65);
-  bgGrad.addColorStop(0, '#101420');
-  bgGrad.addColorStop(0.65, '#090B10');
-  bgGrad.addColorStop(1, '#08090C');
-  ctx.fillStyle = bgGrad;
+  // Always-dark precision optical scanner bay in both Dark and Light themes.
+  // Paint solid base then blit cached radial vignette to avoid per-frame gradient churn.
+  ctx.fillStyle = '#08090C';
   ctx.fillRect(0, 0, w, h);
+  const cachedBg = ensureBgCache(w, h, dpr);
+  if (cachedBg) {
+    ctx.drawImage(cachedBg, 0, 0, w, h);
+  }
 
   // Subtle polar telemetry rings & precision crosshair ticks
   ctx.save();
   const center = worldToScreen(0.5, 0.46, w, h);
   const sweepR = 180 * cam.zoom;
   if (!mriReducedMotion) {
-    // Calm polar radar sweep sector (18s rev, 5.5% cyan alpha)
-    const angle = (((frameMs - (animStartMs || frameMs)) / 18000) * Math.PI * 2) % (Math.PI * 2);
-    const arcSpan = Math.PI * 0.28;
-    const sweepGrad = ctx.createRadialGradient(center.x, center.y, 12 * cam.zoom, center.x, center.y, sweepR);
-    sweepGrad.addColorStop(0, 'rgba(92, 211, 230, 0)');
-    sweepGrad.addColorStop(0.65, 'rgba(92, 211, 230, 0.055)');
-    sweepGrad.addColorStop(1, 'rgba(92, 211, 230, 0.015)');
-    ctx.fillStyle = sweepGrad;
-    ctx.beginPath();
-    ctx.moveTo(center.x, center.y);
-    ctx.arc(center.x, center.y, sweepR, angle - arcSpan, angle);
-    ctx.closePath();
-    ctx.fill();
+    // Calm polar radar sweep sector (18s rev, 5.5% cyan alpha) from pre-baked offscreen sprite.
+    // Driven solely by accumulated active animation time so idle↔active transitions never jump.
+    const angle = ((animElapsedMs / 18000) * Math.PI * 2) % (Math.PI * 2);
+    const sweepSprite = getSweepSprite();
+    if (sweepSprite) {
+      ctx.save();
+      ctx.translate(center.x, center.y);
+      ctx.rotate(angle);
+      ctx.drawImage(sweepSprite, -sweepR, -sweepR, sweepR * 2, sweepR * 2);
+      ctx.restore();
+    }
     ctx.strokeStyle = 'rgba(92, 211, 230, 0.14)';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -850,7 +973,7 @@ function draw(frameMs = performance.now()) {
 
   // Traveling Bezier comet-tail synapse packets along lit edges (plus sparse ambient sparks)
   if (!mriReducedMotion) {
-    const tBase = (frameMs - (animStartMs || frameMs)) / 1000;
+    const tBase = animElapsedMs / 1000;
     const drawComet = (e: { ax: number; ay: number; bx: number; by: number; cx: number; cy: number }, tRaw: number, colorHead: string, colorTail: string) => {
       for (let k = 3; k >= 0; k--) {
         const t = ((tRaw - k * 0.042) % 1 + 1) % 1;
@@ -900,15 +1023,15 @@ function draw(frameMs = performance.now()) {
     ctx.save();
     ctx.globalAlpha = dimmed ? Math.min(1, 0.26 + waveBoost * 0.7) : 1;
 
-    // Halo
+    // Halo (pre-baked offscreen glow sprite; zero per-frame createRadialGradient allocations)
     const glowR = r * (isSel || isHov ? 3.4 : isNeighbor ? 2.6 : 2.2) * (1 + waveBoost * 0.75);
-    const g = ctx.createRadialGradient(x, y, r * 0.2, x, y, glowR);
-    g.addColorStop(0, colorWithAlpha(col, isSel || isHov || isNeighbor ? 0.5 : 0.4));
-    g.addColorStop(1, colorWithAlpha(col, 0));
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(x, y, glowR, 0, Math.PI * 2);
-    ctx.fill();
+    const haloSprite = getGlowSprite(col);
+    if (haloSprite) {
+      const prevAlpha = ctx.globalAlpha;
+      ctx.globalAlpha = prevAlpha * (isSel || isHov || isNeighbor ? 0.5 : 0.4);
+      ctx.drawImage(haloSprite, x - glowR, y - glowR, glowR * 2, glowR * 2);
+      ctx.globalAlpha = prevAlpha;
+    }
 
     // Shape by kind
     ctx.fillStyle = col;
@@ -931,6 +1054,13 @@ function draw(frameMs = performance.now()) {
     ctx.arc(x - r * 0.22, y - r * 0.22, Math.max(1.5, r * 0.34), 0, Math.PI * 2);
     ctx.fill();
 
+    if (node.id === 'memory-self' || (node.weight || 0) >= 1.2) {
+      ctx.beginPath();
+      ctx.ellipse(x, y, r * 1.85, r * .54, -.39, 0, Math.PI * 2);
+      ctx.strokeStyle = '#E9BD7A';
+      ctx.lineWidth = 1.15;
+      ctx.stroke();
+    }
     if (isSel || isHov) {
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 2;
@@ -966,15 +1096,20 @@ function draw(frameMs = performance.now()) {
   const topGuard = w < 640 ? 86 : 56;
   const bottomGuard = w < 640 ? 68 : 48;
 
+  const seenKinds = new Set<string>();
   for (const item of ranked) {
     const focused = isFocused(item.node.id);
     const isNeighbor = Boolean(focusId && neighbors.has(item.node.id));
     const isPrimary = focused || isNeighbor || primaryShown < primaryCap;
     if (!focused && totalShown >= totalCap) continue;
 
-    const fontSize = focused ? 11.5 : isPrimary ? 11 : 10;
+    if (focusId && !isNeighbor && !focused) continue;
+    const wideView = cam.zoom < .85 && !focused;
+    if (wideView && seenKinds.has(item.node.kind)) continue;
+    if (wideView) seenKinds.add(item.node.kind);
+    const fontSize = focused ? 13 : isPrimary ? 12 : 11;
     const maxChars = focused ? 18 : isPrimary ? 14 : 10;
-    const rawText = item.node.label.length > maxChars ? `${item.node.label.slice(0, maxChars)}…` : item.node.label;
+    const rawText = wideView ? kindLabel(item.node.kind) : item.node.label.length > maxChars ? `${item.node.label.slice(0, maxChars)}…` : item.node.label;
     ctx.font = `${focused ? '600' : '500'} ${fontSize}px "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif`;
     const tw = ctx.measureText(rawText).width;
     const padH = focused || isNeighbor ? 14 : isPrimary ? 10 : 6;
@@ -984,25 +1119,54 @@ function draw(frameMs = performance.now()) {
     const candidates = [
       { bx: item.x + item.r + gap, by: item.y - bh / 2 },
       { bx: item.x - item.r - gap - bw, by: item.y - bh / 2 },
-      { bx: item.x - bw / 2, by: item.y - item.r - 5 - bh },
-      { bx: item.x - bw / 2, by: item.y + item.r + 5 },
+      { bx: item.x - bw / 2, by: item.y - item.r - 6 - bh },
+      { bx: item.x - bw / 2, by: item.y + item.r + 6 },
+      // Small vertical/horizontal offsets (+/- 14px) to resolve dense cluster collisions cleanly
+      { bx: item.x + item.r + gap, by: item.y - bh / 2 - 14 },
+      { bx: item.x + item.r + gap, by: item.y - bh / 2 + 14 },
+      { bx: item.x - item.r - gap - bw, by: item.y - bh / 2 - 14 },
+      { bx: item.x - item.r - gap - bw, by: item.y - bh / 2 + 14 },
+      { bx: item.x - bw / 2 + 14, by: item.y - item.r - 6 - bh - 12 },
+      { bx: item.x - bw / 2 - 14, by: item.y + item.r + 6 + 12 },
     ];
-    let pick: { x1: number; y1: number; x2: number; y2: number } | null = null;
-    for (const c of candidates) {
-      const box = { x1: c.bx, y1: c.by, x2: c.bx + bw, y2: c.by + bh };
-      if (box.x1 < 6 || box.y1 < topGuard || box.x2 > w - 6 || box.y2 > h - bottomGuard) continue;
-      const hit = placed.some(
+    const inBounds = (box: { x1: number; y1: number; x2: number; y2: number }) =>
+      box.x1 >= 6 && box.y1 >= topGuard && box.x2 <= w - 6 && box.y2 <= h - bottomGuard;
+    const collidesLabel = (box: { x1: number; y1: number; x2: number; y2: number }) =>
+      placed.some(
         (p) => !(box.x2 + 4 < p.x1 || box.x1 - 4 > p.x2 || box.y2 + 3 < p.y1 || box.y1 - 3 > p.y2),
       );
-      const hitNode = allPos.some((other) => {
+    const collidesNode = (box: { x1: number; y1: number; x2: number; y2: number }) =>
+      allPos.some((other) => {
         if (other.node.id === item.node.id) return false;
         const nr = other.r + (isPrimary ? 4 : 5);
         return !(box.x2 < other.x - nr || box.x1 > other.x + nr || box.y2 < other.y - nr || box.y1 > other.y + nr);
       });
-      if ((!hit && !hitNode) || focused) {
+
+    let pick: { x1: number; y1: number; x2: number; y2: number } | null = null;
+    // Pass 1: strictly avoid both placed labels AND other star nodes
+    for (const c of candidates) {
+      const box = { x1: c.bx, y1: c.by, x2: c.bx + bw, y2: c.by + bh };
+      if (!inBounds(box)) continue;
+      if (!collidesLabel(box) && !collidesNode(box)) {
         pick = box;
         break;
       }
+    }
+    // Pass 2 (focused hovered/selected labels only): prefer avoiding placed labels even if near another star
+    if (!pick && focused) {
+      for (const c of candidates) {
+        const box = { x1: c.bx, y1: c.by, x2: c.bx + bw, y2: c.by + bh };
+        if (!inBounds(box)) continue;
+        if (!collidesLabel(box)) {
+          pick = box;
+          break;
+        }
+      }
+    }
+    // Pass 3 (focused fallback): guarantee hovered/selected label always stays visible
+    if (!pick && focused) {
+      const fallback = candidates.find((c) => inBounds({ x1: c.bx, y1: c.by, x2: c.bx + bw, y2: c.by + bh })) ?? candidates[0];
+      pick = { x1: fallback.bx, y1: fallback.by, x2: fallback.bx + bw, y2: fallback.by + bh };
     }
     if (!pick) continue;
     placed.push(pick);
@@ -1057,6 +1221,19 @@ function draw(frameMs = performance.now()) {
     }
     ctx.restore();
   }
+
+  let labelOverlaps = 0;
+  for (let i = 0; i < placed.length; i++) {
+    const a = placed[i];
+    for (let j = i + 1; j < placed.length; j++) {
+      const b = placed[j];
+      if (!(a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2)) {
+        labelOverlaps += 1;
+      }
+    }
+  }
+  canvas.dataset.placedLabels = String(placed.length);
+  canvas.dataset.labelOverlaps = String(labelOverlaps);
 }
 
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
@@ -1205,15 +1382,36 @@ function onPointerUp(e: PointerEvent) {
 
 function onWheel(e: WheelEvent) {
   e.preventDefault();
-  stopPanAnim();
   const factor = e.deltaY < 0 ? 1.14 : 0.88;
-  cam.zoom = Math.max(0.45, Math.min(3.5, cam.zoom * factor));
-  scheduleDraw();
+  zoomBy(factor, { clientX: e.clientX, clientY: e.clientY });
 }
 
-function zoomBy(factor: number) {
+function zoomBy(factor: number, anchor?: { clientX: number; clientY: number }) {
   stopPanAnim();
-  cam.zoom = Math.max(0.45, Math.min(3.5, cam.zoom * factor));
+  const oldZoom = cam.zoom;
+  const newZoom = Math.max(0.45, Math.min(3.5, oldZoom * factor));
+  if (newZoom === oldZoom) return;
+  const ratio = newZoom / oldZoom;
+  const canvas = canvasRef.value;
+  if (canvas && anchor) {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const px = anchor.clientX - rect.left;
+      const py = anchor.clientY - rect.top;
+      const cx = rect.width / 2;
+      const cy = rect.height / 2;
+      cam.x = (px - cx) - ((px - cx) - cam.x) * ratio;
+      cam.y = (py - cy) - ((py - cy) - cam.y) * ratio;
+    } else {
+      cam.x *= ratio;
+      cam.y *= ratio;
+    }
+  } else {
+    // Anchor zoom to viewport center when triggered from toolbar buttons
+    cam.x *= ratio;
+    cam.y *= ratio;
+  }
+  cam.zoom = newZoom;
   scheduleDraw();
 }
 
@@ -1322,15 +1520,15 @@ async function load() {
         }));
       snapshot.value = { ...data, nodes };
       ambientEnabled.value = Boolean(data.ambient?.enabled);
-      const requestedFocusId = (props.focusNodeId || '').trim();
+      const requestedFocusId = (props.focusNodeId || (!selectedId.value && props.origin ? clues.value[0]?.node.id : '') || '').trim();
       const matchedFocusNode = requestedFocusId
         ? nodes.find((n) => n.id === requestedFocusId)
         : null;
       if (matchedFocusNode) {
         selectedId.value = matchedFocusNode.id;
-      } else if (nodes.length && (!selectedId.value || !nodes.some((n) => n.id === selectedId.value))) {
-        const defaultNode = pickDefaultNode(nodes);
-        if (defaultNode) selectedId.value = defaultNode.id;
+        drawerOpen.value = true;
+      } else if (selectedId.value && !nodes.some(n => n.id === selectedId.value)) {
+        selectedId.value = null;
       }
       await nextTick();
       if (version === readVersion) {
@@ -1523,7 +1721,7 @@ function onFullscreenChange() {
 
 function onMriVisibility() {
   if (document.hidden) stopAnimLoop();
-  else ensureAnimLoop();
+  else if (needsAnimLoop()) ensureAnimLoop();
 }
 
 function onMriReducedMotion(ev: MediaQueryListEvent) {
@@ -1571,6 +1769,24 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', exitExpanded, true);
   document.removeEventListener('fullscreenchange', onFullscreenChange);
   if (rafId !== null) cancelAnimationFrame(rafId);
+  for (const sprite of glowSpriteCache.values()) {
+    sprite.width = 0;
+    sprite.height = 0;
+  }
+  glowSpriteCache.clear();
+  if (bgCache.canvas) {
+    bgCache.canvas.width = 0;
+    bgCache.canvas.height = 0;
+    bgCache.canvas = null;
+    bgCache.w = 0;
+    bgCache.h = 0;
+    bgCache.dpr = 0;
+  }
+  if (sweepSpriteCache) {
+    sweepSpriteCache.width = 0;
+    sweepSpriteCache.height = 0;
+    sweepSpriteCache = null;
+  }
 });
 </script>
 
@@ -1599,12 +1815,12 @@ onBeforeUnmount(() => {
       <div class="mri-hud">
       <!-- Top Floating Filter HUD -->
       <div class="mri-hud-top">
-        <div class="mri-filters" role="tablist" aria-label="星图分类筛选">
+        <div class="mri-filters" role="group" aria-label="星图分类筛选">
           <button
             v-for="key in FILTER_KEYS"
             :key="key"
             type="button"
-            class="mri-pill"
+            class="mri-pill" :aria-pressed="activeKind === key"
             :class="{ 'is-active': activeKind === key }"
             :style="{ '--pill-c': KIND_META[key].color }"
             @click="activeKind = key"
@@ -1614,10 +1830,18 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <div v-if="origin" class="mri-origin">
+          <button class="od-btn od-btn--sm" type="button" @click="emit('returnReading')">
+            ← 返回{{ origin.tab === 'life' ? '足迹' : '手札' }}
+          </button>
+          <button v-for="clue in clues" :key="clue.node.id" class="od-btn od-btn--sm" type="button"
+            @click="focusNodeOnCanvas(clue.node.id)">{{ clue.reason }} · {{ clue.node.label }}</button>
+          <span v-if="snapshot && !clues.length">暂无对应线索，浏览全部记忆</span>
+        </div>
         <div class="mri-hud-actions">
           <label class="mri-search">
             <Search :size="13" />
-            <input v-model="query" type="text" placeholder="筛选星名…" />
+            <input v-model="query" type="search" aria-label="筛选星名" placeholder="筛选星名…" />
           </label>
           <button
             type="button"
@@ -1652,8 +1876,8 @@ onBeforeUnmount(() => {
       <div class="mri-hud-bl">
         <span v-if="snapshot" class="mri-stat-chip mono" :data-live="!scanFailed && snapshot.source === 'live'">
           <span class="mri-time">{{ scanFailed ? '未更新' : snapshotClockLabel || '未提供快照时间' }}</span>
-          <span class="mri-active" title="活跃节点">{{ snapshot.stats?.active_nodes ?? '—' }}</span>
-          · {{ visibleNodes.length }} NODES · {{ visibleEdges.length }} EDGES · {{ zoomPercent }}%
+          <span class="mri-active" title="活跃节点">活跃 {{ snapshot.stats?.active_nodes ?? '—' }}</span>
+          · {{ visibleNodes.length }} 颗星 · {{ zoomPercent }}%
         </span>
         <button type="button" class="mri-stat-chip mri-stat-btn" @click="listOpen = !listOpen">
           {{ listOpen ? '隐藏节点索引' : '节点索引' }}
@@ -1962,17 +2186,21 @@ onBeforeUnmount(() => {
         </section>
 
         <!-- Mood Vector -->
-        <section v-if="moodEntries.length" class="mri-card mri-mood-card">
+        <section v-if="moodEntries.length || warmthHistory.length" class="mri-card mri-mood-card">
           <header class="mri-card-head"><span>情绪向量</span></header>
-          <div class="mri-vials">
-            <MicroVial
-              v-for="m in moodEntries"
-              :key="m.key"
-              :label="m.label"
-              :value="m.value"
-              :tone="m.tone"
-            />
+          <div v-if="moodEntries.length" class="mri-mood-profile">
+            <svg v-if="moodEntries.length >= 3" class="mri-radar" viewBox="0 0 100 100" role="img"
+              :aria-label="'从顶部顺时针依次为' + moodEntries.map(m => m.label).join('、')">
+              <polygon v-for="level in [0.5, 1]" :key="level" fill="none" stroke="var(--border-strong)"
+                :points="moodEntries.map((_, i) => radarPoint(i, level)).join(' ')" />
+              <polygon :points="moodPolygon" fill="currentColor" fill-opacity=".15" stroke="currentColor" stroke-width="1.5" />
+            </svg>
+            <div class="mri-vials">
+              <MicroVial v-for="m in moodEntries" :key="m.key" :label="m.label" :value="m.value" :tone="m.tone" />
+            </div>
           </div>
+          <Sparkline v-if="warmthHistory.length > 1" :values="warmthHistory" :min="0" :max="100" :height="48"
+            stroke="var(--accent-gold)" label="温暖度变化" unit="%" show-meta />
         </section>
 
         <!-- What-if Dry Run -->
@@ -1984,9 +2212,10 @@ onBeforeUnmount(() => {
           <p class="mri-anchor-hint truncate" :title="selectedNode ? selectedNode.label : '前 6 颗可见星点'">
             推演锚点：{{ selectedNode ? selectedNode.label : '前 6 颗可见星点' }}
           </p>
+          <p class="mri-anchor-hint">仅基于当前图谱做启发式只读模拟（默认基线 60%），不代表真实历史召回因果。</p>
           <div class="mri-slider-row">
             <span class="mono">强度</span>
-            <input v-model.number="whatifStrength" type="range" min="0.1" max="1" step="0.05" />
+            <input v-model.number="whatifStrength" aria-label="推演强度" type="range" min="0.1" max="1" step="0.05" />
             <span class="mono">{{ Math.round(whatifStrength * 100) }}%</span>
           </div>
           <button type="button" class="od-btn od-btn--sm" :disabled="whatifBusy || !bridgeReady" @click="runWhatif">
@@ -2069,7 +2298,7 @@ onBeforeUnmount(() => {
   background: #0B0E17;
   box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
-:global([data-theme="light"]) .mri-stage {
+:is([data-theme="light"]) .mri-stage {
   box-shadow:
     inset -12px 0 24px -20px rgba(0, 0, 0, 0.85),
     inset 0 0 0 1px rgba(255, 255, 255, 0.06),
@@ -2358,7 +2587,7 @@ onBeforeUnmount(() => {
   overflow-x: hidden;
   min-width: 0;
 }
-:global([data-theme="light"]) .mri-drawer {
+:is([data-theme="light"]) .mri-drawer {
   border-left: 1px solid rgba(20, 22, 28, 0.2);
   box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.72), -10px 0 24px -22px rgba(20, 22, 28, 0.35);
 }
@@ -2806,6 +3035,7 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
 }
 .mri-slider-row input {
+  accent-color: var(--accent-indigo);
   flex: 1;
 }
 .mri-ambient-row {
@@ -2896,7 +3126,7 @@ onBeforeUnmount(() => {
   }
   .mri-stage {
     flex: 0 0 auto;
-    height: clamp(256px, 41vh, 344px);
+    height: clamp(360px, 54vh, 540px);
     box-shadow: inset 0 -10px 20px -18px rgba(0, 0, 0, 0.8), inset 0 0 0 1px rgba(255, 255, 255, 0.05);
   }
   .mri-layout.no-drawer .mri-stage,
@@ -2916,7 +3146,7 @@ onBeforeUnmount(() => {
     border-left: 0;
     border-top: 1px solid var(--border-strong);
   }
-  :global([data-theme="light"]) .mri-drawer {
+  :is([data-theme="light"]) .mri-drawer {
     border-left: 0;
     border-top: 1px solid rgba(20, 22, 28, 0.2);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
@@ -3057,5 +3287,24 @@ onBeforeUnmount(() => {
   font-size: 11px;
   line-height: 1.45;
   color: var(--text-muted);
+}
+.mri-origin {
+  display: flex; align-items: center; gap: 8px; max-width: 100%; overflow-x: auto;
+  font-size: 12px; pointer-events: auto; color: var(--mri-hud-ink);
+  background: var(--mri-hud-bg); padding: 4px 8px; border-radius: 12px;
+}
+.mri-origin > * { flex: none; white-space: nowrap; }
+.mri-origin { order: 3; }
+.mri-mood-profile { display: flex; gap: 10px; align-items: center; }
+.mri-radar { flex: 0 0 27%; width: 27%; color: var(--accent-indigo); }
+.mri-mood-profile .mri-vials { flex: 1; min-width: 0; }
+@media (max-width: 540px) {
+  .mri-filters, .mri-hud-actions { flex: 1 0 100%; min-width: 0; flex-wrap: nowrap; gap: 4px; }
+  .mri-filters { justify-content: space-between; }
+  .mri-pill { flex: 1; justify-content: center; gap: 3px; padding-inline: 2px; }
+  .mri-search { flex: 1; min-width: 32px; }
+  .mri-search input { min-width: 0; width: 100%; }
+  .mri-hud-actions .od-btn { flex: none; padding-inline: 7px; }
+  .mri-stage:has(.mri-origin) { min-height: 455px; }
 }
 </style>

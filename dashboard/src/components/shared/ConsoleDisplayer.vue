@@ -2,6 +2,7 @@
 import { logApi, pluginApi } from "@/api/v1";
 import { useModuleI18n } from "@/i18n/composables";
 import { normalizeTextInput } from "@/utils/inputValue";
+import { subscribeLiveLogStream } from "@/utils/liveLogHub";
 import { EventSourcePolyfill } from "event-source-polyfill";
 
 const { tm } = useModuleI18n("features/console");
@@ -198,6 +199,7 @@ const { tm } = useModuleI18n("features/console");
 
 <script>
 import { markRaw } from "vue";
+import { getToken as getAuthToken } from "@/api/http";
 import { observeSession } from "@/utils/sessionBoundary";
 import { useModuleI18n as useConsoleI18n } from "@/i18n/composables";
 
@@ -247,6 +249,8 @@ export default {
       eventSource: null,
       isUnmounted: false,
       streamEpoch: 0,
+      renderEpoch: 0,
+      renderFrame: 0,
       sessionObserver: null,
       sessionEnded: false,
       retryTimer: null,
@@ -254,6 +258,10 @@ export default {
       maxRetryAttempts: 10,
       baseRetryDelay: 1000,
       lastEventId: null,
+      serverLogEpoch: null,
+      initialHistoryLoaded: false,
+      initialHistoryInFlight: false,
+      pendingLiveDuringHistory: markRaw([]),
     };
   },
   computed: {
@@ -414,6 +422,11 @@ export default {
   methods: {
     stopStream() {
       this.streamEpoch++;
+      this.renderEpoch++;
+      if (this.renderFrame) {
+        cancelAnimationFrame(this.renderFrame);
+        this.renderFrame = 0;
+      }
       const source = this.eventSource;
       this.eventSource = null;
       source?.close();
@@ -425,6 +438,10 @@ export default {
       this.logBatch.frame = this.logBatch.timer = 0;
       this.logBatch.rows.length = 0;
       this.lastEventId = null;
+      this.serverLogEpoch = null;
+      this.initialHistoryLoaded = false;
+      this.initialHistoryInFlight = false;
+      this.pendingLiveDuringHistory.length = 0;
       this.localLogCache = [];
       this.logKeys.clear();
       this.pluginDisplayNames = {};
@@ -435,13 +452,18 @@ export default {
       this.stopStream();
       const epoch = this.streamEpoch;
       if (this.isUnmounted || this.sessionEnded || !this.active || document.hidden) return;
-      await this.fetchLogHistory();
-      if (epoch !== this.streamEpoch) return;
-      if (this.workspaceMode) {
-        await this.fetchPluginDisplayNames();
-        if (epoch !== this.streamEpoch) return;
-      }
+      // Connect SSE FIRST while buffering incoming live events during initial
+      // history fetch so zero events between history snapshot and SSE open are lost.
+      this.initialHistoryLoaded = false;
+      this.initialHistoryInFlight = true;
       this.connectSSE();
+      // Fetch plugin display names in parallel without delaying SSE open or history display.
+      if (this.workspaceMode) {
+        void this.fetchPluginDisplayNames();
+      }
+      const historyResult = await this.fetchLogHistory({ isInitial: true });
+      if (epoch !== this.streamEpoch) return;
+      this.initialHistoryLoaded = historyResult !== false;
     },
     connectSSE() {
       if (this.isUnmounted) return;
@@ -450,40 +472,59 @@ export default {
         this.eventSource = null;
       }
 
-      console.log(`正在连接日志流... (尝试次数: ${this.retryAttempts})`);
-
-      const token = localStorage.getItem("token");
-
-      const epoch = this.streamEpoch;
-      this.eventSource = markRaw(new EventSourcePolyfill(logApi.liveUrl(), {
-        headers: {
-          Authorization: token ? `Bearer ${token}` : "",
-        },
-        heartbeatTimeout: 300000,
-        withCredentials: true,
-      }));
-      const source = this.eventSource;
-      const current = () => epoch === this.streamEpoch && source === this.eventSource;
-
-      this.eventSource.onopen = () => {
-        if (!current()) return;
-        console.log("日志流连接成功！");
-        this.retryAttempts = 0;
-
-        if (!this.lastEventId) {
-          this.fetchLogHistory();
+      const extractEpoch = (payload, eventLastEventId) => {
+        if (
+          payload &&
+          payload.epoch !== undefined &&
+          payload.epoch !== null &&
+          String(payload.epoch).trim() !== ""
+        ) {
+          return String(payload.epoch).trim();
         }
+        if (typeof eventLastEventId === "string" && eventLastEventId.includes(":")) {
+          const prefix = eventLastEventId.slice(0, eventLastEventId.indexOf(":")).trim();
+          if (prefix) return prefix;
+        }
+        return null;
       };
 
-      this.eventSource.onmessage = (event) => {
-        if (!current()) return;
+      const epoch = this.streamEpoch;
+      const handleIncomingEvent = (event) => {
         try {
+          const payload = JSON.parse(event.data);
+          if (this.isUnmounted) return;
+          const incomingEpoch =
+            event.serverEpoch ?? extractEpoch(payload, event.lastEventId);
+          if (incomingEpoch !== null) {
+            if (payload && (payload.epoch === undefined || payload.epoch === null)) {
+              payload.epoch = incomingEpoch;
+            }
+            if (
+              event.epochChanged ||
+              (this.serverLogEpoch !== null &&
+                this.serverLogEpoch !== incomingEpoch)
+            ) {
+              // Flush any queued rows from the previous epoch before resetting dedup
+              // so mixed-epoch batches never flip serverLogEpoch backwards or wipe lastEventId.
+              if (this.logBatch.rows.length > 0 && !this.initialHistoryInFlight) {
+                cancelAnimationFrame(this.logBatch.frame);
+                clearTimeout(this.logBatch.timer);
+                this.logBatch.frame = this.logBatch.timer = 0;
+                this.processNewLogs(this.logBatch.rows.splice(0));
+              }
+              this.resetDedupForEpoch(incomingEpoch, event.lastEventId || null);
+            } else if (this.serverLogEpoch === null) {
+              this.serverLogEpoch = incomingEpoch;
+            }
+          }
           if (event.lastEventId) {
             this.lastEventId = event.lastEventId;
           }
 
-          const payload = JSON.parse(event.data);
-          if (this.isUnmounted) return;
+          if (this.initialHistoryInFlight) {
+            this.pendingLiveDuringHistory.push(payload);
+            return;
+          }
           const batch = this.logBatch;
           batch.rows.push(payload);
           if (!batch.frame) {
@@ -500,6 +541,89 @@ export default {
         } catch (e) {
           console.error("解析日志失败:", e);
         }
+      };
+
+      // Use the ref-counted shared live log SSE hub within the authenticated session.
+      if (typeof subscribeLiveLogStream === "function") {
+        let subscription = null;
+        const isCurrent = () =>
+          epoch === this.streamEpoch &&
+          subscription !== null &&
+          subscription === this.eventSource;
+        subscription = markRaw(
+          subscribeLiveLogStream(logApi.liveUrl(), {
+            onOpen: (meta) => {
+              if (!isCurrent()) return;
+              this.retryAttempts = 0;
+              if (meta?.lastEventId) {
+                this.lastEventId = meta.lastEventId;
+              }
+              const shouldBackfill =
+                Boolean(meta?.reconnected) ||
+                (!this.initialHistoryLoaded &&
+                  !this.initialHistoryInFlight &&
+                  !this.lastEventId);
+              if (shouldBackfill) {
+                void this.fetchLogHistory();
+              }
+            },
+            onMessage: (event) => {
+              if (!isCurrent()) return;
+              handleIncomingEvent(event);
+            },
+            onError: (err) => {
+              if (!isCurrent()) return;
+              if (err?.status === 401) {
+                console.error("鉴权失败 (401)，可能是 Token 过期了。");
+              } else {
+                console.warn("日志流连接错误:", err);
+              }
+            },
+          }),
+        );
+        this.eventSource = subscription;
+        return;
+      }
+
+      console.log(`正在连接日志流... (尝试次数: ${this.retryAttempts})`);
+
+      let token = null;
+      try {
+        token =
+          typeof getAuthToken === "function"
+            ? getAuthToken()
+            : localStorage.getItem("token");
+      } catch {
+        token = null;
+      }
+
+      this.eventSource = markRaw(new EventSourcePolyfill(logApi.liveUrl(), {
+        headers: {
+          Authorization: token ? `Bearer ${token}` : "",
+        },
+        heartbeatTimeout: 300000,
+        withCredentials: true,
+      }));
+      const source = this.eventSource;
+      const current = () => epoch === this.streamEpoch && source === this.eventSource;
+
+      this.eventSource.onopen = () => {
+        if (!current()) return;
+        console.log("日志流连接成功！");
+        this.retryAttempts = 0;
+
+        if (
+          !this.initialHistoryLoaded &&
+          !this.initialHistoryInFlight &&
+          !this.lastEventId
+        ) {
+          void this.fetchLogHistory();
+        }
+      };
+
+      this.eventSource.onmessage = (event) => {
+        if (!current()) return;
+        handleIncomingEvent(event);
       };
 
       this.eventSource.onerror = (err) => {
@@ -547,15 +671,74 @@ export default {
       };
     },
 
+    resetDedupForEpoch(nextEpoch, nextLastEventId = null) {
+      this.serverLogEpoch = nextEpoch;
+      this.lastEventId = nextLastEventId;
+      this.logKeys.clear();
+      // Archive retained pre-restart rows under non-colliding keys so post-restart
+      // dedup never drops new logs while refreshDisplay() ring-buffer checks keep
+      // pre-restart rows visible until actually evicted.
+      for (const row of this.localLogCache) {
+        if (!row) continue;
+        const archivedKey = `archived:${row._renderId}`;
+        row._cacheKey = archivedKey;
+        this.logKeys.set(archivedKey, row);
+      }
+    },
+
     processNewLogs(newLogs) {
       if (this.isUnmounted || !newLogs?.length) return;
       const keys = this.logKeys;
       const previous = this.localLogCache;
-      const cutoff = previous.length === this.maxLogCacheLength ? previous[0].time : -Infinity;
+      let epochResetThisBatch = false;
       const incoming = [];
+      const batchTupleCounts = new Map();
       for (const log of newLogs) {
+        const logEpoch =
+          log &&
+          log.epoch !== undefined &&
+          log.epoch !== null &&
+          String(log.epoch).trim() !== ""
+            ? String(log.epoch).trim()
+            : null;
+        if (logEpoch !== null) {
+          if (this.serverLogEpoch !== null && this.serverLogEpoch !== logEpoch) {
+            const keepLastEventId =
+              typeof this.lastEventId === "string" &&
+              this.lastEventId.startsWith(`${logEpoch}:`)
+                ? this.lastEventId
+                : null;
+            this.resetDedupForEpoch(logEpoch, keepLastEventId);
+            batchTupleCounts.clear();
+            epochResetThisBatch = true;
+          } else if (this.serverLogEpoch === null) {
+            this.serverLogEpoch = logEpoch;
+          }
+        }
+        const prevOldestEpoch =
+          previous.length > 0 &&
+          previous[0].epoch !== undefined &&
+          previous[0].epoch !== null &&
+          String(previous[0].epoch).trim() !== ""
+            ? String(previous[0].epoch).trim()
+            : null;
+        const cutoff =
+          !epochResetThisBatch &&
+          previous.length === this.maxLogCacheLength &&
+          (logEpoch === null || prevOldestEpoch === null || prevOldestEpoch === logEpoch)
+            ? previous[0].time
+            : -Infinity;
         if (log.time < cutoff) continue;
-        const key = JSON.stringify([log.time, log.level, log.data]);
+        const explicitId = log.id ?? log.seq;
+        let key;
+        if (explicitId !== undefined && explicitId !== null && explicitId !== "") {
+          key = logEpoch !== null ? `id:${logEpoch}:${explicitId}` : `id:${explicitId}`;
+        } else {
+          const baseTuple = `${logEpoch ?? ""}\u0000${log.time ?? ""}\u0000${log.level ?? ""}\u0000${log.data ?? ""}`;
+          const occIndex = batchTupleCounts.get(baseTuple) || 0;
+          batchTupleCounts.set(baseTuple, occIndex + 1);
+          key = `t:${baseTuple}\u0000${occIndex}`;
+        }
         if (keys.has(key)) continue;
         const row = markRaw({ ...log, _renderId: this.nextLogId++, _cacheKey: key });
         keys.set(key, row);
@@ -566,7 +749,9 @@ export default {
         row.time >= (index ? incoming[index - 1].time : previous.at(-1)?.time ?? -Infinity)
       );
       const rows = previous.concat(incoming);
-      if (!ordered) rows.sort((a, b) => a.time - b.time);
+      if (!ordered) {
+        rows.sort((a, b) => (a.time - b.time) || (a._renderId - b._renderId));
+      }
       const removed = rows.splice(0, Math.max(0, rows.length - this.maxLogCacheLength));
       for (const row of removed) keys.delete(row._cacheKey);
       this.localLogCache = rows;
@@ -597,16 +782,31 @@ export default {
       }
     },
 
-    async fetchLogHistory() {
+    async fetchLogHistory({ isInitial = false } = {}) {
       const epoch = this.streamEpoch;
+      this.initialHistoryInFlight = true;
       try {
         const res = await logApi.history();
-        if (epoch !== this.streamEpoch) return;
-        if (res.data.data.logs && res.data.data.logs.length > 0) {
-          this.processNewLogs(res.data.data.logs);
+        if (epoch !== this.streamEpoch) return false;
+        const logs = res.data?.data?.logs || [];
+        if (logs.length > 0) {
+          this.processNewLogs(logs);
         }
+        if (isInitial) {
+          this.initialHistoryLoaded = true;
+        }
+        return true;
       } catch (err) {
         console.error("Failed to fetch log history:", err);
+        return false;
+      } finally {
+        if (epoch === this.streamEpoch) {
+          this.initialHistoryInFlight = false;
+          if (this.pendingLiveDuringHistory.length) {
+            const buffered = this.pendingLiveDuringHistory.splice(0);
+            this.processNewLogs(buffered);
+          }
+        }
       }
     },
 
@@ -748,6 +948,12 @@ export default {
       const termElement = this.$refs.term;
       if (!termElement) return;
 
+      const renderEpoch = ++this.renderEpoch;
+      if (this.renderFrame) {
+        cancelAnimationFrame(this.renderFrame);
+        this.renderFrame = 0;
+      }
+
       const shouldStickToBottom =
         termElement.scrollHeight -
           termElement.scrollTop -
@@ -757,17 +963,81 @@ export default {
       termElement.replaceChildren();
       if (!this.localLogCache || this.localLogCache.length === 0) return;
 
-      const fragment = document.createDocumentFragment();
-      this.localLogCache.forEach((logItem) => {
-        if (this.isLogVisible(logItem)) {
-          fragment.appendChild(this.buildLogElement(logItem));
-        }
-      });
-      this.appendLogBatch(termElement, fragment);
+      const visibleRows = [];
+      for (const logItem of this.localLogCache) {
+        if (this.isLogVisible(logItem)) visibleRows.push(logItem);
+      }
+      if (!visibleRows.length) return;
+
+      const WINDOW_SIZE = 260;
+      const startIndex = Math.max(0, visibleRows.length - WINDOW_SIZE);
+      const initialFragment = document.createDocumentFragment();
+      for (let i = startIndex; i < visibleRows.length; i += 1) {
+        initialFragment.appendChild(this.buildLogElement(visibleRows[i]));
+      }
+      this.appendLogBatch(termElement, initialFragment);
       if (shouldStickToBottom) {
         termElement.scrollTop = termElement.scrollHeight;
       } else {
         termElement.scrollTop = previousScrollTop;
+      }
+
+      // Stream any older matching rows above the initial window in bounded rAF slices
+      // so filter/search changes never block the main thread with 1000 synchronous DOM nodes.
+      if (startIndex > 0) {
+        if (typeof requestAnimationFrame === "function") {
+          let cursor = startIndex;
+          const prependSlice = () => {
+            this.renderFrame = 0;
+            if (this.isUnmounted || renderEpoch !== this.renderEpoch || !termElement.isConnected) {
+              return;
+            }
+            const sliceStart = Math.max(0, cursor - WINDOW_SIZE);
+            const olderFragment = document.createDocumentFragment();
+            for (let i = sliceStart; i < cursor; i += 1) {
+              const row = visibleRows[i];
+              // Skip rows evicted from the ring buffer while chunked prepending was in flight.
+              if (row._cacheKey && !this.logKeys.has(row._cacheKey)) continue;
+              olderFragment.appendChild(this.buildLogElement(row));
+            }
+            if (olderFragment.childNodes.length) {
+              const beforeHeight = termElement.scrollHeight;
+              const wasAtBottom =
+                termElement.scrollHeight -
+                  termElement.scrollTop -
+                  termElement.clientHeight <=
+                24;
+              const wrapper = document.createElement("div");
+              wrapper.appendChild(olderFragment);
+              termElement.insertBefore(wrapper, termElement.firstChild);
+              if (wasAtBottom) {
+                termElement.scrollTop = termElement.scrollHeight;
+              } else {
+                termElement.scrollTop += termElement.scrollHeight - beforeHeight;
+              }
+            }
+            cursor = sliceStart;
+            if (cursor > 0) {
+              this.renderFrame = requestAnimationFrame(prependSlice);
+            }
+          };
+          this.renderFrame = requestAnimationFrame(prependSlice);
+        } else {
+          const olderFragment = document.createDocumentFragment();
+          for (let i = 0; i < startIndex; i += 1) {
+            const row = visibleRows[i];
+            if (row._cacheKey && !this.logKeys.has(row._cacheKey)) continue;
+            olderFragment.appendChild(this.buildLogElement(row));
+          }
+          if (olderFragment.childNodes.length) {
+            const wrapper = document.createElement("div");
+            wrapper.appendChild(olderFragment);
+            termElement.insertBefore(wrapper, termElement.firstChild);
+            if (shouldStickToBottom) {
+              termElement.scrollTop = termElement.scrollHeight;
+            }
+          }
+        }
       }
     },
 
@@ -1197,6 +1467,8 @@ export default {
   font-family: var(--obs-mono, SFMono-Regular, Menlo, Monaco, Consolas, var(--astrbot-font-cjk-mono), monospace);
   font-size: var(--console-log-font-size, 12px);
   white-space: pre-wrap;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 22px;
 }
 
 :deep(.console-log-line--structured) {

@@ -866,11 +866,16 @@ export const chatApi = {
       }),
     );
   },
-  getSession(sessionId: string, params?: ChatHistoryPageParams) {
+  getSession(
+    sessionId: string,
+    params?: ChatHistoryPageParams,
+    options?: { signal?: AbortSignal },
+  ) {
     return typed<any>(
       openApiV1.getChatSession({
         path: { session_id: sessionId },
         query: generatedQuery(params),
+        ...(options?.signal ? { signal: options.signal } : {}),
       }),
     );
   },

@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { diaryPlaceKey, type DiaryPlace } from './diaryPlace';
 import { watchDeskRevocations } from './deskRevocations';
-import { computed, defineAsyncComponent, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch, type AsyncComponentLoader } from 'vue';
+import { computed, defineAsyncComponent, defineComponent, h, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch, type AsyncComponentLoader } from 'vue';
 import {
   AlertTriangle,
   BookOpen,
@@ -25,7 +26,8 @@ import {
   type ThemePolarity,
 } from '@shared/bridge';
 import { HASH_ALIASES, type NavTarget } from '@shared/nav';
-import type { DeskState, LifeOverview, StatusPayload } from '@shared/types';
+import { clearPersistedSettingsScope } from '@shared/settingsOutcome';
+import type { DeskDraft, DeskState, LifeOverview, ReadingOrigin, StatusPayload } from '@shared/types';
 import CommandPalette from '@shared/components/CommandPalette.vue';
 import StatusLed from '@shared/components/StatusLed.vue';
 
@@ -119,6 +121,22 @@ const instrument = ref<InstrumentId>('home');
 const codexTab = ref<'diaries' | 'thoughts' | 'life'>('diaries');
 const rackModule = ref<string>('memory');
 const rackSubtab = ref<string>();
+const diaryPlace = ref<DiaryPlace>();
+provide(diaryPlaceKey, diaryPlace);
+const readingOrigin = ref<ReadingOrigin>();
+const focusEntry = ref<Pick<ReadingOrigin, 'id' | 'lifePage'>>();
+function exploreReading(origin: ReadingOrigin) {
+  readingOrigin.value = origin;
+  go('mri');
+}
+function readEntry(tab: ReadingOrigin['tab'], id: string, lifePage?: ReadingOrigin['lifePage']) {
+  go('codex', tab);
+  focusEntry.value = { id, lifePage };
+}
+function returnToReading() {
+  const origin = readingOrigin.value;
+  if (origin) readEntry(origin.tab, origin.id, origin.lifePage);
+}
 const focusMriNode = ref<string>('');
 const paletteOpen = ref(false);
 const bridgeReady = ref(false);
@@ -127,10 +145,14 @@ const initErrorKind = ref<'unauthorized' | 'error'>('error');
 let isDisposed = false;
 const statusData = ref<StatusPayload | null>(null);
 const deskPreviews = new Map<string, string>();
-const deskDrafts = new Map<string, {
-  text: string; link: string; receipt?: string;
-  reply?: { id: string; version: string; experienceKey?: string };
-}>();
+const deskDrafts = new Map<string, DeskDraft>();
+export interface UnconfirmedDismissEntry {
+  itemId: string;
+  relatedIds: string[];
+  initiatedAt: number;
+  recheckAttempts: number;
+}
+const unconfirmedDismisses = reactive(new Map<string, UnconfirmedDismissEntry>());
 const deskData = ref<DeskState | null>(null);
 const lifeSnippet = ref<LifeOverview | null>(null);
 const refreshing = ref(false);
@@ -163,6 +185,8 @@ function toggleTheme() {
 }
 
 function go(target: InstrumentId, sub?: string) {
+  focusEntry.value = undefined;
+  if (target !== 'mri') readingOrigin.value = undefined;
   instrument.value = target;
   if (target !== 'mri') {
     focusMriNode.value = '';
@@ -316,11 +340,14 @@ function parseHash() {
 // then hand each promise to the entering view exactly once.
 let generation = 0;
 let writes = 0;
+let pendingDeskWrites = 0;
+const deskWritePending = ref(false);
 let launcherHidden = false;
 let sleepTimer: number | undefined;
 const pageHidden = ref(document.hidden);
 const sleeping = ref(document.hidden);
 const scopeGeneration = ref(0);
+const authGeneration = ref(0);
 let revocations: ReturnType<typeof watchDeskRevocations> | undefined;
 const awaitingScope = ref(false);
 function startRevocations() {
@@ -340,14 +367,19 @@ function startRevocations() {
 const invalidations = ['iris:auth-changed', 'iris:session-reset', 'iris:source-revoked'];
 function clearPage() {
   generation += 1;
+  readEpoch += 1;
   dialUpdating.value = false;
   dialStale.value = false;
   lastMood = -Infinity;
   deskPreviews.clear();
+  diaryPlace.value = undefined;
   snapshots.clear();
   entering.clear();
   refreshing.value = false;
   statusData.value = null;
+  readingOrigin.value = undefined;
+  focusEntry.value = undefined;
+  focusMriNode.value = '';
   deskData.value = null;
   lifeSnippet.value = null;
   toast.value = null;
@@ -371,7 +403,9 @@ function syncVisibility() {
   if (!bridgeReady.value && initErrorKind.value === 'unauthorized') return;
   if (pageHidden.value) {
     wakeStarted = undefined;
+    readEpoch += 1;
     snapshots.clear();
+    entering.clear();
     revocations?.cancelWake();
     awaitingScope.value = true;
     if (sleepTimer !== undefined || sleeping.value) return;
@@ -419,8 +453,15 @@ function invalidateScope(event: Event) {
       ['desk_item_dismissed', 'capsule_archived', 'desk_scope_withdrawn'].includes(reason))) {
     // A parent may invalidate any reply. Only plain drafts have no lineage.
     for (const [key, draft] of deskDrafts) if (draft.reply) deskDrafts.delete(key);
+    if (typeof detail?.itemId === 'string' && detail.itemId.length > 0) {
+      unconfirmedDismisses.delete(detail.itemId);
+    }
   } else {
     deskDrafts.clear();
+    unconfirmedDismisses.clear();
+    clearPersistedSettingsScope(`console:${authGeneration.value}`);
+    clearPersistedSettingsScope();
+    authGeneration.value += 1;
   }
   if (event.type === 'iris:session-reset' || reason === 'bridge_http_401' || reason === 'http_401') {
     revocations?.stop();
@@ -504,8 +545,9 @@ function onNavigateScreenEvent(event: Event) {
   }
 }
 const entering = new Map<string, Promise<unknown>>();
+let readEpoch = 0;
 function readKey(path: string, params?: Record<string, any>) {
-  return JSON.stringify([path, params ?? null]);
+  return JSON.stringify([scopeGeneration.value, readEpoch, path, params ?? null]);
 }
 
 const snapshots = new Map<string, Promise<unknown>>();
@@ -518,8 +560,8 @@ function navigationBridge(raw: PluginBridge): PluginBridge {
       const first = entering.get(key);
       entering.delete(key);
       if (first) return first as Promise<T>;
-      // An in-flight read belongs to this bridge only. No completed results
-      // survive, and parameterized summaries can never satisfy a full read.
+      // An in-flight read belongs to this bridge, scope, and read epoch only.
+      // No completed results survive, and parameterized summaries can never satisfy a full read.
       const summary = (path === 'page/desk/state' && params?.projection === 'observatory') ||
         (path === 'page/life/overview' && params?.limit === 12) ||
         (path === 'page/status' && (params?.projection === 'summary' || params?.projection === 'health'));
@@ -533,13 +575,30 @@ function navigationBridge(raw: PluginBridge): PluginBridge {
       return pending;
     },
     apiPost<T>(path: string, body?: Record<string, any>) {
+      readEpoch += 1;
       entering.clear();
       snapshots.clear();
       const scope = scopeGeneration.value;
+      const auth = authGeneration.value;
       const start = generation;
+      const isDeskRevokeWrite =
+        (path === 'page/desk/item_action' && body?.action === 'dismiss') ||
+        path === 'page/desk/capsule/archive';
+      let releasedDeskWrite = false;
+      const releaseDeskWrite = () => {
+        if (!isDeskRevokeWrite || releasedDeskWrite) return;
+        releasedDeskWrite = true;
+        pendingDeskWrites = Math.max(0, pendingDeskWrites - 1);
+        deskWritePending.value = pendingDeskWrites > 0;
+      };
+      if (isDeskRevokeWrite) {
+        pendingDeskWrites += 1;
+        deskWritePending.value = true;
+      }
       const pending = raw.apiPost<T>(path, body);
       writes++;
       return pending.then(result => {
+        releaseDeskWrite();
         // The originating view may already be gone. Deliver only within
         // the original session and only after a confirmed mutation.
         if (!isDisposed && scope === scopeGeneration.value) {
@@ -549,19 +608,66 @@ function navigationBridge(raw: PluginBridge): PluginBridge {
           const archived = path === 'page/desk/capsule/archive' &&
             response?.state === 'archived' && response.capsule_id === body?.capsule_id;
           if (dismissed || archived) {
+            const revokedId = dismissed ? body?.id : body?.capsule_id;
+            if (typeof revokedId === 'string' && revokedId) {
+              unconfirmedDismisses.delete(revokedId);
+            }
             document.dispatchEvent(new CustomEvent('iris:source-revoked', { detail: {
               reason: dismissed ? 'desk_item_dismissed' : 'capsule_archived',
-              itemId: dismissed ? body?.id : body?.capsule_id,
+              itemId: revokedId,
             } }));
           }
         }
         return result;
+      }, err => {
+        // Record unconfirmed timeout dismiss BEFORE releasing the global desk write lock
+        // so remounts or follow-up GETs never flash the potentially dismissed card.
+        const rawErr = err as { code?: string; isTimeout?: boolean; status?: number; message?: string; data?: { code?: string; error?: string } } | null;
+        const isTimeout = Boolean(
+          rawErr?.isTimeout ||
+          rawErr?.code === 'timeout' ||
+          rawErr?.data?.code === 'timeout' ||
+          rawErr?.data?.error === 'timeout' ||
+          rawErr?.status === 408 ||
+          rawErr?.status === 504 ||
+          /timeout|timed out|超时/i.test(String(rawErr?.message || '')),
+        );
+        if (
+          !isDisposed &&
+          auth === authGeneration.value &&
+          path === 'page/desk/item_action' &&
+          body?.action === 'dismiss' &&
+          typeof body?.id === 'string' &&
+          body.id &&
+          isTimeout
+        ) {
+          if (!unconfirmedDismisses.has(body.id)) {
+            unconfirmedDismisses.set(body.id, {
+              itemId: body.id,
+              relatedIds: [],
+              initiatedAt: Date.now(),
+              recheckAttempts: 0,
+            });
+          }
+        }
+        releaseDeskWrite();
+        throw err;
       }).finally(() => {
         writes--;
-        if (scope !== scopeGeneration.value) return;
+        releaseDeskWrite();
+        if (auth !== authGeneration.value) return;
+        readEpoch += 1;
         snapshots.clear();
-        for (const read of snapshotPaths) entering.delete(readKey(read));
+        entering.clear();
         if (!path.startsWith('page/desk/')) return;
+        if (scope !== scopeGeneration.value) {
+          // A concurrent same-session iris:source-revoked remounted the view mid-write.
+          // Trigger an authoritative refresh once all desk revocation writes settle.
+          if (isDeskRevokeWrite && !deskWritePending.value && (instrument.value === 'desk' || instrument.value === 'home')) {
+            void updatePage(false);
+          }
+          return;
+        }
         if (generation !== start && (instrument.value === 'desk' || instrument.value === 'home')) void updatePage(true);
       });
     },
@@ -608,12 +714,13 @@ async function updatePage(manual: boolean) {
   if (manual) { snapshots.clear(); refreshNonce.value += 1; }
   if (!manual && !home) {
     if (instrument.value === 'desk') {
-      preload('page/desk/state');
+      if (!deskWritePending.value) preload('page/desk/state');
     } else if (instrument.value === 'mri') {
       preload('page/mri/snapshot');
     } else if (instrument.value === 'codex') {
       if (codexTab.value === 'life') {
-        preload('page/life/overview', { limit: 20, paged: '1' });
+        // Returning to a filtered page must not preload the unfiltered timeline.
+        if (!focusEntry.value?.lifePage) preload('page/life/overview', { limit: 20, paged: '1' });
       } else {
         preload(codexTab.value === 'diaries' ? 'page/memory/diaries' : 'page/thoughts');
       }
@@ -680,8 +787,9 @@ function refreshGlobal() {
   void updatePage(true);
 }
 
-function onKeydown(e: KeyboardEvent) {
+function onHostShortcutKeydown(e: KeyboardEvent) {
   const hostShortcut = matchHostShellShortcut(e);
+  if (!hostShortcut) return;
   if (hostShortcut === 'commandPalette') {
     e.preventDefault();
     if (isHostEmbedded.value && sendHostShortcut('commandPalette', bridge.value)) {
@@ -695,8 +803,10 @@ function onKeydown(e: KeyboardEvent) {
     if (sendHostShortcut('consoleDrawer', bridge.value)) {
       e.preventDefault();
     }
-    return;
   }
+}
+
+function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && !paletteOpen.value && instrument.value !== 'home') {
     if (e.defaultPrevented) return;
     const target = e.target as HTMLElement | null;
@@ -828,6 +938,7 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', syncVisibility);
   syncVisibility();
   window.addEventListener('hashchange', parseHash);
+  window.addEventListener('keydown', onHostShortcutKeydown, true);
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('resize', updateNavIndicator);
   syncSpotlightListener();
@@ -843,13 +954,18 @@ onMounted(async () => {
   }
   if (!bridge.value || isDisposed) return;
   try {
+    if (bridge.value.isEmbedded) {
+      isHostEmbedded.value = true;
+    }
+    disposeHostCaps = bridge.value.onHostCapabilities?.((caps) => {
+      if (isDisposed) return;
+      isHostEmbedded.value = true;
+      if (typeof caps.headerSlot === 'boolean') syncHeaderSlot(caps.headerSlot);
+    });
     if (isHostEmbedded.value) {
       if (bridge.value.hostHeaderSlot) {
         hostHeaderActive.value = true;
       }
-      disposeHostCaps = bridge.value.onHostCapabilities?.((caps) => {
-        if (!isDisposed && typeof caps.headerSlot === 'boolean') syncHeaderSlot(caps.headerSlot);
-      });
       disposeHeaderCmd = bridge.value.onHeaderCommand?.(({ kind, id }) => {
         if (kind === 'tab' && NAV_ITEMS.some((item) => item.id === id)) {
           go(id as InstrumentId);
@@ -865,6 +981,9 @@ onMounted(async () => {
     bridge.value = navigationBridge(bridge.value);
     for (const name of invalidations) document.addEventListener(name, invalidateScope);
     disposeContext = bridge.value.onContext?.((ctx: any) => {
+      if (ctx?.isEmbedded === true) {
+        isHostEmbedded.value = true;
+      }
       if (typeof ctx?.isDark === 'boolean') {
         const next: ThemePolarity = ctx.isDark ? 'dark' : 'light';
         theme.value = next;
@@ -912,6 +1031,7 @@ onBeforeUnmount(() => {
   if (typeof disposeHostCaps === 'function') disposeHostCaps();
   syncHeaderSlot(false);
   window.removeEventListener('hashchange', parseHash);
+  window.removeEventListener('keydown', onHostShortcutKeydown, true);
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('resize', updateNavIndicator);
   spotReducedMq?.removeEventListener?.('change', syncSpotlightListener);
@@ -943,7 +1063,7 @@ onBeforeUnmount(() => {
           <circle cx="12" cy="12" r="10" :fill="theme === 'dark' ? '#0B0E17' : '#FFFFFF'" stroke="var(--accent-indigo)" stroke-width="1.6" />
           <circle cx="12" cy="12" r="3.6" fill="var(--accent-gold)" />
         </svg>
-        <span class="nso-brand-text mono">OBSERVATORY</span>
+        <span class="nso-brand-text mono">窗边书房</span>
       </button>
 
       <nav ref="navRef" class="nso-nav" aria-label="主仪器导航">
@@ -1010,19 +1130,22 @@ onBeforeUnmount(() => {
           :life="lifeSnippet"
           :updating="dialUpdating" :stale="dialStale" @sync="syncDial"
           @go="go"
+          @read-life="readEntry('life', $event)"
         />
         <SharedDeskView
           v-else-if="instrument === 'desk'"
           key="desk"
           :drafts="deskDrafts"
           :previews="deskPreviews"
-        :bridge="bridge"
-        :bridge-ready="bridgeReady"
-        :theme="theme"
-        :refresh-nonce="refreshNonce"
-        @navigate="navigateScreen"
-        @toast="showToast"
-      />
+          :unconfirmed-dismisses="unconfirmedDismisses"
+          :bridge="bridge"
+          :bridge-ready="bridgeReady"
+          :write-pending="deskWritePending"
+          :theme="theme"
+          :refresh-nonce="refreshNonce"
+          @navigate="navigateScreen"
+          @toast="showToast"
+        />
       <MriView
         v-else-if="instrument === 'mri'"
         key="mri"
@@ -1031,6 +1154,8 @@ onBeforeUnmount(() => {
         :theme="theme"
         :refresh-nonce="refreshNonce"
         :focus-node-id="focusMriNode"
+        :origin="readingOrigin"
+        @return-reading="returnToReading"
         @focus-consumed="focusMriNode = ''"
         @navigate="navigateScreen"
         @toast="showToast"
@@ -1042,6 +1167,8 @@ onBeforeUnmount(() => {
         :bridge-ready="bridgeReady"
         :refresh-nonce="refreshNonce"
         :initial-tab="codexTab"
+        :focus-entry="focusEntry"
+        @explore="exploreReading"
         :desk="deskData"
         @choose="go('codex', $event)"
         @toast="showToast"
@@ -1049,6 +1176,7 @@ onBeforeUnmount(() => {
       <RackHubView
         v-else
         key="rack"
+        :scope-key="`console:${authGeneration}`"
         :bridge="bridge"
         :bridge-ready="bridgeReady"
         :theme="theme"

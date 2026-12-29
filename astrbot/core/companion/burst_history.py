@@ -1,8 +1,11 @@
 """One-use local JSON preparation during an already admitted private wait."""
 
 import asyncio
+import atexit
 import json
 import sqlite3
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 from sqlalchemy import Text, cast, func, select
@@ -11,6 +14,116 @@ from astrbot.core.db.po import ConversationV2
 from astrbot.core.utils.turn_timing import get_turn_timing
 
 from .participation import DirectAdmission
+
+_MIN_PREPARSE_BYTES = 16384
+_MAX_PREPARSE_BYTES = 4 * 1024 * 1024
+_MAX_INFLIGHT_PARSES = 2
+_PARSE_EXECUTOR_LOCK = threading.Lock()
+_PARSE_EXECUTOR: ThreadPoolExecutor | None = None
+_INFLIGHT_PARSE_COUNT = 0
+
+
+def _submit_parse_task(func, *args):
+    global _PARSE_EXECUTOR, _INFLIGHT_PARSE_COUNT
+    # Cancel the caller's future immediately, but keep the physical queue slot
+    # until the worker actually discards its arguments.
+    result = Future()
+
+    def _run():
+        if result.set_running_or_notify_cancel():
+            return func(*args)
+        return None
+
+    with _PARSE_EXECUTOR_LOCK:
+        if _INFLIGHT_PARSE_COUNT >= _MAX_INFLIGHT_PARSES:
+            return None
+        if _PARSE_EXECUTOR is None:
+            _PARSE_EXECUTOR = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="burst-history-parse",
+            )
+        _INFLIGHT_PARSE_COUNT += 1
+        try:
+            cf_fut = _PARSE_EXECUTOR.submit(_run)
+        except BaseException:
+            _INFLIGHT_PARSE_COUNT = max(0, _INFLIGHT_PARSE_COUNT - 1)
+            raise
+
+    def _release(task) -> None:
+        global _INFLIGHT_PARSE_COUNT
+        with _PARSE_EXECUTOR_LOCK:
+            _INFLIGHT_PARSE_COUNT = max(0, _INFLIGHT_PARSE_COUNT - 1)
+
+        if task.cancelled():
+            result.cancel()
+        elif not result.cancelled():
+            if (error := task.exception()) is not None:
+                result.set_exception(error)
+            else:
+                result.set_result(task.result())
+
+    cf_fut.add_done_callback(_release)
+    return result
+
+
+def _shutdown_parse_executor() -> None:
+    global _PARSE_EXECUTOR
+    with _PARSE_EXECUTOR_LOCK:
+        executor = _PARSE_EXECUTOR
+        _PARSE_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+atexit.register(_shutdown_parse_executor)
+
+
+async def _cancellable_to_thread(func, *args):
+    """Run a pure function in a dedicated single-worker executor with immediate cancel wakeup.
+
+    Python threads cannot be interrupted mid-call, so awaiting ``to_thread``
+    directly can stall debounce completion when cancelled during a large parse.
+    Using a dedicated single-worker executor prevents repeated cancelled burst
+    parses from saturating the default thread pool, and queued cancelled tasks
+    are skipped before running while bridging through an asyncio Future lets
+    cancellation return immediately.
+    """
+    loop = asyncio.get_running_loop()
+    cf_fut = _submit_parse_task(func, *args)
+    if cf_fut is None:
+        return None
+    waiter = loop.create_future()
+
+    def _deliver() -> None:
+        if waiter.done():
+            return
+        if cf_fut.cancelled():
+            waiter.cancel()
+            return
+        exc = cf_fut.exception()
+        if exc is not None:
+            waiter.set_exception(exc)
+        else:
+            waiter.set_result(cf_fut.result())
+
+    def _on_done(_fut) -> None:
+        if waiter.done() or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(_deliver)
+        except RuntimeError:
+            pass
+
+    cf_fut.add_done_callback(_on_done)
+    try:
+        return await waiter
+    except asyncio.CancelledError:
+        cf_fut.cancel()
+        if waiter.done() and not waiter.cancelled():
+            waiter.exception()
+        elif not waiter.done():
+            waiter.cancel()
+        raise
 
 
 def _selection(event, context):
@@ -103,7 +216,7 @@ async def _prepare(event, context):
     if type(db) is not SQLiteDatabase or db is not context.companion.database:
         return None
     origin, cid, platform, persona = selection[-4:]
-    # Skip oversized and small histories. Never create a session selection,
+    # Skip tiny and pathological histories. Never create a session selection,
     # fetch a URL, project a message, or warm an authorization decision.
     async with db.get_db() as session:
         raw = await session.scalar(
@@ -112,12 +225,16 @@ async def _prepare(event, context):
                 ConversationV2.conversation_id == cid,
                 ConversationV2.platform_id == platform,
                 ConversationV2.persona_id == persona,
-                func.octet_length(ConversationV2.content).between(16384, 262144),
+                func.octet_length(ConversationV2.content).between(
+                    _MIN_PREPARSE_BYTES, _MAX_PREPARSE_BYTES
+                ),
             )
         )
     if type(raw) is not str or _selection(event, context) != selection:
         return None
-    parsed = json.loads(raw)
+    parsed = await _cancellable_to_thread(json.loads, raw)
+    if _selection(event, context) != selection:
+        return None
     if isinstance(parsed, list):
         return _HistoryPreview(selection, raw, parsed)
     return None

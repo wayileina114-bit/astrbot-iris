@@ -1,4 +1,4 @@
-﻿{
+{
     "welcome": "Добро пожаловать",
     "dashboard": "Статистика",
     "platforms": "Боты",
@@ -47,6 +47,10 @@
     "github": "GitHub",
     "drag": "Перетащить",
     "groups": {
+        "chat": "Диалоги",
+        "study": "Кабинет",
+        "settings": "Настройки",
+        "extensionsData": "Расширения и данные",
         "more": "Дополнительно",
         "system": "Система",
         "extension": "Расширения"

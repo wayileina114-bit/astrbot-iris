@@ -12,14 +12,14 @@
               class="welcome-status-ribbon"
               :class="{ 'is-pending': !onboardingResolved }"
               :aria-hidden="!onboardingResolved || undefined"
-              aria-label="系统就绪概览"
+              :aria-label="tm('status.overviewLabel')"
             >
               <span
                 class="welcome-status-item"
                 :class="{ 'is-ok': providerStepState === 'completed' }"
               >
                 <span class="welcome-status-dot" aria-hidden="true" />
-                <span>模型{{ providerStepState === 'completed' ? '已就绪' : '待配置' }}</span>
+                <span>{{ providerStepState === 'completed' ? tm('status.providerReady') : tm('status.providerPending') }}</span>
               </span>
               <span class="welcome-status-sep" aria-hidden="true">·</span>
               <span
@@ -27,11 +27,11 @@
                 :class="{ 'is-ok': platformStepState === 'completed' }"
               >
                 <span class="welcome-status-dot" aria-hidden="true" />
-                <span>平台{{ platformStepState === 'completed' ? '已接入' : '待接入' }}</span>
+                <span>{{ platformStepState === 'completed' ? tm('status.platformReady') : tm('status.platformPending') }}</span>
               </span>
               <span class="welcome-status-sep" aria-hidden="true">·</span>
               <span class="welcome-status-item mono">
-                <span>插件 {{ activePluginCount }}</span>
+                <span>{{ tm('status.pluginsCount', { count: activePluginCount }) }}</span>
               </span>
             </div>
           </div>
@@ -45,7 +45,7 @@
               @click="toggleDefaultHome"
             >
               <span class="welcome-home-toggle__dot" aria-hidden="true" />
-              <span>默认进入观星台</span>
+              <span>{{ tm('homeToggle.label') }}</span>
             </button>
           </div>
         </v-col>
@@ -57,74 +57,64 @@
           <div
             class="welcome-portals"
             :class="{ 'is-single': !companionRoute }"
-            aria-label="主入口"
-            @pointermove.passive="onPortalPointerMove"
+            :aria-label="tm('portals.ariaLabel')"
           >
             <router-link
               v-if="companionRoute"
               :to="companionRoute"
               class="welcome-portal welcome-portal--gold"
             >
+              <img class="welcome-window" :src="night ? nightWindow : dawnWindow" alt="" />
               <span class="welcome-portal__head">
-                <span class="welcome-portal__kicker mono">SANCTUARY</span>
-                <span class="welcome-portal__icon" aria-hidden="true">
-                  <Sparkles :size="17" />
-                </span>
+                <span class="welcome-portal__icon" aria-hidden="true"><Sparkles :size="18" /></span>
               </span>
               <span class="welcome-portal__body">
-                <span class="welcome-portal__title">观星台</span>
+                <span class="welcome-portal__title">{{ tm('portals.observatory.title') }}</span>
                 <span class="welcome-portal__desc">
-                  伴生台 · 共享书桌 · 潜意识 MRI
+                  {{ tm('portals.observatory.desc') }}
                 </span>
               </span>
               <span class="welcome-portal__cta">
-                <span>进入观星台</span>
+                <span>{{ tm('portals.observatory.cta') }}</span>
                 <ArrowRight :size="14" />
               </span>
             </router-link>
 
-            <router-link
-              to="/chat"
-              class="welcome-portal welcome-portal--indigo"
-            >
-              <span class="welcome-portal__head">
-                <span class="welcome-portal__kicker mono">CONVERSATION</span>
-                <span class="welcome-portal__icon" aria-hidden="true">
-                  <MessageSquare :size="17" />
-                </span>
-              </span>
+            <section class="welcome-portal welcome-portal--indigo">
+              <span class="welcome-portal__icon" aria-hidden="true"><MessageSquare :size="18" /></span>
               <span class="welcome-portal__body">
-                <span class="welcome-portal__title">对话 WebUI</span>
-                <span class="welcome-portal__desc">立即开启会话、切换模型或测试人设</span>
+                <router-link class="welcome-portal__title" :to="recentChat ? { name: 'ChatDetail', params: { conversationId: recentChat } } : '/chat'">
+                  {{ recentChat ? tm('portals.chat.continueTitle') : tm('portals.chat.startTitle') }}
+                </router-link>
+                <span class="welcome-portal__desc">{{ recentChat ? tm('portals.chat.continueDesc') : tm('portals.chat.startDesc') }}</span>
               </span>
-              <span class="welcome-portal__cta">
-                <span>开启对话</span>
-                <ArrowRight :size="14" />
-              </span>
-            </router-link>
+              <router-link class="welcome-portal__cta new-chat" to="/chat">
+                <span>{{ tm('portals.chat.newChatCta') }}</span><ArrowRight :size="14" />
+              </router-link>
+            </section>
           </div>
 
           <!-- Precision Machined Instrument Utility Rail -->
-          <nav class="welcome-utility-rail" aria-label="快捷工具">
+          <nav class="welcome-utility-rail" :aria-label="tm('utilities.ariaLabel')">
             <router-link to="/providers" class="welcome-util-item">
               <Box :size="15" class="welcome-util-icon" />
-              <span>模型提供商</span>
+              <span>{{ tm('utilities.providers') }}</span>
             </router-link>
             <router-link to="/platforms" class="welcome-util-item">
               <Radio :size="15" class="welcome-util-icon" />
-              <span>消息平台</span>
+              <span>{{ tm('utilities.platforms') }}</span>
             </router-link>
             <router-link to="/extension" class="welcome-util-item">
               <Puzzle :size="15" class="welcome-util-icon" />
-              <span>扩展插件</span>
+              <span>{{ tm('utilities.extensions') }}</span>
             </router-link>
             <router-link to="/config" class="welcome-util-item">
               <SlidersHorizontal :size="15" class="welcome-util-icon" />
-              <span>配置文件</span>
+              <span>{{ tm('utilities.config') }}</span>
             </router-link>
             <router-link to="/settings" class="welcome-util-item">
               <Settings :size="15" class="welcome-util-icon" />
-              <span>系统设置</span>
+              <span>{{ tm('utilities.settings') }}</span>
             </router-link>
           </nav>
         </v-col>
@@ -134,7 +124,7 @@
         <v-col cols="12">
           <div v-if="!onboardingResolved" class="welcome-onboard-bar" :aria-busy="showOnboardLoading || undefined">
             <span v-if="showOnboardLoading" class="welcome-onboard-pill welcome-onboard-pill--loading">
-              <span class="welcome-onboard-pill__label">正在检查环境状态…</span>
+              <span class="welcome-onboard-pill__label">{{ tm('onboard.checkingStatus') }}</span>
             </span>
           </div>
 
@@ -146,10 +136,10 @@
               @click="onboardingExpanded = true"
             >
               <Check :size="13" class="welcome-onboard-pill__check" />
-              <span class="welcome-onboard-pill__label">环境就绪</span>
+              <span class="welcome-onboard-pill__label">{{ tm('onboard.readyBadge') }}</span>
               <span class="welcome-onboard-pill__count mono">{{ completedStepsCount }}/3</span>
               <span class="welcome-onboard-pill__sep" aria-hidden="true">·</span>
-              <span class="welcome-onboard-pill__action">展开引导</span>
+              <span class="welcome-onboard-pill__action">{{ tm('onboard.expandGuide') }}</span>
             </button>
           </div>
 
@@ -164,7 +154,7 @@
                 class="welcome-onboard-collapse"
                 @click="onboardingExpanded = false"
               >
-                收起引导
+                {{ tm('onboard.collapseGuide') }}
               </button>
             </div>
 
@@ -302,9 +292,9 @@
       </v-row>
     </v-container>
 
-    <AddNewPlatform v-model:show="showAddPlatformDialog" :metadata="platformMetadata" :config_data="platformConfigData"
+    <AddNewPlatform v-if="hasOpenedPlatformDialog" v-model:show="showAddPlatformDialog" :metadata="platformMetadata" :config_data="platformConfigData"
       @refresh-config="loadPlatformConfigBase" />
-    <ProviderConfigDialog v-model="showProviderDialog" />
+    <ProviderConfigDialog v-if="hasOpenedProviderDialog" v-model="showProviderDialog" />
     <v-dialog v-model="showComputerAccessHelpDialog" max-width="640">
       <v-card>
         <v-card-title class="text-h3 pa-4 pb-0 pl-6">
@@ -344,15 +334,19 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from '@lucide/vue';
-import AddNewPlatform from '@/components/platform/AddNewPlatform.vue';
-import ProviderConfigDialog from '@/components/chat/ProviderConfigDialog.vue';
-import { configProfileApi, providerApi, systemConfigApi } from '@/api/v1';
+import dawnWindow from '../../../companion-ui/public/scenes/atelier-hero-dawn.webp';
+import nightWindow from '../../../companion-ui/public/scenes/atelier-hero-nocturne.webp';
+import { chatApi, configProfileApi, providerApi, systemConfigApi } from '@/api/v1';
 import { pluginSidebarState } from '@/composables/usePluginSidebarItems';
 import { useDelayedLoading } from '@/utils/livingMotion';
 import { useCustomizerStore } from '@/stores/customizer';
 import { useI18n, useModuleI18n } from '@/i18n/composables';
 import { useToast } from '@/utils/toast';
 
+const loadAddNewPlatform = () => import('@/components/platform/AddNewPlatform.vue');
+const loadProviderConfigDialog = () => import('@/components/chat/ProviderConfigDialog.vue');
+const AddNewPlatform = defineAsyncComponent(loadAddNewPlatform);
+const ProviderConfigDialog = defineAsyncComponent(loadProviderConfigDialog);
 const LazyMarkdownRender = defineAsyncComponent(
   () => import('@/components/shared/LazyMarkdownRender.vue'),
 );
@@ -370,9 +364,16 @@ const { tm } = useModuleI18n('features/welcome');
 const { locale } = useI18n();
 const { success: showSuccess, error: showError } = useToast();
 
-const defaultHomeIsCompanion = ref(
-  typeof window !== 'undefined' && localStorage.getItem(DEFAULT_HOME_KEY) === 'companion',
-);
+function safeReadDefaultHome(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(DEFAULT_HOME_KEY) === 'companion';
+  } catch {
+    return false;
+  }
+}
+
+const defaultHomeIsCompanion = ref(safeReadDefaultHome());
 
 const companionRoute = computed(() => {
   const plugin = pluginSidebarState.plugins.find(
@@ -391,55 +392,44 @@ function toggleDefaultHome() {
   const next = !defaultHomeIsCompanion.value;
   defaultHomeIsCompanion.value = next;
   if (typeof window !== 'undefined') {
-    localStorage.setItem(DEFAULT_HOME_KEY, next ? 'companion' : 'welcome');
+    try {
+      localStorage.setItem(DEFAULT_HOME_KEY, next ? 'companion' : 'welcome');
+    } catch {
+      // Ignore storage restrictions.
+    }
   }
-  showSuccess(next ? '已设为默认进入观星台' : '已恢复默认进入欢迎页');
+  showSuccess(next ? tm('homeToggle.enabledToast') : tm('homeToggle.disabledToast'));
 }
 
 const activePluginCount = computed(() =>
   pluginSidebarState.plugins.filter((entry) => entry.activated).length,
 );
 
-let portalSpotRaf = 0;
-let lastPortalEvent: PointerEvent | null = null;
-function onPortalPointerMove(event: PointerEvent) {
-  if (
-    event.pointerType === 'touch' ||
-    typeof window === 'undefined' ||
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
-    window.matchMedia('(pointer: coarse)').matches
-  ) {
-    return;
-  }
-  lastPortalEvent = event;
-  if (portalSpotRaf) return;
-  portalSpotRaf = requestAnimationFrame(() => {
-    portalSpotRaf = 0;
-    const ev = lastPortalEvent;
-    if (!ev) return;
-    const card = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.welcome-portal');
-    if (!card) return;
-    const rect = card.getBoundingClientRect();
-    card.style.setProperty('--mx', `${(ev.clientX - rect.left).toFixed(1)}px`);
-    card.style.setProperty('--my', `${(ev.clientY - rect.top).toFixed(1)}px`);
-  });
-}
-
 function maybeRedirectToCompanion() {
   if (typeof window === 'undefined') return;
+  if (route.path !== '/' && route.path !== '/welcome') return;
   if (!defaultHomeIsCompanion.value || !companionRoute.value) return;
-  if (route.query.stay === '1') return;
-  if (sessionStorage.getItem(HOME_REDIRECTED_KEY) === '1') return;
-  sessionStorage.setItem(HOME_REDIRECTED_KEY, '1');
+  if (Object.keys(route.query || {}).length > 0) return;
+  if (route.hash && route.hash.trim()) return;
+  try {
+    if (sessionStorage.getItem(HOME_REDIRECTED_KEY) === '1') return;
+    sessionStorage.setItem(HOME_REDIRECTED_KEY, '1');
+  } catch {
+    return;
+  }
   void router.replace(companionRoute.value);
 }
 
 watch(companionRoute, maybeRedirectToCompanion, { immediate: true });
 
 const showAddPlatformDialog = ref(false);
+const hasOpenedPlatformDialog = ref(false);
 const showProviderDialog = ref(false);
+const hasOpenedProviderDialog = ref(false);
 const showComputerAccessHelpDialog = ref(false);
 const loadingPlatformDialog = ref(false);
+const loadingProviderDialog = ref(false);
+let syncingProviderClose = false;
 
 const platformMetadata = ref<Record<string, any>>({});
 const platformConfigData = ref<Record<string, any>>({});
@@ -464,19 +454,31 @@ const completedStepsCount = computed(() =>
 );
 const allOnboardingDone = computed(() => completedStepsCount.value === 3);
 
+const recentChat = ref('');
 const nowTick = ref(new Date());
+const night = computed(() => nowTick.value.getHours() < 5 || nowTick.value.getHours() >= 19);
 let clockTimer: ReturnType<typeof setTimeout> | undefined;
 function syncFolioClock() {
   if (clockTimer) clearTimeout(clockTimer);
   nowTick.value = new Date();
   clockTimer = setTimeout(syncFolioClock, 60_000 - (Date.now() % 60_000));
 }
-const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 const folioDateText = computed(() => {
   const d = nowTick.value;
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${WEEKDAY_LABELS[d.getDay()]} · ${d.getMonth() + 1} 月 ${d.getDate()} 日 · ${hh}:${mm}`;
+  try {
+    const weekday = new Intl.DateTimeFormat(locale.value, {
+      weekday: 'short',
+    }).format(d);
+    const datePart = new Intl.DateTimeFormat(locale.value, {
+      month: 'short',
+      day: 'numeric',
+    }).format(d);
+    return `${weekday} · ${datePart} · ${hh}:${mm}`;
+  } catch {
+    return `${d.getMonth() + 1}/${d.getDate()} · ${hh}:${mm}`;
+  }
 });
 
 function resolveWelcomeAnnouncement(raw: unknown, currentLocale: string) {
@@ -676,19 +678,38 @@ async function saveComputerAccessRuntime() {
   }
 }
 
+let announcementAbort: AbortController | null = null;
+
 async function loadWelcomeAnnouncement() {
+  announcementAbort?.abort();
+  const controller = new AbortController();
+  announcementAbort = controller;
   try {
-    const res = await axios.get('https://cloud.astrbot.app/api/v1/announcement');
+    const res = await axios.get('https://cloud.astrbot.app/api/v1/announcement', {
+      timeout: 3500,
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted) return;
     welcomeAnnouncementRaw.value = res?.data?.data?.notice?.welcome_page ?? null;
-  } catch (e) {
-    welcomeAnnouncementRaw.value = null;
-    console.error(e);
+  } catch {
+    // Offline or unreachable announcement endpoint should fail silently without console spam.
+    if (!controller.signal.aborted) {
+      welcomeAnnouncementRaw.value = null;
+    }
+  } finally {
+    if (announcementAbort === controller) {
+      announcementAbort = null;
+    }
   }
 }
 
 onMounted(async () => {
   syncFolioClock();
   void loadWelcomeAnnouncement();
+  void chatApi.listSessions({ page: 1, page_size: 1 }).then(({ data }) => {
+    const id = data?.data?.sessions?.[0]?.session_id;
+    if (typeof id === 'string' && id) recentChat.value = id;
+  }).catch(() => { recentChat.value = ''; });
 
   await Promise.allSettled([
     (async () => {
@@ -713,14 +734,17 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (clockTimer) clearTimeout(clockTimer);
-  if (portalSpotRaf) cancelAnimationFrame(portalSpotRaf);
+  announcementAbort?.abort();
+  announcementAbort = null;
 });
 
 async function openPlatformDialog() {
+  if (loadingPlatformDialog.value) return;
   loadingPlatformDialog.value = true;
   try {
-    await loadPlatformConfigBase();
+    await Promise.all([loadPlatformConfigBase(), loadAddNewPlatform()]);
     platformCountBeforeOpen.value = (platformConfigData.value.platform || []).length;
+    hasOpenedPlatformDialog.value = true;
     showAddPlatformDialog.value = true;
   } catch (err: any) {
     showError(err?.response?.data?.message || err?.message || tm('onboard.platformLoadFailed'));
@@ -730,12 +754,20 @@ async function openPlatformDialog() {
 }
 
 async function openProviderDialog() {
+  if (loadingProviderDialog.value) return;
+  loadingProviderDialog.value = true;
   try {
-    const providers = await fetchChatProviders();
+    const [providers] = await Promise.all([
+      fetchChatProviders(),
+      loadProviderConfigDialog(),
+    ]);
     providerCountBeforeOpen.value = providers.length;
+    hasOpenedProviderDialog.value = true;
     showProviderDialog.value = true;
   } catch (err: any) {
     showError(err?.response?.data?.message || err?.message || tm('onboard.providerLoadFailed'));
+  } finally {
+    loadingProviderDialog.value = false;
   }
 }
 
@@ -753,7 +785,8 @@ watch(showAddPlatformDialog, async (visible, wasVisible) => {
 });
 
 watch(showProviderDialog, async (visible, wasVisible) => {
-  if (!wasVisible || visible) return;
+  if (!wasVisible || visible || syncingProviderClose) return;
+  syncingProviderClose = true;
   try {
     const providers = await fetchChatProviders();
     if (providers.length > providerCountBeforeOpen.value) {
@@ -762,6 +795,8 @@ watch(showProviderDialog, async (visible, wasVisible) => {
     }
   } catch (err: any) {
     showError(err?.response?.data?.message || err?.message || tm('onboard.providerUpdateFailed'));
+  } finally {
+    syncingProviderClose = false;
   }
 });
 
@@ -780,7 +815,9 @@ watch(computerAccessRuntime, async (value, oldValue) => {
 
 <style scoped>
 .welcome-page {
-  height: 100%;
+  max-width: 1312px;
+  margin: 0 auto;
+  padding: clamp(8px, 3vh, 38px) clamp(0px, 2vw, 30px);
 }
 
 .welcome-hero {
@@ -789,7 +826,7 @@ watch(computerAccessRuntime, async (value, oldValue) => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 16px;
-  animation: welcome-rise 300ms cubic-bezier(0.16, 1, 0.3, 1) 0ms both;
+  animation: welcome-rise 180ms ease-out both;
 }
 
 @keyframes welcome-rise {
@@ -813,7 +850,7 @@ watch(computerAccessRuntime, async (value, oldValue) => {
 
 .welcome-folio {
   font-family: var(--obs-mono, ui-monospace, monospace);
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.14em;
   color: var(--obs-muted, rgba(128, 138, 160, 0.78));
   font-variant-numeric: tabular-nums;
@@ -982,7 +1019,7 @@ watch(computerAccessRuntime, async (value, oldValue) => {
 /* Differentiated Portal Pair: Warm-Gold Sanctuary × Cool-Indigo Conversation */
 .welcome-portals {
   display: grid;
-  grid-template-columns: minmax(0, 1.06fr) minmax(0, 0.94fr);
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
   gap: 14px;
   align-items: stretch;
 }
@@ -998,7 +1035,7 @@ watch(computerAccessRuntime, async (value, oldValue) => {
   justify-content: space-between;
   gap: 18px;
   min-width: 0;
-  min-height: 168px;
+  min-height: clamp(216px, 26vh, 310px);
   padding: 22px 24px;
   border-radius: 16px;
   border: 1px solid var(--obs-edge-strong, rgba(128, 138, 160, 0.28));
@@ -1012,59 +1049,34 @@ watch(computerAccessRuntime, async (value, oldValue) => {
     background-color 180ms cubic-bezier(0.2, 0, 0, 1),
     box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1),
     transform 180ms cubic-bezier(0.2, 0, 0, 1);
-  animation: welcome-rise 320ms cubic-bezier(0.16, 1, 0.3, 1) 60ms both;
+  animation: welcome-rise 180ms ease-out both;
 }
 
 .welcome-portal:nth-child(2) {
   animation-delay: 120ms;
 }
 
-.welcome-portal::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  height: 2px;
-  pointer-events: none;
-  z-index: 2;
-}
-
-.welcome-portal::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  opacity: 0;
-  background: radial-gradient(
-    340px circle at var(--mx, 50%) var(--my, 50%),
-    color-mix(in srgb, var(--portal-accent) 13%, transparent),
-    transparent 65%
-  );
-  transition: opacity 260ms cubic-bezier(0.2, 0, 0, 1);
-  z-index: 1;
-}
-
-.welcome-portal:hover::after {
-  opacity: 1;
-}
-
-.welcome-portal > * {
-  position: relative;
-  z-index: 2;
-}
-
 .welcome-portal--gold {
-  --portal-accent: var(--obs-gold, #9A5B14);
-  --portal-soft: var(--obs-gold-soft, rgba(154, 91, 20, 0.11));
-  background:
-    radial-gradient(circle at 96% 8%, color-mix(in srgb, var(--obs-gold, #9A5B14) 11%, transparent), transparent 54%),
-    var(--obs-surface, rgba(128, 138, 160, 0.06));
+  --portal-accent: var(--obs-gold);
+  --portal-soft: var(--obs-gold-soft);
+  isolation: isolate;
+  background: var(--obs-surface);
 }
-
-.welcome-portal--gold::before {
-  background: linear-gradient(90deg, var(--obs-gold, #9A5B14), color-mix(in srgb, var(--obs-gold, #9A5B14) 18%, transparent) 72%, transparent);
+.welcome-window {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: right 40%;
+  mask-image: linear-gradient(to right, transparent 0%, rgba(0,0,0,.04) 46%, black 81%);
 }
-
+.welcome-portal--gold .welcome-portal__desc { max-width: 55%; white-space: normal; }
+.welcome-portal--indigo a { text-decoration: none; width: fit-content; }
+.welcome-portal--indigo .welcome-portal__title::after { content: ''; position: absolute; inset: 0; }
+.new-chat { position: relative; z-index: 1; }
+.new-chat:hover { text-decoration: underline; }
 .welcome-portal--indigo {
   --portal-accent: var(--obs-indigo, #3F4BD8);
   --portal-soft: var(--obs-indigo-soft, rgba(63, 75, 216, 0.1));
@@ -1073,18 +1085,8 @@ watch(computerAccessRuntime, async (value, oldValue) => {
     var(--obs-surface, rgba(128, 138, 160, 0.06));
 }
 
-.welcome-portal--indigo::before {
-  background: linear-gradient(90deg, var(--obs-indigo, #3F4BD8), color-mix(in srgb, var(--obs-indigo, #3F4BD8) 18%, transparent) 72%, transparent);
-}
-
 .welcome-portal:hover {
-  transform: translateY(-2px);
   border-color: color-mix(in srgb, var(--portal-accent) 48%, var(--obs-edge-strong));
-  background: var(--obs-raised, rgba(128, 138, 160, 0.1));
-}
-
-.welcome-portal:active {
-  transform: scale(0.99);
 }
 
 .welcome-portal__head {
@@ -1092,13 +1094,6 @@ watch(computerAccessRuntime, async (value, oldValue) => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-}
-
-.welcome-portal__kicker {
-  font-family: var(--obs-mono, ui-monospace, monospace);
-  font-size: 10px;
-  letter-spacing: 0.16em;
-  color: var(--portal-accent);
 }
 
 .welcome-portal__icon {
@@ -1161,7 +1156,7 @@ watch(computerAccessRuntime, async (value, oldValue) => {
   border-radius: 12px;
   border: 1px solid var(--obs-edge, rgba(128, 138, 160, 0.22));
   background: var(--obs-well, rgba(128, 138, 160, 0.05));
-  animation: welcome-rise 300ms cubic-bezier(0.16, 1, 0.3, 1) 170ms both;
+  animation: welcome-rise 180ms ease-out both;
 }
 
 .welcome-util-item {
@@ -1237,7 +1232,7 @@ watch(computerAccessRuntime, async (value, oldValue) => {
 
 .welcome-onboard-pill__count {
   font-family: var(--obs-mono, ui-monospace, monospace);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--obs-muted, inherit);
 }
@@ -1413,5 +1408,14 @@ watch(computerAccessRuntime, async (value, oldValue) => {
   .welcome-portal::after {
     display: none;
   }
+}
+@media (max-width: 759px) {
+  .welcome-page { padding: 0; }
+  .welcome-page > .v-container > .v-row { margin-inline: 0; padding-inline: 8px !important; }
+  .welcome-greeting { font-size: clamp(20px, 6.3vw, 28px); text-wrap: balance; }
+  .welcome-portal--gold { min-height: 198px; }
+  .welcome-portal--indigo { min-height: 156px; gap: 10px; }
+  .welcome-utility-rail { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .welcome-util-item { justify-content: flex-start; }
 }
 </style>

@@ -69,6 +69,26 @@ class TraceSpan:
         sender_name: str | None = None,
         message_outline: str | None = None,
     ) -> None:
+        self._started = False
+        self._finished = False
+        self._execution_active = False
+        if not astrbot_config.get("trace_enable", False):
+            self.name = name
+            self.umo = umo or ""
+            self.sender_name = sender_name or ""
+            self.message_outline = message_outline or ""
+            self.started_at = time.time()
+            self._start_ns = 0
+            self._root = None
+            self.trace_id = "0" * 32
+            self.span_id = "0" * 16
+            self._bytes = 0
+            self._events = 0
+            self._span_count = 0
+            self._pending: dict[str, tuple[Span, Any, str]] = {}
+            self._plugins: set[str] = set()
+            self._summary: dict[str, Any] = {}
+            return
         self.name = bounded_text(name, 256)
         self.umo = bounded_text(umo or "", 1024)
         self.sender_name = bounded_text(sender_name or "", 256)
@@ -84,14 +104,11 @@ class TraceSpan:
         root_context = self._root.get_span_context()
         self.trace_id = format_trace_id(root_context.trace_id)
         self.span_id = format_span_id(root_context.span_id)
-        self._started = False
-        self._finished = False
-        self._execution_active = False
         self._bytes = 0
         self._events = 0
         self._span_count = 1
-        self._pending: dict[str, tuple[Span, Any, str]] = {}
-        self._plugins: set[str] = set()
+        self._pending = {}
+        self._plugins = set()
         self._summary = {
             "trace_id": self.trace_id,
             "root_span_id": self.span_id,
@@ -122,8 +139,10 @@ class TraceSpan:
         Yields:
             Control while this root's IDs are active.
         """
-        if not self._root.is_recording() or (
-            not astrbot_config.get("trace_enable", False) and not self._started
+        if (
+            self._root is None
+            or not self._root.is_recording()
+            or (not astrbot_config.get("trace_enable", False) and not self._started)
         ):
             yield
             return
@@ -221,7 +240,7 @@ class TraceSpan:
             action: Existing instrumentation action.
             **fields: AstrBot-specific metadata mapped to namespaced attributes.
         """
-        if self._finished or not self._root.is_recording():
+        if self._root is None or self._finished or not self._root.is_recording():
             return
         enabled = bool(astrbot_config.get("trace_enable", False))
         if not enabled and not self._started:

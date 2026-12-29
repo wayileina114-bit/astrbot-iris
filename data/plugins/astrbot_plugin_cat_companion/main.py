@@ -420,6 +420,8 @@ class CompanionPageApi(DeskMriApiMixin):
         self._meme_snapshot_cache = {}
         self._meme_snapshot_locks = {}
         self._meme_pack_generation = {}
+        self._settings_reload_failed = False
+        self._applied_revisions: dict[str, str] = {}
 
     def register_routes(self):
         """Register local job controls under the original dashboard authentication."""
@@ -1215,39 +1217,23 @@ class CompanionPageApi(DeskMriApiMixin):
 
     async def memory_diaries(self):
         """Read retained diary metadata through original local authentication."""
-        headers = {"Cache-Control": "no-store"}
-        if not request.username:
-            return json_response(
-                {"state": "unauthenticated"}, status_code=401, headers=headers
-            )
         services = getattr(self.plugin, "services", None)
         if services is None or not services.hooks or not services.hooks.active:
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
+            return json_response({"state": "unavailable"}, status_code=409)
         try:
             result = await read_panel_diaries(self.plugin.context.sources.database)
         except (ValueError, RuntimeError, OSError):
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
+            return json_response({"state": "unavailable"}, status_code=409)
         if (
             self.plugin.services is not services
             or not services.hooks
             or not services.hooks.active
         ):
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
-        return json_response(result, headers=headers)
+            return json_response({"state": "unavailable"}, status_code=409)
+        return json_response(result)
 
     async def memory_diary_detail(self):
         """Read a displayed exact diary revision without accepting a local path."""
-        headers = {"Cache-Control": "no-store"}
-        if not request.username:
-            return json_response(
-                {"state": "unauthenticated"}, status_code=401, headers=headers
-            )
         identity = request.query.get("entry_id", "")
         version = request.query.get("expected_revision", "")
         if (
@@ -1256,14 +1242,10 @@ class CompanionPageApi(DeskMriApiMixin):
             or not version.isdigit()
             or int(version) < 1
         ):
-            return json_response(
-                {"state": "invalid_request"}, status_code=400, headers=headers
-            )
+            return json_response({"state": "invalid_request"}, status_code=400)
         services = getattr(self.plugin, "services", None)
         if services is None or not services.hooks or not services.hooks.active:
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
+            return json_response({"state": "unavailable"}, status_code=409)
         try:
             result = await read_panel_diary(
                 self.plugin.context.sources.database,
@@ -1271,21 +1253,15 @@ class CompanionPageApi(DeskMriApiMixin):
                 expected_revision=int(version),
             )
         except (ValueError, RuntimeError, OSError):
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
+            return json_response({"state": "unavailable"}, status_code=409)
         if (
             self.plugin.services is not services
             or not services.hooks
             or not services.hooks.active
         ):
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
+            return json_response({"state": "unavailable"}, status_code=409)
         return json_response(
-            result,
-            status_code=200 if result["state"] == "available" else 409,
-            headers=headers,
+            result, status_code=200 if result["state"] == "available" else 409
         )
 
     async def memory_diary_title(self):
@@ -1693,38 +1669,22 @@ class CompanionPageApi(DeskMriApiMixin):
 
     async def meme_libraries(self):
         """Return local installed libraries without resolving accounts or models."""
-        headers = {"Cache-Control": "no-store"}
-        if not request.username:
-            return json_response(
-                {"state": "unauthenticated"}, status_code=401, headers=headers
-            )
         owner = self.plugin.memes
         if owner is None:
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
+            return json_response({"state": "unavailable"}, status_code=409)
         try:
             result = await owner.jobs.libraries()
         except (ValueError, RuntimeError, OSError):
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
-        return json_response(result, headers=headers)
+            return json_response({"state": "unavailable"}, status_code=409)
+        return json_response(result)
 
     async def meme_job_status(self):
         """Read an actual durable handle through the existing authenticated route."""
-        headers = {"Cache-Control": "no-store"}
-        if not request.username:
-            return json_response(
-                {"state": "unauthenticated"}, status_code=401, headers=headers
-            )
         owner = self.plugin.memes
         if owner is None:
-            return json_response(
-                {"state": "unavailable"}, status_code=409, headers=headers
-            )
+            return json_response({"state": "unavailable"}, status_code=409)
         result = await owner.jobs.status(request.query.get("id"))
-        return json_response(result, headers=headers)
+        return json_response(result)
 
     async def meme_entries(self):
         """Inspect only the chosen installed library under original authentication."""
@@ -2284,6 +2244,22 @@ class CompanionPageApi(DeskMriApiMixin):
         ) is not config or not hasattr(config, "schema"):
             return json_response({"state": "unavailable"}, headers=headers)
         current = workspace_settings.snapshot(context, config, section)
+        applied_revisions = getattr(self, "_applied_revisions", None)
+        if not isinstance(applied_revisions, dict):
+            applied_revisions = {}
+            self._applied_revisions = applied_revisions
+        if section not in applied_revisions and not getattr(
+            self, "_settings_reload_failed", False
+        ):
+            applied_revisions[section] = current["revision"]
+        current["applied_revision"] = applied_revisions.get(
+            section, current["revision"]
+        )
+        current["reload_state"] = (
+            "reload_failed"
+            if getattr(self, "_settings_reload_failed", False)
+            else "ok"
+        )
         if request.method == "GET":
             return json_response(current, headers=headers)
         if set(body) != {"section", "revision", "changes"} or not isinstance(
@@ -2303,6 +2279,7 @@ class CompanionPageApi(DeskMriApiMixin):
             return json_response({"state": "invalid_value"}, headers=headers)
         if updated == dict(config):
             return json_response(current, headers=headers)
+        applied_revisions.setdefault(section, current["revision"])
         try:
             updates = {
                 key: value for key, value in updated.items() if config[key] != value
@@ -2324,9 +2301,28 @@ class CompanionPageApi(DeskMriApiMixin):
             reloaded = False
         active_config = getattr(context, "companion_configuration", None)
         if not reloaded or active_config is None:
-            return json_response({"state": "saved_reload_failed"}, headers=headers)
+            self._settings_reload_failed = True
+            post_revision = None
+            try:
+                post_snapshot = workspace_settings.snapshot(context, config, section)
+                if isinstance(post_snapshot, dict) and "revision" in post_snapshot:
+                    post_revision = post_snapshot["revision"]
+            except Exception:
+                post_revision = None
+            failure_payload: dict[str, Any] = {
+                "state": "saved_reload_failed",
+                "reload_state": "reload_failed",
+                "revision": post_revision,
+                "applied_revision": applied_revisions.get(section),
+            }
+            return json_response(failure_payload, headers=headers)
+        self._settings_reload_failed = False
         result = workspace_settings.snapshot(context, active_config, section)
+        applied_revisions.clear()
+        applied_revisions[section] = result["revision"]
         result["state"] = "saved"
+        result["reload_state"] = "ok"
+        result["applied_revision"] = result["revision"]
         return json_response(result, headers=headers)
 
     async def model_routes(self):
@@ -2822,8 +2818,39 @@ class CatCompanionPlugin(Star):
             self.context.add_llm_tools(*self.tools)
             self.page_api = CompanionPageApi(self)
             self.page_api.register_routes()
+            from astrbot.core.companion.desk_mri_hooks import register_desk_mri_hooks
+
+            try:
+                from .desk_mri_api import (
+                    _LIVE_BUS,
+                    _desk_directory,
+                    append_desk_artwork,
+                    auto_place_dream_on_desk,
+                    read_recent_desk_clue_records,
+                )
+            except ImportError:
+                from desk_mri_api import (
+                    _LIVE_BUS,
+                    _desk_directory,
+                    append_desk_artwork,
+                    auto_place_dream_on_desk,
+                    read_recent_desk_clue_records,
+                )
+            register_desk_mri_hooks(
+                desk_directory=_desk_directory,
+                live_bus_publish=_LIVE_BUS.publish,
+                auto_place_dream=auto_place_dream_on_desk,
+                read_recent_desk_clue_records=read_recent_desk_clue_records,
+                append_desk_artwork=append_desk_artwork,
+            )
             await self.services.start_input_recovery()
         except BaseException:
+            try:
+                from astrbot.core.companion.desk_mri_hooks import clear_desk_mri_hooks
+
+                clear_desk_mri_hooks()
+            except Exception:
+                pass
             self._cleanup_page_api_and_routes()
             self._release_tools(registry)
             async with AsyncExitStack() as closing:
@@ -3860,6 +3887,12 @@ class CatCompanionPlugin(Star):
 
     async def terminate(self):
         """Drain only these original-host services on disable/reload/shutdown."""
+        try:
+            from astrbot.core.companion.desk_mri_hooks import clear_desk_mri_hooks
+
+            clear_desk_mri_hooks()
+        except Exception:
+            pass
         self._cleanup_page_api_and_routes()
         try:
             try:

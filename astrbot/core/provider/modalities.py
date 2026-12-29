@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import json
 import re
 from collections.abc import Sequence
@@ -361,7 +360,9 @@ def _message_to_dict(message: dict[str, Any] | Message) -> dict[str, Any] | None
     if isinstance(message, Message):
         return dict(message.model_dump())
     if isinstance(message, dict):
-        return dict(copy.deepcopy(message))
+        # Copy-on-Write: shallow-copy top-level message dict without deep-copying
+        # nested multimodal payloads (images/audio); rewrite paths allocate fresh lists/parts.
+        return dict(message)
     return None
 
 

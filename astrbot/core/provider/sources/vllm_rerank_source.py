@@ -103,7 +103,7 @@ class VLLMRerankProvider(RerankProvider):
         connector = aiohttp.TCPConnector(
             limit=16,
             limit_per_host=8,
-            keepalive_timeout=120.0,
+            keepalive_timeout=45.0,
             enable_cleanup_closed=True,
         )
         self.client = aiohttp.ClientSession(

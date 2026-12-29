@@ -12,6 +12,7 @@ import {
   type ThemePolarity,
 } from '@shared/bridge';
 import PatchBayView from '../console/views/PatchBayView.vue';
+import { clearPersistedSettingsScope } from '@shared/settingsOutcome';
 
 type ToastTone = 'ok' | 'warn' | 'err';
 const toast = ref<{ tone: ToastTone; text: string } | null>(null);
@@ -37,6 +38,7 @@ let bridgeConnected = false;
 const identityVersion = ref(0);
 const scopeEvents = ['iris:auth-changed', 'iris:session-reset', 'iris:source-revoked'];
 function invalidateScope(event: Event) {
+  clearPersistedSettingsScope(`routing:${identityVersion.value}`);
   identityVersion.value++;
   clearTimeout(timer);
   toast.value = null;
@@ -99,7 +101,7 @@ function onEmbeddedKeydown(event: KeyboardEvent) {
 onBeforeUnmount(() => {
   isDisposed = true;
   clearTimeout(timer);
-  window.removeEventListener('keydown', onEmbeddedKeydown);
+  window.removeEventListener('keydown', onEmbeddedKeydown, true);
   for (const name of scopeEvents) document.removeEventListener(name, invalidateScope);
   cleanupBridgeListeners();
 });
@@ -135,11 +137,15 @@ async function connectBridge() {
       bridgeError.value = '未检测到宿主桥接（AstrBotPluginView），请确认在 AstrBot 控制台中打开此页面。';
       return;
     }
+    if (activeBridge.isEmbedded) {
+      isHostEmbedded.value = true;
+    }
+    unsubHostCaps = activeBridge.onHostCapabilities?.((caps) => {
+      if (isDisposed) return;
+      isHostEmbedded.value = true;
+      if (typeof caps.headerSlot === 'boolean') updateHeaderSlot(caps.headerSlot);
+    });
     if (isHostEmbedded.value) {
-      unsubHostCaps = activeBridge.onHostCapabilities?.((caps) => {
-        if (isDisposed) return;
-        if (typeof caps.headerSlot === 'boolean') updateHeaderSlot(caps.headerSlot);
-      });
       unsubHeaderCmd = activeBridge.onHeaderCommand?.((cmd) => {
         if (cmd?.kind === 'action' && cmd?.id === 'refresh') refreshNonce.value += 1;
       });
@@ -148,6 +154,9 @@ async function connectBridge() {
     if (isDisposed || (identityVersion.value !== initialVersion && bridgeError.value)) return;
     bridgeConnected = true;
     unsubContext = activeBridge.onContext?.((ctx: any) => {
+      if (ctx?.isEmbedded === true) {
+        isHostEmbedded.value = true;
+      }
       if (typeof ctx?.isDark === 'boolean') {
         theme.value = ctx.isDark ? 'dark' : 'light';
         applyTheme(theme.value, false);
@@ -174,7 +183,7 @@ async function connectBridge() {
 }
 
 onMounted(async () => {
-  window.addEventListener('keydown', onEmbeddedKeydown);
+  window.addEventListener('keydown', onEmbeddedKeydown, true);
   for (const name of scopeEvents) document.addEventListener(name, invalidateScope);
   await connectBridge();
 });
@@ -184,8 +193,7 @@ onMounted(async () => {
   <div class="rtp-shell">
     <header v-if="!headerPending && !hostHeaderSlot" class="rtp-bar od-prism-top">
       <div class="rtp-brand">
-        <span class="mono rtp-eyebrow">PATCH // ROUTING</span>
-        <h1>模型分工配线架</h1>
+        <h1>模型分工</h1>
       </div>
       <button type="button" class="od-btn od-btn--sm od-btn--icon" :aria-label="theme === 'dark' ? '切换日光' : '切换午夜'" @click="toggleTheme">
         <Sun v-if="theme === 'dark'" :size="14" />
@@ -205,7 +213,7 @@ onMounted(async () => {
           {{ bridgeConnecting ? '重连中…' : '重试连接' }}
         </button>
       </div>
-      <PatchBayView v-if="bridgeReady" :key="identityVersion" @toast="feedback" :bridge="bridge" :bridge-ready="bridgeReady" :refresh-nonce="refreshNonce" :theme="theme" />
+      <PatchBayView v-if="bridgeReady" :key="identityVersion" :scope-key="`routing:${identityVersion}`" @toast="feedback" :bridge="bridge" :bridge-ready="bridgeReady" :refresh-nonce="refreshNonce" :theme="theme" />
     </main>
     <Transition name="rtp-toast">
       <div

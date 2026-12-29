@@ -46,7 +46,9 @@
   },
   "messageTrend": {
     "title": "Динамика сообщений",
-    "totalMessages": "Всего сообщений"
+    "totalMessages": "Всего сообщений",
+    "totalMessagesCumulative": "Всего сообщений (накопительно)",
+    "messageUnit": "сообщ."
   },
   "platformRanking": {
     "title": "Рейтинг платформ по сообщениям"
@@ -79,7 +81,8 @@
   },
   "chart": {
     "messages": "Сообщения",
-    "others": "Другое"
+    "others": "Другое",
+    "defaultAriaLabel": "График статистики"
   },
   "units": {
     "tokens": "Tokens",

@@ -1,5 +1,6 @@
 """Version-bound semantic candidates, separate from memory access and publication."""
 
+import asyncio
 import math
 from collections.abc import Mapping
 from operator import mul
@@ -20,6 +21,14 @@ except (ImportError, OSError):
     _shared_norm_score = None
 
 
+try:
+    import numpy as np
+except Exception:
+    np = None
+
+_MATRIX_BOUNDARY_EPS = 1e-5
+
+
 def _cosine(query, candidate, query_norm):
     """Score verified values only. Authorization and ranking stay in the caller."""
     if len(query) != len(candidate) or not query_norm or not math.isfinite(query_norm):
@@ -28,6 +37,18 @@ def _cosine(query, candidate, query_norm):
         value = _native_cosine(query, candidate)
         if value is not NotImplemented:
             return value
+    if np is not None and hasattr(candidate, "array"):
+        try:
+            q_arr = np.asarray(query, dtype=np.float64)
+            c_arr = candidate.array
+            c_norm = float(np.linalg.norm(c_arr))
+            denominator = query_norm * c_norm
+            if not denominator or not math.isfinite(denominator):
+                return None
+            similarity = float(np.dot(q_arr, c_arr)) / denominator
+            return similarity if math.isfinite(similarity) else None
+        except (TypeError, ValueError):
+            pass
     candidate_norm = math.sqrt(sum(map(mul, candidate, candidate)))
     denominator = query_norm * candidate_norm
     if not denominator or not math.isfinite(denominator):
@@ -77,6 +98,8 @@ async def memory_semantic_scores(
         or top_k < 1
     ):
         raise ValueError("Invalid configured embedding ranking settings")
+    if candidates is not None and not candidates:
+        return None, {}
     notes = getattr(getattr(vectors, "context", None), "companion_notes", None)
 
     timing = get_turn_timing(event)
@@ -247,49 +270,49 @@ async def memory_semantic_scores(
             return current, personal_rows
         return current, []
 
-    _a1_ns = timing.now_ns() if track_timing else 0
-    try:
-        native, personal = await available(capture_out=capture_records)
-    finally:
-        if track_timing:
-            try:
-                timing.record_span_duration(
-                    "recall_available_1", _a1_ns, timing.now_ns()
-                )
-            except Exception:
-                pass
-    indexed = native + personal
-    if candidates is not None:
-        indexed = [
-            item
-            for item in indexed
-            if (item["memory_id"], item["memory_revision"]) in candidates
-        ]
-    if not indexed:
-        return None, {}
+    notes_on_early = _notes_enabled()
+    indexer_obj = getattr(vectors, "indexer", None)
+    probe_fn = getattr(indexer_obj, "has_complete_vectors", None)
+    can_prefetch_query = False
+    if (
+        notes is not None
+        and callable(probe_fn)
+        and route_before is not None
+        and not getattr(indexer_obj, "_closed", False)
+    ):
+        try:
+            probe_kinds = ("memory", "note") if notes_on_early else ("memory",)
+            can_prefetch_query = bool(
+                await probe_fn(event, kinds=probe_kinds, route=route_before)
+            )
+        except Exception:
+            can_prefetch_query = False
 
     def revision_key(item):
         return item["memory_id"], item["memory_revision"], item["text_hash"]
 
-    indexed_keys = {revision_key(item) for item in indexed}
-    native_entry_id = next(
-        (
-            item["memory_id"]
-            for item in native
-            if item.get("origin") is None and revision_key(item) in indexed_keys
-        ),
-        None,
-    )
-    note_entry_id = next(
-        (item["memory_id"] for item in personal if revision_key(item) in indexed_keys),
-        None,
-    )
+    indexed: list = []
+    indexed_keys: set = set()
+    native_entry_id = None
+    note_entry_id = None
     verified_result = None
+    avail_done = asyncio.Event()
 
     async def permitted(*, for_result=False):
         nonlocal verified_result
+        if for_result and can_prefetch_query:
+            await avail_done.wait()
+            if not indexed:
+                return False
         if authorize is not None and not await authorize():
             return False
+        if not for_result and _stamp_reusable():
+            if track_timing:
+                try:
+                    timing.record_counter("semantic_stamp_reused", 1)
+                except Exception:
+                    pass
+            return True
         if not for_result and native_entry_id is not None:
             current = await vectors.indexer.available(
                 event, native_entry_id=native_entry_id
@@ -314,7 +337,7 @@ async def memory_semantic_scores(
                 )
                 if any(revision_key(item) in indexed_keys for item in single):
                     return True
-        if for_result and _stamp_reusable():
+        if for_result and indexed and _stamp_reusable():
             if track_timing:
                 try:
                     timing.record_counter("semantic_stamp_reused", 1)
@@ -336,7 +359,11 @@ async def memory_semantic_scores(
                 except Exception:
                     pass
         rows = memory_rows + note_rows
-        allowed = any(revision_key(item) in indexed_keys for item in rows)
+        allowed = (
+            any(revision_key(item) in indexed_keys for item in rows)
+            if indexed_keys
+            else bool(rows)
+        )
         if allowed and for_result:
             verified_result = rows
         return allowed
@@ -344,28 +371,196 @@ async def memory_semantic_scores(
     async def verify_result():
         return await permitted(for_result=True)
 
-    vector = await vectors.query(
-        event,
-        query,
-        **(
-            {"authorize": permitted, "authorize_result": verify_result}
-            if notes is not None
-            else {"authorize": authorize}
-            if authorize is not None
-            else {}
-        ),
+    async def _run_available():
+        _a1_ns = timing.now_ns() if track_timing else 0
+        try:
+            return await available(capture_out=capture_records)
+        finally:
+            if track_timing:
+                try:
+                    timing.record_span_duration(
+                        "recall_available_1", _a1_ns, timing.now_ns()
+                    )
+                except Exception:
+                    pass
+
+    query_kwargs = (
+        {"authorize": permitted, "authorize_result": verify_result}
+        if notes is not None
+        else {"authorize": authorize}
+        if authorize is not None
+        else {}
     )
+    # The current task owns availability. Only the speculative query needs
+    # a child task, and every exit drains it before returning to the caller.
+    query_task = (
+        asyncio.create_task(vectors.query(event, query, **query_kwargs))
+        if can_prefetch_query
+        else None
+    )
+    try:
+        native, personal = await _run_available()
+        indexed = native + personal
+        if candidates is not None:
+            indexed = [
+                item
+                for item in indexed
+                if (item["memory_id"], item["memory_revision"]) in candidates
+            ]
+        if not indexed:
+            return None, {}
+        indexed_keys = {revision_key(item) for item in indexed}
+        native_entry_id = next(
+            (
+                item["memory_id"]
+                for item in native
+                if item.get("origin") is None and revision_key(item) in indexed_keys
+            ),
+            None,
+        )
+        note_entry_id = next(
+            (
+                item["memory_id"]
+                for item in personal
+                if revision_key(item) in indexed_keys
+            ),
+            None,
+        )
+        avail_done.set()
+        vector = await (
+            query_task
+            if query_task is not None
+            else vectors.query(event, query, **query_kwargs)
+        )
+    finally:
+        if query_task is not None:
+            if not query_task.done():
+                query_task.cancel()
+            await asyncio.gather(query_task, return_exceptions=True)
     if vector is None:
         return None, {}
     norm = math.sqrt(sum(map(mul, vector.values, vector.values)))
     scored = {}
     native_score_hits = 0
     native_score_fallbacks = 0
-    for item in indexed:
-        if (
-            item["provider_id"] != vector.provider_id
-            or item["configuration_hash"] != vector.configuration_hash
-        ):
+    matrix_score_hits = 0
+    eligible = [
+        item
+        for item in indexed
+        if item["provider_id"] == vector.provider_id
+        and item["configuration_hash"] == vector.configuration_hash
+    ]
+    matrix_scored_keys: set[tuple] = set()
+    get_snap = getattr(vectors.indexer, "get_matrix_snapshot", None)
+    score_mat = getattr(vectors.indexer, "score_matrix", None)
+    if (
+        np is not None
+        and eligible
+        and callable(get_snap)
+        and callable(score_mat)
+        and vector.values
+        and norm
+        and math.isfinite(norm)
+    ):
+        q_dim = len(vector.values)
+        snap_candidates = []
+        if domain_before is not None:
+            m_snap = get_snap(
+                domain_before,
+                kind="memory",
+                provider_id=vector.provider_id,
+                configuration_hash=vector.configuration_hash,
+                dim=q_dim,
+            )
+            if m_snap is not None:
+                snap_candidates.append(m_snap)
+        if notes_enabled_before and notes is not None:
+            try:
+                note_dom = notes.domain(event)
+            except Exception:
+                note_dom = None
+            if note_dom is not None:
+                n_snap = get_snap(
+                    note_dom,
+                    kind="note",
+                    provider_id=vector.provider_id,
+                    configuration_hash=vector.configuration_hash,
+                    dim=q_dim,
+                )
+                if n_snap is not None:
+                    snap_candidates.append(n_snap)
+        eligible_by_key = {
+            (item["memory_id"], item["memory_revision"], item["text_hash"]): item
+            for item in eligible
+            if len(item["values"]) == q_dim
+        }
+        q_f32 = None
+        if snap_candidates and eligible_by_key:
+            try:
+                q_arr = np.asarray(vector.values, dtype=np.float32)
+                if (
+                    q_arr.ndim == 1
+                    and q_arr.shape[0] == q_dim
+                    and np.all(np.isfinite(q_arr))
+                ):
+                    q_f32 = q_arr
+            except (TypeError, ValueError):
+                q_f32 = None
+        if q_f32 is not None:
+            borderline_threshold = max(-1.0, float(threshold) - _MATRIX_BOUNDARY_EPS)
+            pre_scored: list[tuple[tuple, float, dict]] = []
+            for snap in snap_candidates:
+                sub_keys = {k for k in eligible_by_key if k in snap.row_index}
+                if not sub_keys:
+                    continue
+                # Score exact authorized subset with BLAS float32 matmul.
+                use_filter = None if len(sub_keys) == len(snap.keys) else sub_keys
+                mat_results = score_mat(
+                    snap,
+                    q_f32,
+                    candidate_keys=use_filter,
+                    threshold=borderline_threshold,
+                )
+                matrix_score_hits += len(sub_keys)
+                matrix_scored_keys.update(sub_keys)
+                for rkey, approx_sim in mat_results:
+                    item = eligible_by_key[rkey]
+                    # Re-score borderline threshold items with exact float64.
+                    if abs(approx_sim - threshold) <= _MATRIX_BOUNDARY_EPS:
+                        exact_sim = _cosine(vector.values, item["values"], norm)
+                        if exact_sim is None:
+                            continue
+                        sim_val = exact_sim
+                    else:
+                        sim_val = approx_sim
+                    if sim_val >= threshold:
+                        identity = (
+                            item["memory_id"],
+                            item["memory_revision"],
+                            item["provider_id"],
+                            item["configuration_hash"],
+                            item["text_hash"],
+                        )
+                        pre_scored.append((identity, sim_val, item))
+            # Refine near-ties straddling the top_k cutoff with exact float64.
+            if pre_scored:
+                pre_scored.sort(key=lambda t: (-t[1], t[0]))
+                if len(pre_scored) > top_k:
+                    cutoff = pre_scored[top_k - 1][1]
+                    refined: list[tuple[tuple, float, dict]] = []
+                    for identity, sim_val, item in pre_scored:
+                        if abs(sim_val - cutoff) <= _MATRIX_BOUNDARY_EPS:
+                            exact_sim = _cosine(vector.values, item["values"], norm)
+                            if exact_sim is None or exact_sim < threshold:
+                                continue
+                            sim_val = exact_sim
+                        refined.append((identity, sim_val, item))
+                    pre_scored = refined
+                for identity, sim_val, item in pre_scored:
+                    scored[identity] = (sim_val, item["values"])
+    for item in eligible:
+        rkey = (item["memory_id"], item["memory_revision"], item["text_hash"])
+        if rkey in matrix_scored_keys:
             continue
         similarity = (
             _shared_norm_score(vector.values, item["values"], norm)
@@ -389,6 +584,8 @@ async def memory_semantic_scores(
             scored[identity] = (similarity, item["values"])
     if track_timing:
         try:
+            if matrix_score_hits:
+                timing.record_counter("iris_recall_matrix_hits", matrix_score_hits)
             if native_score_hits:
                 timing.record_counter("iris_recall_score_hits", native_score_hits)
             if native_score_fallbacks:
@@ -409,6 +606,8 @@ async def memory_semantic_scores(
         auth_ok = None
         if _stamp_reusable():
             auth_ok = True if authorize is None else await authorize()
+            if auth_ok and not _stamp_reusable():
+                auth_ok = None
         if auth_ok is True:
             if track_timing:
                 try:

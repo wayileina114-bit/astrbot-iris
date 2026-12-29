@@ -309,6 +309,8 @@
     "pluginDisabled": "该插件当前已关闭，请先打开后再访问视图",
     "pluginViewNotFound": "未找到该插件可视化视图",
     "pluginViewLoadFailed": "加载插件可视化视图失败",
+    "pluginViewPreloadError": "插件页面资源加载失败（应用可能已更新），请点击重载。",
+    "pluginViewBuildUpdated": "检测到插件页面资源版本已更新，请点击重载以刷新视图。",
     "missingMarketPluginId": "缺少合法的插件标识，无法从该插件市场源安装",
     "sourceBindSuccess": "插件源已更新",
     "validatingPlugin": "正在校验插件...",

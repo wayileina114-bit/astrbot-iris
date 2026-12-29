@@ -103,6 +103,13 @@
       "downloadAndUpdate": "下载并更新"
     }
   },
+  "pluginSlot": {
+    "connected": "插件已连接",
+    "openCommandPalette": "打开命令面板 ({shortcut})",
+    "searchPlaceholder": "搜索…",
+    "pluginNavigation": "插件导航",
+    "pluginViewSwitch": "插件视图切换"
+  },
   "accountDialog": {
     "title": "修改账户",
     "securityWarning": "安全提醒: 请修改密码以确保账户安全",

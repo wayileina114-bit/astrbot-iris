@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue';
+import { useRoute } from 'vue-router';
 import { useAuthStore } from '@/stores/auth';
 import { useModuleI18n } from '@/i18n/composables';
 import AuthStageAccount from './stages/AuthStageAccount.vue';
@@ -7,6 +8,7 @@ import AuthStageTotp from './stages/AuthStageTotp.vue';
 import AuthStageRecovery from './stages/AuthStageRecovery.vue';
 
 const { tm: t } = useModuleI18n('features/auth');
+const route = useRoute();
 const authStore = useAuthStore();
 
 const username = ref('');
@@ -47,8 +49,12 @@ async function submitAccountStage() {
   loading.value = true;
   apiError.value = '';
   try {
-    // @ts-ignore
-    authStore.returnUrl = new URLSearchParams(window.location.search).get('redirect');
+    const queryRedirect =
+      (typeof route.query.redirect === 'string' ? route.query.redirect.trim() : '') ||
+      (new URLSearchParams(window.location.search).get('redirect') || '').trim();
+    if (queryRedirect) {
+      authStore.returnUrl = queryRedirect;
+    }
     const res = await authStore.login(username.value, password.value);
     if (res === 'totp_required') {
       goToTotpStage();

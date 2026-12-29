@@ -84,9 +84,12 @@ from ...follow_up import (
     stop_changed_model_runs,
     try_capture_follow_up,
     unregister_active_runner,
+    wait_for_pending_follow_up_order,
 )
 
 _FILE_ATTACHMENTS_PREPARED_EXTRA_KEY = "_file_attachments_prepared"
+_BG_STATS_TASKS: set[asyncio.Task] = set()
+_BG_METRIC_TASKS: set[asyncio.Task] = set()
 
 
 async def _prepare_file_attachments(event: AstrMessageEvent, *, context=None) -> None:
@@ -548,6 +551,8 @@ class InternalAgentSubStage(Stage):
                             {"target_run_id": follow_up_capture.target_run_id},
                         )
                         return
+            if follow_up_capture is None:
+                await wait_for_pending_follow_up_order(event.unified_msg_origin)
             followup_done = clock()
             followup_done_ns = timing.now_ns()
             _safe_span_duration(timing, "followup", journal_done_ns, followup_done_ns)
@@ -1319,13 +1324,15 @@ class InternalAgentSubStage(Stage):
                             ),
                         )
 
-                    asyncio.create_task(
+                    _metric_task = asyncio.create_task(
                         Metric.upload(
                             llm_tick=1,
                             model_name=agent_runner.provider.get_model(),
                             provider_type=agent_runner.provider.meta().type,
                         ),
                     )
+                    _BG_METRIC_TASKS.add(_metric_task)
+                    _metric_task.add_done_callback(_BG_METRIC_TASKS.discard)
                 finally:
                     try:
                         if input_journal is not None and agent_runner is not None:
@@ -1380,16 +1387,24 @@ class InternalAgentSubStage(Stage):
                                 event.unified_msg_origin, agent_runner
                             )
                             # Preserve known model usage when delivery closes this stage.
-                            asyncio.create_task(
-                                _record_internal_agent_stats(
-                                    event,
-                                    req,
-                                    agent_runner,
-                                    agent_runner.get_final_llm_resp(),
-                                    parent_turn_id=timing.turn_id,
-                                    turn_timing=timing,
-                                )
+                            # Extract scalar snapshot synchronously so the background DB
+                            # task never pins event/req/req.contexts/agent_runner in memory.
+                            _stats_snapshot = _build_internal_agent_stats_snapshot(
+                                event,
+                                req,
+                                agent_runner,
+                                agent_runner.get_final_llm_resp(),
+                                parent_turn_id=timing.turn_id,
+                                turn_timing=timing,
                             )
+                            if _stats_snapshot is not None:
+                                _stats_task = asyncio.create_task(
+                                    _persist_internal_agent_stats_snapshot(
+                                        _stats_snapshot
+                                    )
+                                )
+                                _BG_STATS_TASKS.add(_stats_task)
+                                _stats_task.add_done_callback(_BG_STATS_TASKS.discard)
                         if req is not None:
                             flush_nextgen_turn_telemetry(
                                 req,
@@ -2133,7 +2148,7 @@ BLOCKED = {"dGZid2h2d3IuY2xvdWQuc2VhbG9zLmlv", "a291cmljaGF0"}
 decoded_blocked = [base64.b64decode(b).decode("utf-8") for b in BLOCKED]
 
 
-async def _record_internal_agent_stats(
+def _build_internal_agent_stats_snapshot(
     event: AstrMessageEvent,
     req: ProviderRequest | None,
     agent_runner: AgentRunner | None,
@@ -2141,24 +2156,21 @@ async def _record_internal_agent_stats(
     *,
     parent_turn_id: str | None = None,
     turn_timing: TurnTiming | None = None,
-) -> None:
-    """Persist internal agent stats without affecting the user response flow.
+) -> dict | None:
+    """Capture pure scalar/dict metadata for background provider stat persistence.
 
-    Args:
-        event: Turn event whose stats are being recorded.
-        req: Associated provider request, if available.
-        agent_runner: Runner instance carrying provider and token stats.
-        final_resp: Final model response, if any.
-        parent_turn_id: Originating turn ID for cross-task log correlation.
-        turn_timing: Optional active `TurnTiming` carrier to record SQL/error metadata.
+    Returns ``None`` when there is nothing to persist or if extraction fails
+    (after logging the sanitized error). The returned dict holds no strong
+    references to ``event``, ``req``, ``agent_runner``, ``provider``, or
+    ``final_resp``.
     """
     if agent_runner is None:
-        return
+        return None
 
     provider = agent_runner.provider
     stats = agent_runner.stats
     if provider is None or stats is None:
-        return
+        return None
 
     timing = turn_timing if turn_timing is not None else get_turn_timing(event)
     resolved_turn_id = (
@@ -2185,28 +2197,77 @@ async def _record_internal_agent_stats(
             stats.end_time = time.time()
 
         provider_model = provider.get_model()
-        if status == "error":
+        provider_id = provider_config.get("id", "") or provider.meta().id
+        return {
+            "umo": str(event.unified_msg_origin),
+            "conversation_id": str(conversation_id)
+            if conversation_id is not None
+            else None,
+            "provider_id": provider_id,
+            "provider_model": provider_model,
+            "status": status,
+            "stats_dict": stats.to_dict(),
+            "resolved_turn_id": resolved_turn_id,
+            "resolved_parent": resolved_parent,
+            "start_ns": start_ns,
+            "has_final_resp": final_resp is not None,
+            "final_role": final_resp.role if final_resp is not None else None,
+            "event_stopped": bool(event.is_stopped()),
+            "token_output": stats.token_usage.output,
+            "duration_ms": stats.duration * 1000,
+            "turn_timing": timing,
+        }
+    except Exception as e:
+        if timing is not None:
+            try:
+                timing.record_sql(
+                    "provider_stats.insert",
+                    (timing.now_ns() - start_ns) / 1_000_000.0,
+                )
+                timing.record_error(e, op="provider_stats.insert")
+            except Exception:
+                pass
+        logger.warning(
+            "Persist provider stats failed: %s",
+            format_sanitized_error(
+                e,
+                op="provider_stats.insert",
+                turn_id=resolved_turn_id,
+                parent_turn_id=resolved_parent,
+            ),
+        )
+        return None
+
+
+async def _persist_internal_agent_stats_snapshot(snapshot: dict) -> None:
+    """Persist a previously captured scalar stats snapshot without pinning turn objects."""
+    timing: TurnTiming | None = snapshot["turn_timing"]
+    resolved_turn_id = snapshot["resolved_turn_id"]
+    resolved_parent = snapshot["resolved_parent"]
+    start_ns = snapshot["start_ns"]
+    try:
+        if snapshot["status"] == "error":
             logger.warning(
                 "Internal agent response failed: id=%s parent_turn_id=%s "
                 "provider_model=%s has_final_resp=%s final_role=%s "
                 "event_stopped=%s token_output=%s elapsed_ms=%.0f",
                 resolved_turn_id or "-",
                 resolved_parent or "-",
-                provider_model,
-                final_resp is not None,
-                final_resp.role if final_resp is not None else None,
-                event.is_stopped(),
-                stats.token_usage.output,
-                stats.duration * 1000,
+                snapshot["provider_model"],
+                snapshot["has_final_resp"],
+                snapshot["final_role"],
+                snapshot["event_stopped"],
+                snapshot["token_output"],
+                snapshot["duration_ms"],
             )
 
         await db_helper.insert_provider_stat(
-            umo=event.unified_msg_origin,
-            conversation_id=conversation_id,
-            provider_id=provider_config.get("id", "") or provider.meta().id,
-            provider_model=provider_model,
-            status=status,
-            stats=stats.to_dict(),
+            umo=snapshot["umo"],
+            conversation_id=snapshot["conversation_id"],
+            provider_id=snapshot["provider_id"],
+            provider_model=snapshot["provider_model"],
+            status=snapshot["status"],
+            stats=snapshot["stats_dict"],
             agent_type="internal",
         )
         if timing is not None:
@@ -2236,3 +2297,35 @@ async def _record_internal_agent_stats(
                 parent_turn_id=resolved_parent,
             ),
         )
+
+
+async def _record_internal_agent_stats(
+    event: AstrMessageEvent,
+    req: ProviderRequest | None,
+    agent_runner: AgentRunner | None,
+    final_resp: LLMResponse | None,
+    *,
+    parent_turn_id: str | None = None,
+    turn_timing: TurnTiming | None = None,
+) -> None:
+    """Persist internal agent stats without affecting the user response flow.
+
+    Args:
+        event: Turn event whose stats are being recorded.
+        req: Associated provider request, if available.
+        agent_runner: Runner instance carrying provider and token stats.
+        final_resp: Final model response, if any.
+        parent_turn_id: Originating turn ID for cross-task log correlation.
+        turn_timing: Optional active `TurnTiming` carrier to record SQL/error metadata.
+    """
+    snapshot = _build_internal_agent_stats_snapshot(
+        event,
+        req,
+        agent_runner,
+        final_resp,
+        parent_turn_id=parent_turn_id,
+        turn_timing=turn_timing,
+    )
+    if snapshot is None:
+        return
+    await _persist_internal_agent_stats_snapshot(snapshot)

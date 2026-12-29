@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
 import platform
 import re
 import threading
 import time
 import traceback
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import cmp_to_key
 from html.parser import HTMLParser
@@ -17,6 +18,8 @@ from urllib.parse import urljoin, urlparse
 import aiohttp
 import psutil
 from packaging.version import InvalidVersion, Version
+from sqlalchemy import case
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, func, select
 
 from astrbot.core import DEMO_MODE, logger
@@ -70,6 +73,9 @@ _GITHUB_SPEED_TARGET_URL = (
 )
 
 
+_PROVIDER_TOKEN_STATS_CACHE_MAX = 32
+
+
 class StatService:
     def __init__(
         self,
@@ -93,6 +99,9 @@ class StatService:
         self._process = psutil.Process()
         self._cpu_cache_ts = 0.0
         self._cpu_cache_percent = 0.0
+        self._provider_token_stats_cache: OrderedDict[
+            tuple[int, int, int], tuple[float, tuple[int, int | None], dict]
+        ] = OrderedDict()
         try:
             self._process.cpu_percent(interval=None)
         except Exception:
@@ -338,7 +347,7 @@ class StatService:
                 "message_time_series": message_time_based_stats,
                 "running": running_time,
                 "memory": {
-                    "process": psutil.Process().memory_info().rss >> 20,
+                    "process": self._process.memory_info().rss >> 20,
                     "system": psutil.virtual_memory().total >> 20,
                 },
                 "cpu_percent": cpu_percent,
@@ -484,6 +493,8 @@ class StatService:
             "by_provider": by_provider,
         }
 
+    _PROVIDER_TOKEN_STATS_TTL_SECONDS = 5.0
+
     async def get_provider_token_stats(self, days: int) -> dict:
         try:
             if days not in (1, 3, 7):
@@ -499,29 +510,160 @@ class StatService:
             )
             query_start_local = min(range_start_local, today_start_local)
             query_start_utc = query_start_local.astimezone(timezone.utc)
+            range_start_utc = range_start_local.astimezone(timezone.utc)
+            today_start_utc = today_start_local.astimezone(timezone.utc)
+
+            offset_sec = int((now_local.utcoffset() or timedelta(0)).total_seconds())
+            start_offset_sec = int(
+                (range_start_local.utcoffset() or timedelta(0)).total_seconds()
+            )
+            can_sql_group = offset_sec % 3600 == 0 and start_offset_sec % 3600 == 0
+            cache_key = (
+                days,
+                int(range_start_local.timestamp()),
+                int(today_start_local.timestamp()),
+            )
+            stats_cache = getattr(self, "_provider_token_stats_cache", None)
+            if stats_cache is None:
+                stats_cache = OrderedDict()
+                self._provider_token_stats_cache = stats_cache
+
+            grouped_rows = None
+            records = None
+            probe_sig: tuple[int, int | None] | None = None
 
             async with self.db_helper.get_db() as session:
-                result = await session.execute(
-                    select(
-                        ProviderStat.created_at,
-                        ProviderStat.status,
-                        ProviderStat.umo,
-                        ProviderStat.provider_id,
-                        ProviderStat.provider_model,
-                        ProviderStat.token_input_other,
-                        ProviderStat.token_input_cached,
-                        ProviderStat.token_output,
-                        ProviderStat.start_time,
-                        ProviderStat.end_time,
-                        ProviderStat.time_to_first_token,
+                is_sqlite_session = False
+                if isinstance(session, AsyncSession):
+                    try:
+                        bind = session.get_bind()
+                        is_sqlite_session = (
+                            getattr(getattr(bind, "dialect", None), "name", None)
+                            == "sqlite"
+                        )
+                    except Exception:
+                        is_sqlite_session = False
+                if is_sqlite_session and can_sql_group:
+                    probe = (
+                        await session.execute(
+                            select(
+                                func.count(ProviderStat.id),
+                                func.max(ProviderStat.id),
+                            ).where(
+                                ProviderStat.agent_type == "internal",
+                                ProviderStat.created_at >= query_start_utc,
+                            )
+                        )
+                    ).one()
+                    probe_sig = (int(probe[0] or 0), probe[1])
+                    cached = stats_cache.get(cache_key)
+                    if (
+                        cached is not None
+                        and cached[1] == probe_sig
+                        and (time.monotonic() - cached[0])
+                        < self._PROVIDER_TOKEN_STATS_TTL_SECONDS
+                    ):
+                        if isinstance(stats_cache, OrderedDict):
+                            stats_cache.move_to_end(cache_key)
+                        return copy.deepcopy(cached[2])
+
+                    token_expr = (
+                        func.coalesce(ProviderStat.token_input_other, 0)
+                        + func.coalesce(ProviderStat.token_input_cached, 0)
+                        + func.coalesce(ProviderStat.token_output, 0)
                     )
-                    .where(
-                        ProviderStat.agent_type == "internal",
-                        ProviderStat.created_at >= query_start_utc,
+                    utc_hour_expr = func.strftime(
+                        "%Y-%m-%d %H:00:00", ProviderStat.created_at
                     )
-                    .order_by(col(ProviderStat.created_at).asc())
-                )
-                records = result.all()
+                    in_range_expr = case(
+                        (ProviderStat.created_at >= range_start_utc, 1), else_=0
+                    )
+                    in_today_expr = case(
+                        (ProviderStat.created_at >= today_start_utc, 1), else_=0
+                    )
+                    completed_expr = case(
+                        (ProviderStat.status == "completed", 1), else_=0
+                    )
+                    has_ttft_expr = case(
+                        (ProviderStat.time_to_first_token > 0, 1), else_=0
+                    )
+                    ttft_val_expr = case(
+                        (
+                            ProviderStat.time_to_first_token > 0,
+                            ProviderStat.time_to_first_token,
+                        ),
+                        else_=0.0,
+                    )
+                    has_dur_expr = case(
+                        (ProviderStat.end_time > ProviderStat.start_time, 1), else_=0
+                    )
+                    dur_val_expr = case(
+                        (
+                            ProviderStat.end_time > ProviderStat.start_time,
+                            ProviderStat.end_time - ProviderStat.start_time,
+                        ),
+                        else_=0.0,
+                    )
+                    dur_out_expr = case(
+                        (
+                            ProviderStat.end_time > ProviderStat.start_time,
+                            ProviderStat.token_output,
+                        ),
+                        else_=0,
+                    )
+                    grouped_result = await session.execute(
+                        select(
+                            utc_hour_expr.label("utc_hour"),
+                            in_range_expr.label("in_range"),
+                            in_today_expr.label("in_today"),
+                            ProviderStat.provider_id,
+                            ProviderStat.provider_model,
+                            ProviderStat.umo,
+                            func.count(ProviderStat.id).label("call_cnt"),
+                            func.sum(token_expr).label("token_sum"),
+                            func.sum(completed_expr).label("completed_cnt"),
+                            func.sum(ttft_val_expr).label("ttft_sum"),
+                            func.sum(has_ttft_expr).label("ttft_cnt"),
+                            func.sum(dur_val_expr).label("dur_sum"),
+                            func.sum(has_dur_expr).label("dur_cnt"),
+                            func.sum(dur_out_expr).label("dur_output_sum"),
+                        )
+                        .where(
+                            ProviderStat.agent_type == "internal",
+                            ProviderStat.created_at >= query_start_utc,
+                        )
+                        .group_by(
+                            utc_hour_expr,
+                            in_range_expr,
+                            in_today_expr,
+                            ProviderStat.provider_id,
+                            ProviderStat.provider_model,
+                            ProviderStat.umo,
+                        )
+                    )
+                    grouped_rows = grouped_result.all()
+                else:
+                    result = await session.execute(
+                        select(
+                            ProviderStat.created_at,
+                            ProviderStat.status,
+                            ProviderStat.umo,
+                            ProviderStat.provider_id,
+                            ProviderStat.provider_model,
+                            ProviderStat.token_input_other,
+                            ProviderStat.token_input_cached,
+                            ProviderStat.token_output,
+                            ProviderStat.start_time,
+                            ProviderStat.end_time,
+                            ProviderStat.time_to_first_token,
+                        )
+                        .where(
+                            ProviderStat.agent_type == "internal",
+                            ProviderStat.created_at >= query_start_utc,
+                        )
+                        .order_by(col(ProviderStat.created_at).asc())
+                    )
+                    records = result.all()
 
             bucket_timestamps: list[int] = []
             bucket_cursor = range_start_local
@@ -548,45 +690,90 @@ class StatService:
             today_total_tokens = 0
             today_total_calls = 0
 
-            for record in records:
-                created_at_utc = self._ensure_aware_utc(record.created_at)
-                created_at_local = created_at_utc.astimezone(local_tz)
-                token_total = (
-                    record.token_input_other
-                    + record.token_input_cached
-                    + record.token_output
-                )
-                provider_id = record.provider_id or "unknown"
-                provider_model = record.provider_model or "Unknown"
+            if grouped_rows is not None:
+                hour_ts_cache: dict[str, int] = {}
+                for row in grouped_rows:
+                    utc_hour = row.utc_hour
+                    if not utc_hour:
+                        continue
+                    bucket_ts = hour_ts_cache.get(utc_hour)
+                    if bucket_ts is None:
+                        dt_utc = datetime.strptime(
+                            utc_hour, "%Y-%m-%d %H:%M:%S"
+                        ).replace(tzinfo=timezone.utc)
+                        bucket_local = dt_utc.astimezone(local_tz).replace(
+                            minute=0, second=0, microsecond=0
+                        )
+                        bucket_ts = int(bucket_local.timestamp() * 1000)
+                        hour_ts_cache[utc_hour] = bucket_ts
+                    token_total = int(row.token_sum or 0)
+                    calls = int(row.call_cnt or 0)
+                    provider_id = row.provider_id or "unknown"
+                    provider_model = row.provider_model or "Unknown"
 
-                if created_at_local >= range_start_local:
-                    bucket_local = created_at_local.replace(
-                        minute=0, second=0, microsecond=0
+                    if row.in_range:
+                        trend_by_provider[provider_id][bucket_ts] += token_total
+                        total_by_provider[provider_id] += token_total
+                        total_by_umo[row.umo or "unknown"] += token_total
+                        total_by_bucket[bucket_ts] += token_total
+                        range_total_tokens += token_total
+                        range_total_calls += calls
+                        range_success_calls += int(row.completed_cnt or 0)
+                        ttft_cnt = int(row.ttft_cnt or 0)
+                        if ttft_cnt > 0:
+                            range_ttft_total_ms += float(row.ttft_sum or 0.0) * 1000
+                            range_ttft_samples += ttft_cnt
+                        dur_cnt = int(row.dur_cnt or 0)
+                        if dur_cnt > 0:
+                            range_duration_total_ms += float(row.dur_sum or 0.0) * 1000
+                            range_duration_samples += dur_cnt
+                            range_total_output_tokens += int(row.dur_output_sum or 0)
+
+                    if row.in_today:
+                        today_total_calls += calls
+                        today_total_tokens += token_total
+                        today_by_model[provider_model] += token_total
+                        today_by_provider[provider_id] += token_total
+            else:
+                for record in records or ():
+                    created_at_utc = self._ensure_aware_utc(record.created_at)
+                    created_at_local = created_at_utc.astimezone(local_tz)
+                    token_total = (
+                        record.token_input_other
+                        + record.token_input_cached
+                        + record.token_output
                     )
-                    bucket_ts = int(bucket_local.timestamp() * 1000)
-                    trend_by_provider[provider_id][bucket_ts] += token_total
-                    total_by_provider[provider_id] += token_total
-                    total_by_umo[record.umo or "unknown"] += token_total
-                    total_by_bucket[bucket_ts] += token_total
-                    range_total_tokens += token_total
-                    range_total_calls += 1
-                    if record.status == "completed":
-                        range_success_calls += 1
-                    if record.time_to_first_token > 0:
-                        range_ttft_total_ms += record.time_to_first_token * 1000
-                        range_ttft_samples += 1
-                    if record.end_time > record.start_time:
-                        range_duration_total_ms += (
-                            record.end_time - record.start_time
-                        ) * 1000
-                        range_duration_samples += 1
-                        range_total_output_tokens += record.token_output
+                    provider_id = record.provider_id or "unknown"
+                    provider_model = record.provider_model or "Unknown"
 
-                if created_at_local >= today_start_local:
-                    today_total_calls += 1
-                    today_total_tokens += token_total
-                    today_by_model[provider_model] += token_total
-                    today_by_provider[provider_id] += token_total
+                    if created_at_local >= range_start_local:
+                        bucket_local = created_at_local.replace(
+                            minute=0, second=0, microsecond=0
+                        )
+                        bucket_ts = int(bucket_local.timestamp() * 1000)
+                        trend_by_provider[provider_id][bucket_ts] += token_total
+                        total_by_provider[provider_id] += token_total
+                        total_by_umo[record.umo or "unknown"] += token_total
+                        total_by_bucket[bucket_ts] += token_total
+                        range_total_tokens += token_total
+                        range_total_calls += 1
+                        if record.status == "completed":
+                            range_success_calls += 1
+                        if record.time_to_first_token > 0:
+                            range_ttft_total_ms += record.time_to_first_token * 1000
+                            range_ttft_samples += 1
+                        if record.end_time > record.start_time:
+                            range_duration_total_ms += (
+                                record.end_time - record.start_time
+                            ) * 1000
+                            range_duration_samples += 1
+                            range_total_output_tokens += record.token_output
+
+                    if created_at_local >= today_start_local:
+                        today_total_calls += 1
+                        today_total_tokens += token_total
+                        today_by_model[provider_model] += token_total
+                        today_by_provider[provider_id] += token_total
 
             sorted_provider_ids = sorted(
                 total_by_provider.keys(),
@@ -663,7 +850,7 @@ class StatService:
                     }
                 )
 
-            return {
+            payload = {
                 "days": days,
                 "trend": {
                     "series": series,
@@ -699,6 +886,20 @@ class StatService:
                 "today_by_model": today_by_model_data,
                 "today_by_provider": today_by_provider_data,
             }
+            if probe_sig is not None:
+                stats_cache[cache_key] = (
+                    time.monotonic(),
+                    probe_sig,
+                    copy.deepcopy(payload),
+                )
+                if isinstance(stats_cache, OrderedDict):
+                    stats_cache.move_to_end(cache_key)
+                    while len(stats_cache) > _PROVIDER_TOKEN_STATS_CACHE_MAX:
+                        stats_cache.popitem(last=False)
+                else:
+                    while len(stats_cache) > _PROVIDER_TOKEN_STATS_CACHE_MAX:
+                        stats_cache.pop(next(iter(stats_cache)))
+            return payload
         except Exception as exc:
             logger.error(traceback.format_exc())
             raise StatServiceError(f"Error: {exc!s}") from exc

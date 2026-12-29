@@ -66,18 +66,32 @@ from astrbot.core.provider.modalities import (
     sanitize_contexts_by_modalities,
 )
 from astrbot.core.provider.provider import Provider
-from astrbot.core.provider.rate_limit_registry import (
-    DEFAULT_COOLDOWN_S,
-    MAX_COOLDOWN_S,
-    MIN_COOLDOWN_S,
-    extract_retry_after_from_text,
-    extract_retry_after_seconds,
-    get_rate_limit_registry,
-    is_rate_limit_exception,
-    is_rate_limit_text,
+from astrbot.core.provider.sources.request_retry import (
+    PROVIDER_RATE_LIMIT_UNTIL,
+)
+from astrbot.core.provider.sources.request_retry import (
+    RATE_LIMIT_COOLDOWN_DEFAULT_S as _SHARED_RATE_LIMIT_COOLDOWN_DEFAULT_S,
+)
+from astrbot.core.provider.sources.request_retry import (
+    RATE_LIMIT_COOLDOWN_MAX_S as _SHARED_RATE_LIMIT_COOLDOWN_MAX_S,
+)
+from astrbot.core.provider.sources.request_retry import (
+    RATE_LIMIT_COOLDOWN_MIN_S as _SHARED_RATE_LIMIT_COOLDOWN_MIN_S,
+)
+from astrbot.core.provider.sources.request_retry import (
+    clear_all_rate_limit_cooldowns as _clear_shared_rate_limit_cooldowns,
+)
+from astrbot.core.provider.sources.request_retry import (
+    clear_provider_rate_limit as _clear_shared_provider_rate_limit,
 )
 from astrbot.core.provider.sources.request_retry import (
     is_rate_limit_error as _is_shared_rate_limit_error,
+)
+from astrbot.core.provider.sources.request_retry import (
+    mark_provider_rate_limited as _mark_shared_provider_rate_limited,
+)
+from astrbot.core.provider.sources.request_retry import (
+    parse_retry_after_seconds as _parse_shared_retry_after_seconds,
 )
 from astrbot.core.source_native_media import media_rejected
 from astrbot.core.utils.async_generator import iterate_in_task
@@ -181,11 +195,10 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
     EMPTY_OUTPUT_RETRY_ATTEMPTS = 3
     EMPTY_OUTPUT_RETRY_WAIT_MIN_S = 1
     EMPTY_OUTPUT_RETRY_WAIT_MAX_S = 4
-    RATE_LIMIT_COOLDOWN_DEFAULT_S = DEFAULT_COOLDOWN_S
-    RATE_LIMIT_COOLDOWN_MIN_S = MIN_COOLDOWN_S
-    RATE_LIMIT_COOLDOWN_MAX_S = MAX_COOLDOWN_S
-    _rate_limit_registry = get_rate_limit_registry()
-    _provider_rate_limit_until: dict[str, float] = _rate_limit_registry._until
+    RATE_LIMIT_COOLDOWN_DEFAULT_S = _SHARED_RATE_LIMIT_COOLDOWN_DEFAULT_S
+    RATE_LIMIT_COOLDOWN_MIN_S = _SHARED_RATE_LIMIT_COOLDOWN_MIN_S
+    RATE_LIMIT_COOLDOWN_MAX_S = _SHARED_RATE_LIMIT_COOLDOWN_MAX_S
+    _provider_rate_limit_until: dict[str, float] = PROVIDER_RATE_LIMIT_UNTIL
     REPLY_ENVELOPE_ANCHOR_TEXT = (
         '\nRespond with the required [Reply channel] JSON object starting with '
         '{"choice":...}.'
@@ -295,7 +308,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
 
         # A terminal runner cannot submit another step. Let unconsumed inputs
         # join the session queue while this turn still owns the session lock.
-        self._resolve_unconsumed_follow_ups()
+        self._close_follow_up_intake()
         try:
             await self.agent_hooks.on_agent_done(self.run_context, llm_resp)
         except Exception as e:
@@ -334,11 +347,29 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         if isinstance(event, AstrMessageEvent):
             from astrbot.core.star.session_plugin_manager import SessionPluginManager
 
-            # Request hooks can add tools after the main agent assembles its defaults.
-            request.func_tool = await SessionPluginManager.filter_tools_by_session(
-                event,
-                request.func_tool,
+            cur_snapshot = (
+                event.unified_msg_origin,
+                id(request.func_tool),
+                tuple(
+                    (
+                        id(tool),
+                        getattr(tool, "name", None),
+                        bool(getattr(tool, "active", True)),
+                        getattr(tool, "handler_module_path", None),
+                    )
+                    for tool in request.func_tool.tools
+                )
+                if request.func_tool
+                else (),
+                event.get_extra("_session_disabled_plugins"),
             )
+            prev_snapshot = event.get_extra("_session_tools_filtered_snapshot")
+            # Request hooks can add tools after the main agent assembles its defaults.
+            if prev_snapshot != cur_snapshot:
+                request.func_tool = await SessionPluginManager.filter_tools_by_session(
+                    event,
+                    request.func_tool,
+                )
         self._request_replay_enabled = False
         self.main_turn_timing: tuple[str, dict[str, float]] | None = None
         self._timing_tool_steps = 0
@@ -389,6 +420,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self._pending_follow_ups: list[FollowUpTicket] = []
         self._native_follow_ups: list[FollowUpTicket] = []
         self._follow_up_seq = 0
+        self._follow_up_intake_closed = False
         self._last_tool_name: str | None = None
         self._last_tool_args: dict[str, T.Any] | None = None
         self._same_tool_streak = 0
@@ -1110,10 +1142,15 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         if callable(set_event_extra):
             from astrbot.core.companion.prompt_cache import measure_canonical_prefix
 
-            set_event_extra(
-                "_companion_canonical_prefix_length",
-                measure_canonical_prefix(payload),
-            )
+            try:
+                prefix_len: int | None = measure_canonical_prefix(payload)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "Skipping canonical prefix length measurement (%s).",
+                    type(exc).__name__,
+                )
+                prefix_len = None
+            set_event_extra("_companion_canonical_prefix_length", prefix_len)
             if self._request_replay_enabled:
                 # Replay the actual provider request, including current tool results.
                 set_event_extra("llm_current_request", (self.provider, payload))
@@ -1606,7 +1643,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
 
     @classmethod
     def _is_rate_limit_exception(cls, exc: BaseException) -> bool:
-        return is_rate_limit_exception(exc) or _is_shared_rate_limit_error(exc)
+        return _is_shared_rate_limit_error(exc)
 
     @classmethod
     def _record_provider_request_error(
@@ -1633,71 +1670,34 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             detail,
         )
 
-    @staticmethod
-    def _is_rate_limit_response(resp: LLMResponse) -> bool:
-        if resp.role != "err":
-            return False
-        if (resp.finish_reason or "").lower() == "rate_limited":
-            return True
-        if is_rate_limit_text(resp.completion_text):
-            return True
-        raw = getattr(resp, "raw_completion", None)
-        if raw is not None:
-            for attr in ("status_code", "status", "code"):
-                code = getattr(raw, attr, None)
-                if code == 429 and not isinstance(code, bool):
-                    return True
-            if isinstance(raw, dict):
-                err = raw.get("error")
-                if raw.get("status_code") == 429 or raw.get("code") == 429:
-                    return True
-                if isinstance(err, dict) and (
-                    err.get("code") == 429
-                    or str(err.get("status") or "").upper() == "RESOURCE_EXHAUSTED"
-                    or is_rate_limit_text(str(err.get("message") or ""))
-                ):
-                    return True
-        return False
-
     @classmethod
     def _extract_retry_after_seconds(cls, exc: BaseException) -> float | None:
-        return extract_retry_after_seconds(exc)
+        return _parse_shared_retry_after_seconds(
+            exc,
+            min_s=cls.RATE_LIMIT_COOLDOWN_MIN_S,
+            max_s=cls.RATE_LIMIT_COOLDOWN_MAX_S,
+        )
 
     @classmethod
-    def _mark_provider_rate_limited(
-        cls,
-        provider_id: str,
-        exc: BaseException | None = None,
-        *,
-        cooldown_s: float | None = None,
-    ) -> float:
-        if exc is not None and cooldown_s is None:
-            from astrbot.core.provider.sources.request_retry import (
-                mark_provider_rate_limited as _mark_shared_provider_rate_limited,
-            )
-
-            return _mark_shared_provider_rate_limited(
-                provider_id,
-                exc,
-                default_s=cls.RATE_LIMIT_COOLDOWN_DEFAULT_S,
-                min_s=cls.RATE_LIMIT_COOLDOWN_MIN_S,
-                max_s=cls.RATE_LIMIT_COOLDOWN_MAX_S,
-                table=cls._provider_rate_limit_until,
-            )
-        return cls._rate_limit_registry.mark_rate_limited(
+    def _mark_provider_rate_limited(cls, provider_id: str, exc: BaseException) -> float:
+        return _mark_shared_provider_rate_limited(
             provider_id,
-            cooldown_s=cooldown_s,
-            exc=exc,
-            now=time.monotonic(),
+            exc,
+            default_s=cls.RATE_LIMIT_COOLDOWN_DEFAULT_S,
+            min_s=cls.RATE_LIMIT_COOLDOWN_MIN_S,
+            max_s=cls.RATE_LIMIT_COOLDOWN_MAX_S,
+            table=cls._provider_rate_limit_until,
         )
 
     @classmethod
     def _clear_provider_rate_limit(cls, provider_id: str) -> None:
-        cls._rate_limit_registry.clear(provider_id)
+        _clear_shared_provider_rate_limit(
+            provider_id, table=cls._provider_rate_limit_until
+        )
 
     @classmethod
     def _clear_all_rate_limit_cooldowns(cls) -> None:
-        cls._rate_limit_registry.clear(None)
+        _clear_shared_rate_limit_cooldowns(table=cls._provider_rate_limit_until)
 
     @classmethod
     def _order_candidates_for_rate_limit(
@@ -1706,27 +1706,33 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         if len(candidates) <= 1:
             return candidates, 0.0
         now = time.monotonic()
+        expired = [
+            pid for pid, until in cls._provider_rate_limit_until.items() if until <= now
+        ]
+        for pid in expired:
+            cls._provider_rate_limit_until.pop(pid, None)
         ready: list[Provider] = []
-        cooled: list[tuple[float, int, Provider]] = []
-        for idx, candidate in enumerate(candidates):
+        cooled: list[Provider] = []
+        for candidate in candidates:
             cid = str(candidate.provider_config.get("id", "") or "")
-            until = cls._rate_limit_registry.cooldown_until(cid, now=now) if cid else 0.0
-            if until > now:
-                cooled.append((until, idx, candidate))
+            if cid and cls._provider_rate_limit_until.get(cid, 0.0) > now:
+                cooled.append(candidate)
             else:
                 ready.append(candidate)
         if not cooled:
             return candidates, 0.0
-        primary_id = str(candidates[0].provider_config.get("id", "") or "")
-        primary_remaining = (
-            cls._rate_limit_registry.cooldown_remaining(primary_id, now=now)
-            if primary_id
-            else 0.0
+        if not ready:
+            # Keep foreground chat usable even when every route is cooling.
+            cooled.sort(
+                key=lambda p: cls._provider_rate_limit_until[
+                    str(p.provider_config["id"])
+                ]
+            )
+        primary_id = str(candidates[0].provider_config.get("id") or "")
+        primary_remaining = max(
+            0.0, cls._provider_rate_limit_until.get(primary_id, 0.0) - now
         )
-        cooled_sorted = [item[2] for item in sorted(cooled, key=lambda x: (x[0], x[1]))]
-        if ready:
-            return [*ready, *cooled_sorted], primary_remaining
-        return cooled_sorted, primary_remaining
+        return [*ready, *cooled], primary_remaining
 
     async def _rebind_provider_override_for_candidate(
         self,
@@ -2061,17 +2067,6 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                     if (
                                         resp.role == "err"
                                         and not has_stream_output
-                                        and self._is_rate_limit_response(resp)
-                                    ):
-                                        self._mark_provider_rate_limited(
-                                            candidate_id,
-                                            cooldown_s=extract_retry_after_from_text(
-                                                resp.completion_text
-                                            ),
-                                        )
-                                    if (
-                                        resp.role == "err"
-                                        and not has_stream_output
                                         and (not is_last_candidate)
                                     ):
                                         last_err_response = resp
@@ -2090,7 +2085,14 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                     if resp.role != "err":
                                         self._clear_provider_rate_limit(candidate_id)
                                     self._sanitize_malformed_tool_calls(resp)
-                                    yield resp
+                                    # Closing after the terminal result is success.
+                                    # Do not let the retry state retain an exception
+                                    # traceback through the complete caller stack.
+                                    try:
+                                        yield resp
+                                    except GeneratorExit:
+                                        closing = True
+                                        return
                                     return
 
                             if has_stream_output:
@@ -2407,7 +2409,11 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         native_source=None,
     ) -> FollowUpTicket | None:
         """Queue a follow-up message for the next tool result."""
-        if self.done() or self._is_stop_requested():
+        if (
+            self.done()
+            or self._is_stop_requested()
+            or getattr(self, "_follow_up_intake_closed", False)
+        ):
             return None
         text = (message_text or "").strip()
         if not text and native_source is None:
@@ -2448,7 +2454,19 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         for ticket in follow_ups:
             ticket.resolved.set()
 
+    def _close_follow_up_intake(self) -> None:
+        """Close follow-up intake once this runner can no longer consume tickets."""
+        self._follow_up_intake_closed = True
+        self._resolve_unconsumed_follow_ups()
+
     def _consume_follow_up_notice(self) -> str:
+        if (
+            self.done()
+            or self._is_stop_requested()
+            or getattr(self, "_follow_up_intake_closed", False)
+        ):
+            self._resolve_unconsumed_follow_ups()
+            return ""
         if not self._pending_follow_ups:
             return ""
         follow_ups = self._pending_follow_ups
@@ -3645,6 +3663,9 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             # 拔掉所有工具
             if self.req:
                 self.req.func_tool = None
+            # No further tool calls can execute in this run; release waiting
+            # follow-up tickets immediately so they enter the session queue in order.
+            self._close_follow_up_intake()
             # 注入提示词
             self.run_context.messages.append(
                 Message(
@@ -3972,6 +3993,10 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                             )
                             self._transition_state(AgentState.DONE)
                             self.stats.end_time = time.time()
+                            # Direct-send tools terminate the loop; release unconsumed
+                            # follow-ups before appending the terminal tool block so
+                            # they are never silently marked consumed.
+                            self._close_follow_up_intake()
                             _append_tool_call_result(
                                 func_tool_id,
                                 "The tool has no return value, or has sent the result directly to the user."
@@ -4220,7 +4245,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self.final_llm_resp = response
         self.stats.end_time = time.time()
         self._transition_state(AgentState.ERROR)
-        self._resolve_unconsumed_follow_ups()
+        self._close_follow_up_intake()
         error = self._get_persona_custom_error_message() or (
             f"LLM 响应错误: {response.completion_text or '未知错误'}"
         )
@@ -4278,7 +4303,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self._transition_state(AgentState.DONE)
         self.stats.end_time = time.time()
 
-        self._resolve_unconsumed_follow_ups()
+        self._close_follow_up_intake()
         try:
             await self.agent_hooks.on_agent_done(self.run_context, interrupted_resp)
         except Exception as e:

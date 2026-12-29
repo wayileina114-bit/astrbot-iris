@@ -67,6 +67,25 @@
     "stillExporting": "出力中です。",
     "largeExport": "ログの量が多いため、出力を続けています。しばらくお待ちください。"
   },
+  "pulseBar": {
+    "coreOnline": "コア稼働中",
+    "coreError": "接続エラー",
+    "pending": "確認中",
+    "cacheHit": "キャッシュ {pct}%",
+    "companionOnline": "オンライン待機中",
+    "companionIdle": "静かに待機中",
+    "drawerAriaLabel": "ライブコンソールドロワー",
+    "drawerTitle": "ライブコンソール",
+    "fullConsole": "フルコンソール",
+    "traceDiagnostics": "トレース診断",
+    "closeDrawer": "コンソールドロワーを閉じる",
+    "closeDrawerTitle": "コンソールドロワーを閉じる (Esc)",
+    "barAriaLabel": "AstrBot ステータスパルスバー",
+    "warnCount": "{count} 件の警告",
+    "toggleDrawer": "ライブコンソールドロワー切替",
+    "toggleDrawerTitle": "ライブコンソールドロワー切替 (Ctrl+`)",
+    "consoleButton": "コンソール"
+  },
   "debugHint": {
     "text": "Debug ログは「設定ファイル → システム → コンソールログレベル」で有効にできます"
   }

@@ -54,11 +54,36 @@ function t2iShikiRuntimeAsset(): Plugin {
   };
 }
 
+function buildMetaStamp(): Plugin {
+  const builtAt = new Date().toISOString();
+  const buildId =
+    process.env.VITE_ASTRBOT_BUILD_ID ||
+    `iris-${builtAt.replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 8)}`;
+  return {
+    name: 'vite-plugin-build-meta',
+    config() {
+      return {
+        define: {
+          'import.meta.env.VITE_ASTRBOT_BUILD_ID': JSON.stringify(buildId),
+        },
+      };
+    },
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'assets/build-meta.json',
+        source: `${JSON.stringify({ buildId, builtAt }, null, 2)}\n`,
+      });
+    },
+  };
+}
+
 // https://vitejs.dev/config/
 export default defineConfig(({ command }) => ({
   plugins: [
     // Only run MDI subsetting during production builds, skip in dev server
     ...(command === 'build' ? [mdiSubset()] : []),
+    buildMetaStamp(),
     t2iShikiRuntimeAsset(),
     {
       name: 'katex-woff2-only',
@@ -106,7 +131,7 @@ export default defineConfig(({ command }) => ({
   },
   build: {
     sourcemap: false,
-    chunkSizeWarningLimit: 600
+    chunkSizeWarningLimit: 1024 // KiB
   },
   optimizeDeps: {
     exclude: ['vuetify'],

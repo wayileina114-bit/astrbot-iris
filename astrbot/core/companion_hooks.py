@@ -1,12 +1,14 @@
 """Staged companion adapter for the existing host request and response hooks."""
 
 import asyncio
+import copy
 import json
 import math
 import re
 import weakref
 from collections.abc import Mapping
 from contextlib import asynccontextmanager, nullcontext
+from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -121,6 +123,7 @@ from astrbot.core.exceptions import (
 )
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageChain
+from astrbot.core.platform.astr_message_event import current_message_event
 from astrbot.core.source_images import SourceImages
 from astrbot.core.utils.astrbot_path import get_astrbot_root
 
@@ -212,48 +215,28 @@ async def _share_reply_accepted(event, reply_text):
     return event.get_extra("_host_conversation_reply_accepted") is True
 
 
-class _MonotonicOwnerLivingCache(OwnerLivingSnapshotCache):
-    """OwnerLivingSnapshotCache with monotonic timestamp-guarded mood patching."""
+def _start_event_task(tasks, coroutine):
+    """Keep a hook's event context only while its private task is running.
 
-    def patch_mood(
-        self,
-        scope: OwnerScope,
-        updated: Mapping,
-        *,
-        updated_at_ts: float | None = None,
-    ) -> bool:
-        """Apply a mood update only when it is not older than the cached snapshot."""
-        if not isinstance(updated, Mapping):
-            return False
-        state = self._states.get(scope)
-        if state is None or state.snapshot is None:
-            return False
-        candidate_raw = (
-            updated_at_ts
-            if updated_at_ts is not None
-            else (updated.get("last_updated_ts") or updated.get("updated_at_ts"))
-        )
-        candidate_ts: float | None = None
-        if isinstance(candidate_raw, (int, float)) and not isinstance(candidate_raw, bool):
-            val = float(candidate_raw)
-            if val == val and abs(val) != float("inf") and val > 0:
-                candidate_ts = val
-        current_ts = float(state.snapshot.updated_at_ts or 0.0)
-        current_mood = state.snapshot.private_mood
-        if current_mood is not None:
-            current_mood_ts = float(getattr(current_mood, "last_updated_ts", 0.0) or 0.0)
-            if current_mood_ts > current_ts:
-                current_ts = current_mood_ts
-        if candidate_ts is not None and candidate_ts < current_ts:
-            return False
-        next_ts = max(current_ts, candidate_ts) if candidate_ts is not None else current_ts
-        state.snapshot = replace(
-            state.snapshot,
-            mood_mode=updated.get("restraint_mode"),
-            private_mood=MoodVector.from_dict(updated),
-            updated_at_ts=next_ts,
-        )
-        return True
+    Args:
+        tasks: Outstanding tasks owned by this hook.
+        coroutine: Work whose handle is also stored on the event.
+
+    Returns:
+        The original task, still awaitable by delivery and shutdown callers.
+    """
+    context = copy_context()
+    task = asyncio.create_task(coroutine, context=context)
+    tasks.add(task)
+
+    def finished(done):
+        tasks.discard(done)
+        # The event keeps the task for deduplication. Break the reverse link
+        # in this task's private context without changing the caller's context.
+        current_message_event.set(None)
+
+    task.add_done_callback(finished, context=context)
+    return task
 
 
 class CompanionHooks:
@@ -264,8 +247,7 @@ class CompanionHooks:
         self.tasks = set()
         self.events = weakref.WeakSet()
         self.active = True
-        self.owner_living_cache = _MonotonicOwnerLivingCache()
-        self._warned_non_aiocqhttp_private_platforms: set[str] = set()
+        self.owner_living_cache = OwnerLivingSnapshotCache()
         self.desk_sources = DeskSources(context)
         policies = getattr(getattr(context, "sources", None), "external_source_policies", None)
         if isinstance(policies, dict):
@@ -333,6 +315,104 @@ class CompanionHooks:
         except Exception as exc:
             logger.warning("Private poke vitality update failed (%s)", type(exc).__name__)
         return admitted
+
+    @staticmethod
+    async def _read_session_policy_authority_version(session) -> int | None:
+        """Read the trigger-maintained authority version on this SQLite snapshot.
+
+        Executing this SELECT inside ``BEGIN`` pins SQLite's read snapshot on
+        the same connection used for subsequent ``Preference`` and ``source``
+        reads, eliminating any TOCTOU window between policy-cache validation
+        and source lookup. Returns ``None`` (failing closed to a direct
+        ``Preference`` query) whenever the stamp table or preference triggers
+        are unavailable.
+        """
+        try:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT "
+                        "(SELECT version FROM _companion_authority_stamp WHERE id = 1), "
+                        "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+                        "AND name = 'tr_cas_preferences_insert'), "
+                        "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+                        "AND name = 'tr_cas_preferences_update'), "
+                        "EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+                        "AND name = 'tr_cas_preferences_delete')"
+                    )
+                )
+            ).one_or_none()
+        except Exception:
+            return None
+        if row is None or row[0] is None or not (row[1] and row[2] and row[3]):
+            return None
+        return int(row[0])
+
+    @staticmethod
+    def _session_has_unflushed_preference(session) -> bool:
+        for bucket_name in ("new", "dirty", "deleted"):
+            bucket = getattr(session, bucket_name, None)
+            if bucket and any(isinstance(obj, Preference) for obj in bucket):
+                return True
+        return False
+
+    @staticmethod
+    async def _read_sources_concurrently(
+        read_source_fn, source_ids: list[str], event
+    ) -> dict[str, Any]:
+        """Read sources concurrently while cancelling siblings on CancelledError/BaseException."""
+        if not source_ids:
+            return {}
+        if len(source_ids) == 1:
+            sid = source_ids[0]
+            try:
+                return {sid: await read_source_fn(sid, event=event)}
+            except Exception:
+                return {sid: None}
+
+        async def _call(sid: str):
+            return await read_source_fn(sid, event=event)
+
+        tasks = {asyncio.create_task(_call(sid)): sid for sid in source_ids}
+        pending = set(tasks)
+        results: dict[str, Any] = {}
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    sid = tasks[task]
+                    if task.cancelled():
+                        raise asyncio.CancelledError()
+                    exc = task.exception()
+                    if exc is not None:
+                        if not isinstance(exc, Exception):
+                            raise exc
+                        results[sid] = None
+                    else:
+                        results[sid] = task.result()
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            remaining = [task for task in tasks if not task.done()]
+            if remaining:
+                await asyncio.gather(*remaining, return_exceptions=True)
+            for task in tasks:
+                if not task.cancelled():
+                    task.exception()
+            raise
+        return results
+
+    @staticmethod
+    def _weakref_or_none(obj):
+        if obj is None:
+            return None
+        try:
+            return weakref.ref(obj)
+        except TypeError:
+            return None
 
     async def admit_direct(self, event, *, session=None):
         """Admit an actual direct input through its original selected LLM hook.
@@ -413,23 +493,18 @@ class CompanionHooks:
         with db_span:
             turn_ctx = get_companion_turn_context(event, self.context)
             umo_str = str(event.unified_msg_origin)
+            auth_gen = int(getattr(self.context, "companion_auth_generation", 0) or 0)
+            db_id = id(sources.database)
+            cache_key = (
+                ("admit_direct_policies_shared", umo_str)
+                if session is not None
+                else ("admit_direct_policies", umo_str)
+            )
             cached_entry = (
-                turn_ctx.preferences.get(("admit_direct_policies", umo_str))
-                if (
-                    session is not None
-                    and turn_ctx is not None
-                    and not turn_ctx.invalidated
-                )
+                turn_ctx.preferences.get(cache_key)
+                if (turn_ctx is not None and not turn_ctx.invalidated)
                 else None
             )
-            cached_policies = None
-            if (
-                isinstance(cached_entry, tuple)
-                and len(cached_entry) == 3
-                and cached_entry[0]() is session
-                and cached_entry[1] == int(getattr(self.context, "companion_auth_generation", 0) or 0)
-            ):
-                cached_policies = cached_entry[2]
             async with (
                 nullcontext(session)
                 if session is not None
@@ -441,11 +516,61 @@ class CompanionHooks:
                     and not transaction.in_transaction()
                 ):
                     await transaction.execute(text("BEGIN"))
+                shared_tx_active = session is None or (
+                    callable(getattr(transaction, "in_transaction", None))
+                    and bool(transaction.in_transaction())
+                )
+                cached_policies = None
+                snapshot_version = None
+                has_unflushed_pref = (
+                    session is not None
+                    and self._session_has_unflushed_preference(session)
+                )
+                get_tx = (
+                    getattr(transaction, "get_transaction", None)
+                    if session is not None
+                    else None
+                )
+                tx_obj = get_tx() if callable(get_tx) else None
+                if (
+                    turn_ctx is not None
+                    and not turn_ctx.invalidated
+                    and not has_unflushed_pref
+                    and shared_tx_active
+                ):
+                    snapshot_version = (
+                        await self._read_session_policy_authority_version(transaction)
+                    )
+                    if session is not None:
+                        if (
+                            snapshot_version is not None
+                            and tx_obj is not None
+                            and isinstance(cached_entry, tuple)
+                            and len(cached_entry) == 6
+                            and cached_entry[0] is not None
+                            and cached_entry[0]() is session
+                            and cached_entry[1] is not None
+                            and cached_entry[1]() is tx_obj
+                            and cached_entry[2] == auth_gen
+                            and cached_entry[4] == snapshot_version
+                            and cached_entry[5] == db_id
+                        ):
+                            cached_policies = cached_entry[3]
+                    elif (
+                        snapshot_version is not None
+                        and isinstance(cached_entry, tuple)
+                        and len(cached_entry) == 5
+                        and cached_entry[0] is None
+                        and cached_entry[1] == auth_gen
+                        and cached_entry[3] == snapshot_version
+                        and cached_entry[4] == db_id
+                    ):
+                        cached_policies = cached_entry[2]
                 if cached_policies is not None:
                     policies = cached_policies
                 else:
                     policies = {
-                        row.key: row
+                        row.key: copy.deepcopy(row.value)
                         for row in (
                             await transaction.scalars(
                                 select(Preference).where(
@@ -461,15 +586,32 @@ class CompanionHooks:
                     if (
                         turn_ctx is not None
                         and not turn_ctx.invalidated
-                        and session is not None
+                        and not has_unflushed_pref
+                        and shared_tx_active
+                        and snapshot_version is not None
                     ):
-                        turn_ctx.preferences[("admit_direct_policies", umo_str)] = (
-                            weakref.ref(session),
-                            int(getattr(self.context, "companion_auth_generation", 0) or 0),
-                            policies,
-                        )
-                if (preference := policies.get("session_plugin_config")) is not None:
-                    value = preference.value
+                        if session is not None:
+                            session_ref = self._weakref_or_none(session)
+                            tx_ref = self._weakref_or_none(tx_obj)
+                            if session_ref is not None and tx_ref is not None:
+                                turn_ctx.preferences[cache_key] = (
+                                    session_ref,
+                                    tx_ref,
+                                    auth_gen,
+                                    policies,
+                                    snapshot_version,
+                                    db_id,
+                                )
+                        else:
+                            turn_ctx.preferences[cache_key] = (
+                                None,
+                                auth_gen,
+                                policies,
+                                snapshot_version,
+                                db_id,
+                            )
+                if "session_plugin_config" in policies:
+                    value = policies["session_plugin_config"]
                     if not isinstance(value, dict) or not isinstance(
                         value.get("val"), dict
                     ):
@@ -479,8 +621,8 @@ class CompanionHooks:
                         "disabled_plugins", []
                     ):
                         return None
-                if (service := policies.get("session_service_config")) is not None:
-                    settings = service.value
+                if "session_service_config" in policies:
+                    settings = policies["session_service_config"]
                     if not isinstance(settings, dict) or not isinstance(
                         settings.get("val"), dict
                     ):
@@ -588,31 +730,77 @@ class CompanionHooks:
         sources = self.context.sources
         if not await sources.wait_for_source(event, identity):
             return False
+        turn_ctx = get_companion_turn_context(event, self.context)
+        umo_str = str(event.unified_msg_origin)
+        auth_gen = int(getattr(self.context, "companion_auth_generation", 0) or 0)
+        db_id = id(sources.database)
+        obs_cache_key = ("admit_observation_policies", umo_str)
+        cached_obs_entry = (
+            turn_ctx.preferences.get(obs_cache_key)
+            if (turn_ctx is not None and not turn_ctx.invalidated)
+            else None
+        )
         async with sources.database.get_db() as session:
-            await session.execute(text("BEGIN"))
-            policies = (
-                await session.execute(
-                    select(Preference).where(
-                        Preference.key.in_(
-                            ("companion_autonomy_enabled", "session_plugin_config")
-                        ),
-                        or_(
-                            and_(
-                                Preference.scope == "global",
-                                Preference.scope_id == "global",
-                            ),
-                            and_(
-                                Preference.scope == "umo",
-                                Preference.scope_id == str(event.unified_msg_origin),
-                            ),
-                        ),
-                    )
+            in_tx = getattr(session, "in_transaction", None)
+            if not callable(in_tx) or not in_tx():
+                await session.execute(text("BEGIN"))
+            cached_obs_policies = None
+            obs_snapshot_version = None
+            if turn_ctx is not None and not turn_ctx.invalidated:
+                obs_snapshot_version = (
+                    await self._read_session_policy_authority_version(session)
                 )
-            ).scalars()
-            for policy in policies:
-                value = policy.value
-                if policy.key == "session_plugin_config":
-                    if policy.scope != "umo":
+                if (
+                    obs_snapshot_version is not None
+                    and isinstance(cached_obs_entry, tuple)
+                    and len(cached_obs_entry) == 4
+                    and cached_obs_entry[0] == auth_gen
+                    and cached_obs_entry[2] == obs_snapshot_version
+                    and cached_obs_entry[3] == db_id
+                ):
+                    cached_obs_policies = cached_obs_entry[1]
+            if cached_obs_policies is not None:
+                policies = cached_obs_policies
+            else:
+                policies = tuple(
+                    (row.key, row.scope, copy.deepcopy(row.value))
+                    for row in (
+                        await session.execute(
+                            select(Preference).where(
+                                Preference.key.in_(
+                                    (
+                                        "companion_autonomy_enabled",
+                                        "session_plugin_config",
+                                    )
+                                ),
+                                or_(
+                                    and_(
+                                        Preference.scope == "global",
+                                        Preference.scope_id == "global",
+                                    ),
+                                    and_(
+                                        Preference.scope == "umo",
+                                        Preference.scope_id == umo_str,
+                                    ),
+                                ),
+                            )
+                        )
+                    ).scalars()
+                )
+                if (
+                    turn_ctx is not None
+                    and not turn_ctx.invalidated
+                    and obs_snapshot_version is not None
+                ):
+                    turn_ctx.preferences[obs_cache_key] = (
+                        auth_gen,
+                        policies,
+                        obs_snapshot_version,
+                        db_id,
+                    )
+            for policy_key, policy_scope, value in policies:
+                if policy_key == "session_plugin_config":
+                    if policy_scope != "umo":
                         continue
                     if not isinstance(value, dict) or not isinstance(
                         value.get("val"), dict
@@ -1033,14 +1221,15 @@ class CompanionHooks:
         try:
             soul = getattr(self.context, "companion_soul", None)
             if soul is not None:
-                kwargs = {"persona_id": persona_id, "message_text": message_text}
-                if local_zone is not None:
-                    kwargs["tz"] = local_zone
-                updated = await soul.mood.on_owner_message(**kwargs)
+                updated = await soul.mood.on_owner_message(persona_id=persona_id, message_text=message_text)
                 if scope is not None and self.active and isinstance(updated, dict):
-                    patch = getattr(self.owner_living_cache, "patch_mood", None)
-                    if callable(patch):
-                        patch(scope, updated)
+                    state = getattr(self.owner_living_cache, "_states", {}).get(scope)
+                    if state is not None and state.snapshot is not None:
+                        state.snapshot = replace(
+                            state.snapshot,
+                            mood_mode=updated.get("restraint_mode"),
+                            private_mood=MoodVector.from_dict(updated),
+                        )
         except Exception as exc:
             logger.debug("Companion owner mood update skipped (%s)", type(exc).__name__)
 
@@ -1799,31 +1988,41 @@ class CompanionHooks:
                 read_source_fn = getattr(self.context, "read_source", None)
                 quoted_snippets: list[str] = []
                 resolved_quoted_sources: list[tuple[str, Mapping[str, Any]]] = []
-                for q_idx, target_id in enumerate(current_src.reply_to):
-                    tid = str(target_id or "")
-                    if not tid:
-                        continue
+                quote_targets: list[tuple[int, str]] = [
+                    (q_idx, str(target_id or ""))
+                    for q_idx, target_id in enumerate(current_src.reply_to)
+                    if str(target_id or "")
+                ]
+                pending_reads: list[str] = [
+                    tid
+                    for _, tid in quote_targets
+                    if not (tid in by_id and by_id[tid].text.strip())
+                ]
+                read_results: dict[str, Any] = {}
+                if callable(read_source_fn) and pending_reads:
+                    unique_reads = list(dict.fromkeys(pending_reads))
+                    read_results = await self._read_sources_concurrently(
+                        read_source_fn, unique_reads, event
+                    )
+                for q_idx, tid in quote_targets:
                     full_text = ""
                     quote_occurred_at = None
                     if tid in by_id and by_id[tid].text.strip():
                         full_text = by_id[tid].text.strip()
                         quote_occurred_at = getattr(by_id[tid], "occurred_at", None)
                     elif callable(read_source_fn):
-                        try:
-                            resolved = await read_source_fn(tid, event=event)
+                        resolved = read_results.get(tid)
+                        if (
+                            isinstance(resolved, Mapping)
+                            and resolved.get("state") == "available"
+                        ):
+                            resolved_quoted_sources.append((tid, resolved))
                             if (
-                                isinstance(resolved, Mapping)
-                                and resolved.get("state") == "available"
+                                isinstance(resolved.get("text"), str)
+                                and resolved["text"].strip()
                             ):
-                                resolved_quoted_sources.append((tid, resolved))
-                                if (
-                                    isinstance(resolved.get("text"), str)
-                                    and resolved["text"].strip()
-                                ):
-                                    full_text = resolved["text"].strip()
-                                    quote_occurred_at = resolved.get("occurred_at")
-                        except Exception:
-                            full_text = ""
+                                full_text = resolved["text"].strip()
+                                quote_occurred_at = resolved.get("occurred_at")
                     if full_text:
                         quoted_ids.add(tid)
                         if len(full_text) > 8192:
@@ -2208,12 +2407,7 @@ class CompanionHooks:
                 )
 
         zone = self.context.get_config(event.unified_msg_origin).get("timezone")
-        local_zone = None
-        if isinstance(zone, str) and zone.strip():
-            try:
-                local_zone = ZoneInfo(zone.strip())
-            except Exception:
-                local_zone = None
+        local_zone = ZoneInfo(zone) if zone else None
         today = datetime.now(local_zone).date().isoformat()
         platform = getattr(self.context, "platform_state", None)
         retained = getattr(self.context, "companion_retained_state", None)
@@ -2677,17 +2871,6 @@ class CompanionHooks:
             "participants": participants,
         }
         private_dialogue = conversational_turn and not event.get_group_id()
-        if private_dialogue:
-            platform_name = event.get_platform_name()
-            if platform_name != "aiocqhttp":
-                key = str(platform_name or "<unknown>")
-                if key not in self._warned_non_aiocqhttp_private_platforms:
-                    self._warned_non_aiocqhttp_private_platforms.add(key)
-                    logger.warning(
-                        "Companion private chat on non-aiocqhttp platform %s: "
-                        "OneBot-specific private turn cues and burst coalescing are disabled.",
-                        key,
-                    )
         if conversational_turn:
             current = next(
                 (
@@ -2897,16 +3080,21 @@ class CompanionHooks:
                 for item in listed_intents
             ]
         review_sources = tuple(item[0] for item in review)
+        # Callbacks stored on the event must not own the full turn themselves.
+        event_ref = weakref.ref(event)
         if grant is not None:
             previous_guard = event.get_extra("_platform_send_guard")
 
             async def permitted_send():
+                owner = event_ref()
+                if owner is None:
+                    raise RuntimeError("Send guard outlived its event")
                 if callable(previous_guard):
                     await previous_guard()
                 # A reminder may be cancelled or rescheduled while the
                 # upstream transport waits. Serialize its lease check last.
                 async with self.context.companion._feedback_transaction(
-                    event, prepared, []
+                    owner, prepared, []
                 ):
                     pass
 
@@ -3296,13 +3484,16 @@ class CompanionHooks:
             event.set_extra("_companion_evidence_data", evidence)
 
             def factory():
+                owner = event_ref()
+                if owner is None:
+                    raise RuntimeError("Reply filter outlived its event")
                 post_filter = (
                     existing_filter_factory()
                     if callable(existing_filter_factory)
                     else None
                 )
                 return CompanionReplyFilter(
-                    event, self.context, post_filter=post_filter
+                    owner, self.context, post_filter=post_filter
                 )
 
             event.set_extra(
@@ -3316,18 +3507,17 @@ class CompanionHooks:
             )
 
             def interrupted(reason):
-                if not self.active:
+                owner = event_ref()
+                if not self.active or owner is None:
                     return
-                pending = asyncio.create_task(
-                    self._interrupted(event, prepared, reason)
+                pending = _start_event_task(
+                    self.tasks, self._interrupted(owner, prepared, reason)
                 )
-                tasks = event.get_extra("_companion_interruption_tasks")
+                tasks = owner.get_extra("_companion_interruption_tasks")
                 if tasks is None:
                     tasks = []
-                    event.set_extra("_companion_interruption_tasks", tasks)
+                    owner.set_extra("_companion_interruption_tasks", tasks)
                 tasks.append(pending)
-                self.tasks.add(pending)
-                pending.add_done_callback(self.tasks.discard)
 
             event.set_extra("llm_reply_interrupted_callback", interrupted)
             event.set_extra("_companion_interruption_callback", interrupted)
@@ -3652,6 +3842,18 @@ class CompanionHooks:
                 isinstance(saved_context, (list, tuple))
                 and callable(read_source_fn)
             ):
+                quote_msg_ids = list(
+                    dict.fromkeys(
+                        entry.message_id
+                        for entry in saved_context
+                        if isinstance(entry, TemporalContextEntry)
+                        and entry.source_kind == "quote"
+                        and entry.message_id
+                    )
+                )
+                checked_map: dict[str, Any] = await self._read_sources_concurrently(
+                    read_source_fn, quote_msg_ids, event
+                )
                 verified_context = []
                 for entry in saved_context:
                     if (
@@ -3659,14 +3861,11 @@ class CompanionHooks:
                         and entry.source_kind == "quote"
                         and entry.message_id
                     ):
-                        try:
-                            checked = await read_source_fn(entry.message_id, event=event)
-                            if not (
-                                isinstance(checked, Mapping)
-                                and checked.get("state") == "available"
-                            ):
-                                continue
-                        except Exception:
+                        checked = checked_map.get(entry.message_id)
+                        if not (
+                            isinstance(checked, Mapping)
+                            and checked.get("state") == "available"
+                        ):
                             continue
                     verified_context.append(entry)
                 saved_context = tuple(verified_context) or None
@@ -4088,14 +4287,23 @@ class CompanionHooks:
                 ))
             ):
                 return
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()  # Check before reserving a pending slot.
             self._afterglow_pending[scope] = self._afterglow_pending.get(scope, 0) + 1
-            task = loop.create_task(self._observe_afterglow(
-                scope, persona_id, local_zone, event=event, source_turn_id=turn_id, source_revision=revision,
-                user_text=user_text, reply_text=reply_text, cat_tone=cat_tone, now_ts=now_ts,
-            ))
-            self.tasks.add(task)
-            task.add_done_callback(self.tasks.discard)
+            task = _start_event_task(
+                self.tasks,
+                self._observe_afterglow(
+                    scope,
+                    persona_id,
+                    local_zone,
+                    event=event,
+                    source_turn_id=turn_id,
+                    source_revision=revision,
+                    user_text=user_text,
+                    reply_text=reply_text,
+                    cat_tone=cat_tone,
+                    now_ts=now_ts,
+                ),
+            )
             event.set_extra("_companion_afterglow_task", task)
         except Exception as exc:
             logger.warning(
@@ -4190,11 +4398,10 @@ class CompanionHooks:
             return
         _, persona_id, _ = binding
         try:
-            task = asyncio.get_running_loop().create_task(
-                self._settle_living_synergy(event, persona_id, reply_text, refs)
+            task = _start_event_task(
+                self.tasks,
+                self._settle_living_synergy(event, persona_id, reply_text, refs),
             )
-            self.tasks.add(task)
-            task.add_done_callback(self.tasks.discard)
             event.set_extra("_companion_synergy_settle_task", task)
         except Exception as exc:
             logger.debug("Living synergy settlement scheduling skipped (%s)", type(exc).__name__)
@@ -4677,22 +4884,19 @@ class CompanionHooks:
                     and prepared_now.execution is None
                     and event.get_extra("_companion_consolidation_task") is None
                 ):
-                    task = asyncio.create_task(
-                        self._record_consolidation_turn(event, prepared_now)
+                    task = _start_event_task(
+                        self.tasks, self._record_consolidation_turn(event, prepared_now)
                     )
-                    self.tasks.add(task)
-                    task.add_done_callback(self.tasks.discard)
                     event.set_extra("_companion_consolidation_task", task)
             return
         if has_feedback:
             event.set_extra("companion_feedback_receipt", {"state": "pending"})
-        task = asyncio.create_task(
+        task = _start_event_task(
+            self.tasks,
             self._commit(
                 event, feedback, reply_text=reply_text, has_feedback=has_feedback
-            )
+            ),
         )
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
         event.set_extra("_companion_commit_task", task)
 
     def _notify_consolidation_schedule(self, domain: str | None) -> None:

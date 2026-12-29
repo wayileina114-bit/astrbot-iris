@@ -111,7 +111,10 @@
     "displayName": "会话名称",
     "displayNameUpdated": "会话名称已更新",
     "displayNameUpdateFailed": "更新会话名称失败",
-    "confirmDelete": "确定要删除“{name}”吗？此操作无法撤销。"
+    "confirmDelete": "确定要删除“{name}”吗？此操作无法撤销。",
+    "deleteFailed": "删除会话失败",
+    "sessionNotFound": "会话不存在或已被删除",
+    "refreshFailed": "会话已删除，但列表刷新失败，请稍后重试"
   },
   "modes": {
     "darkMode": "切换到夜间模式",
@@ -154,11 +157,25 @@
   "history": {
     "loadFailed": "历史消息加载失败",
     "loadEarlierFailed": "更早的消息加载失败",
-    "loading": "正在加载更早的消息"
+    "loading": "正在加载更早的消息",
+    "earlierHiddenCount": "还有 {count} 条更早消息",
+    "expandEarlier": "展开更早",
+    "expandAll": "展开全部",
+    "newerHiddenCount": "下面还有 {count} 条较新消息",
+    "expandNewer": "加载更新",
+    "returnLatest": "返回最新",
+    "returnToReadingPosition": "返回原阅读位置",
+    "dismissReturnPosition": "关闭返回提示"
   },
   "reply": {
     "replyTo": "引用",
-    "notFound": "无法定位消息"
+    "notFound": "无法定位消息",
+    "targetTooOld": "引用消息过早，已超出历史加载上限",
+    "jumpTimeout": "定位引用消息超时，请稍后重试"
+  },
+  "companion": {
+    "label": "伴生同频",
+    "toggleTitle": "打开/收起伴生同频侧栏"
   },
   "project": {
     "title": "项目",
@@ -252,5 +269,27 @@
     "exit": "退出",
     "partialFailure": "{total} 个对话中有 {failed} 个删除失败",
     "requestFailed": "删除对话失败，请重试。"
+  },
+  "codeBlock": {
+    "wordWrap": "换行",
+    "wordWrapOn": "开启自动换行",
+    "wordWrapOff": "关闭自动换行",
+    "copied": "已复制"
+  },
+  "lightbox": {
+    "previewLabel": "图片预览",
+    "prev": "上一张",
+    "next": "下一张",
+    "zoomIn": "放大",
+    "zoomOut": "缩小",
+    "resetZoom": "重置缩放",
+    "close": "关闭预览"
+  },
+  "streamStatus": {
+    "thinking": "正在思考...",
+    "generating": "正在生成回复...",
+    "waitingTool": "正在等待工具返回...",
+    "reconnecting": "连接已中断，正在重连...",
+    "failed": "生成中断或连接失败"
   }
 }

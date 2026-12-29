@@ -18,7 +18,20 @@ import {
   Zap,
 } from '@lucide/vue';
 import type { PluginBridge } from '@shared/bridge';
-import { formatApiState } from '@shared/labels';
+import {
+  acknowledgePendingWrite,
+  classifySettingsSaveError,
+  classifySettingsSaveResponse,
+  clearPendingWrite,
+  clearPersistedFieldDraft,
+  clearPersistedSettingsScope,
+  getPersistedSectionDrafts,
+  getSectionPendingWrites,
+  reconcilePendingWrite,
+  setPendingWrite,
+  setPersistedFieldDraft,
+  type SettingsSaveOutcome,
+} from '@shared/settingsOutcome';
 import type { AccentTone, ScreenId, SettingsField, SettingsSnapshot } from '@shared/types';
 import PanelCard from '@shared/components/PanelCard.vue';
 import OdSelect from '@shared/components/OdSelect.vue';
@@ -34,6 +47,7 @@ const props = defineProps<{
   bridge: PluginBridge | null;
   bridgeReady: boolean;
   refreshNonce: number;
+  scopeKey?: string;
 }>();
 
 const emit = defineEmits<{
@@ -117,11 +131,17 @@ const draft = ref<Record<string, any>>({});
 const loading = ref(false);
 const readError = ref(false);
 let disposed = false;
-onBeforeUnmount(() => { disposed = true; });
 const hasLoaded = ref(false);
 const showProgress = useDelayedLoading(() => (loading.value || (!hasLoaded.value && props.bridgeReady)) && !snapshot.value);
 const saving = ref(false);
 const saved = useReceipt();
+const outcomeNotice = ref('');
+const outcomeTone = ref<'warn' | 'err'>('warn');
+const submitLocked = ref(false);
+const canAcknowledgePending = ref(false);
+const lastOutcome = ref<SettingsSaveOutcome | null>(null);
+const effectiveScope = computed(() => props.scopeKey || 'default');
+let hydratingDraft = false;
 
 const section = computed(() => SECTION_MAP[props.screen] || props.screen);
 
@@ -189,26 +209,111 @@ const changedFields = computed(() =>
   (snapshot.value?.fields || []).filter((f) => isDirty(f)),
 );
 
-function syncDraftFromSnapshot(data: SettingsSnapshot) {
-  const map: Record<string, any> = {};
-  for (const f of data.fields || []) {
-    const id = fieldId(f);
-    if (id) map[id] = baselineOf(f);
+function syncPendingStateFromLedger() {
+  const pending = getSectionPendingWrites(effectiveScope.value, section.value);
+  if (!pending.length) {
+    submitLocked.value = false;
+    canAcknowledgePending.value = false;
+    if (lastOutcome.value !== 'save_failed') {
+      outcomeNotice.value = '';
+      lastOutcome.value = null;
+    }
+    return;
   }
-  draft.value = map;
+  const hasLocking = pending.some(
+    (rec) =>
+      rec.outcomeKind !== 'conflict' ||
+      rec.reconcileStatus === 'field_missing' ||
+      rec.reconcileStatus === 'value_diverged',
+  );
+  submitLocked.value = hasLocking;
+  outcomeTone.value = 'warn';
+  outcomeNotice.value = Array.from(new Set(pending.map((rec) => rec.notice).filter(Boolean))).join('；');
+  lastOutcome.value = pending[0].outcomeKind;
+  canAcknowledgePending.value = pending.every((rec) => Boolean(rec.allowAcknowledge));
+}
+
+function syncDraftFromSnapshot(
+  data: SettingsSnapshot,
+  restorePersisted = true,
+) {
+  hydratingDraft = true;
+  try {
+    const map: Record<string, any> = {};
+    for (const f of data.fields || []) {
+      const id = fieldId(f);
+      if (id) map[id] = baselineOf(f);
+    }
+    if (restorePersisted) {
+      const persisted = getPersistedSectionDrafts(effectiveScope.value, section.value);
+      for (const entry of persisted) {
+        if (entry.fieldId in map) {
+          map[entry.fieldId] = entry.value;
+          if (entry.outcome === 'save_failed' && entry.notice && !outcomeNotice.value) {
+            outcomeNotice.value = entry.notice;
+            outcomeTone.value = 'err';
+            lastOutcome.value = 'save_failed';
+          }
+        }
+      }
+    }
+    draft.value = map;
+  } finally {
+    hydratingDraft = false;
+  }
+  syncPendingStateFromLedger();
+}
+
+function persistDirtySectionDrafts(meta?: {
+  outcome?: SettingsSaveOutcome;
+  notice?: string;
+}) {
+  if (!snapshot.value) return;
+  const scope = effectiveScope.value;
+  const sec = section.value;
+  const rev = snapshot.value.revision;
+  for (const f of snapshot.value.fields || []) {
+    const id = fieldId(f);
+    if (!id) continue;
+    if (isDirty(f)) {
+      setPersistedFieldDraft(scope, sec, id, rev, draft.value[id], meta);
+    } else {
+      // Clearing editable draft NEVER clears any active PendingWriteRecord.
+      clearPersistedFieldDraft(scope, sec, id);
+    }
+  }
 }
 
 const refreshed = useReceipt();
 const confirmReload = ref(false);
-watch(draft, () => { confirmReload.value = false; }, { deep: true, flush: 'sync' });
-async function loadSettings(manual = false) {
+function clearConfirmReload() {
+  if (confirmReload.value) confirmReload.value = false;
+}
+watch(
+  draft,
+  () => {
+    clearConfirmReload();
+    if (!hydratingDraft && snapshot.value) {
+      persistDirtySectionDrafts(
+        lastOutcome.value === 'save_failed'
+          ? { outcome: 'save_failed', notice: outcomeNotice.value || undefined }
+          : undefined,
+      );
+    }
+  },
+  { deep: true },
+);
+
+async function loadSettings(manual = false, preserveEditsOnVerify = false) {
   if (!props.bridge || !props.bridgeReady || loading.value || saving.value) return;
-  if (changedFields.value.length && !manual) return;
-  if (manual && changedFields.value.length && !confirmReload.value) {
+  if (changedFields.value.length && !manual && !preserveEditsOnVerify) return;
+  if (manual && !preserveEditsOnVerify && changedFields.value.length && !confirmReload.value) {
     confirmReload.value = true;
     emit('toast', 'warn', '重读会放弃当前修改，请再次点击确认');
     return;
   }
+  const discardingEdits =
+    manual && !preserveEditsOnVerify && Boolean(snapshot.value) && changedFields.value.length > 0;
   confirmReload.value = false;
   const before = { ...draft.value };
   loading.value = true;
@@ -218,10 +323,47 @@ async function loadSettings(manual = false) {
     if (data?.state === 'available' && Array.isArray(data.fields)) {
       readError.value = false;
       snapshot.value = data;
+      // Reconcile EVERY active PendingWriteRecord in this section instead of blindly unlocking!
+      const fieldsById = new Map<string, SettingsField>();
+      for (const f of data.fields) {
+        const id = fieldId(f);
+        if (id) fieldsById.set(id, f);
+      }
+      const activePending = getSectionPendingWrites(effectiveScope.value, section.value);
+      for (const rec of activePending) {
+        const found = fieldsById.get(rec.fieldPath);
+        const reconciled = reconcilePendingWrite(rec, {
+          fieldFound: Boolean(found),
+          currentValue: found ? baselineOf(found) : undefined,
+          currentRevision: data.revision,
+          appliedRevision: data.applied_revision ?? null,
+          reloadState: typeof data.reload_state === 'string' ? data.reload_state : undefined,
+        });
+        if (reconciled.status === 'verified_match' && found && !discardingEdits) {
+          const curDraft = draft.value[rec.fieldPath];
+          if (curDraft === undefined || String(curDraft) === String(baselineOf(found))) {
+            clearPersistedFieldDraft(effectiveScope.value, section.value, rec.fieldPath);
+          }
+        }
+      }
+      if (lastOutcome.value === 'save_failed') {
+        outcomeNotice.value = '';
+        lastOutcome.value = null;
+      }
       if (manual) refreshed.confirm();
-      const edits = Object.entries(draft.value).filter(([key, value]) => before[key] !== value);
-      syncDraftFromSnapshot(data);
-      for (const [key, value] of edits) if (key in draft.value) draft.value[key] = value;
+      if (discardingEdits) {
+        for (const f of data.fields) {
+          const id = fieldId(f);
+          if (id) clearPersistedFieldDraft(effectiveScope.value, section.value, id);
+        }
+        syncDraftFromSnapshot(data, false);
+      } else {
+        const edits = Object.entries(draft.value).filter(([key, value]) => before[key] !== value);
+        syncDraftFromSnapshot(data, true);
+        for (const [key, value] of edits) if (key in draft.value) draft.value[key] = value;
+        persistDirtySectionDrafts();
+      }
+      syncPendingStateFromLedger();
     } else {
       readError.value = true;
       emit('toast', 'warn', '无法读取此分组的配置');
@@ -237,11 +379,35 @@ async function loadSettings(manual = false) {
 }
 
 function resetDraft() {
-  if (snapshot.value) syncDraftFromSnapshot(snapshot.value);
+  if (!snapshot.value) return;
+  // Reset editable input ONLY — NEVER clear PendingWriteRecord, submit lock, or pending warning!
+  for (const f of snapshot.value.fields || []) {
+    const id = fieldId(f);
+    if (id) clearPersistedFieldDraft(effectiveScope.value, section.value, id);
+  }
+  if (lastOutcome.value === 'save_failed') {
+    outcomeNotice.value = '';
+    lastOutcome.value = null;
+  }
+  syncDraftFromSnapshot(snapshot.value, false);
+  syncPendingStateFromLedger();
+}
+
+function acknowledgeSectionPending() {
+  if (!canAcknowledgePending.value || saving.value || loading.value) return;
+  const activePending = getSectionPendingWrites(effectiveScope.value, section.value);
+  for (const rec of activePending) {
+    if (rec.allowAcknowledge) {
+      acknowledgePendingWrite(effectiveScope.value, section.value, rec.fieldPath);
+    }
+  }
+  outcomeNotice.value = '';
+  lastOutcome.value = null;
+  syncPendingStateFromLedger();
 }
 
 async function save() {
-  if (!props.bridge || !snapshot.value || !changedFields.value.length || saving.value || loading.value) return;
+  if (!props.bridge || !snapshot.value || !changedFields.value.length || saving.value || loading.value || submitLocked.value) return;
   const changes: Record<string, any> = {};
   for (const f of changedFields.value) {
     const id = fieldId(f);
@@ -267,7 +433,9 @@ async function save() {
     }
   }
   saved.reset();
+  outcomeNotice.value = '';
   const submitted = { ...draft.value };
+  const scope = effectiveScope.value;
   saving.value = true;
   try {
     const res = await props.bridge.apiPost<SettingsSnapshot>('page/settings', {
@@ -275,23 +443,102 @@ async function save() {
       revision: snapshot.value.revision,
       changes,
     });
-    if (res?.state === 'saved' || res?.state === 'available') {
-      snapshot.value = res;
-      const edits = Object.entries(draft.value).filter(([key, value]) => submitted[key] !== value);
-      syncDraftFromSnapshot(res);
-      for (const [key, value] of edits) if (key in draft.value) draft.value[key] = value;
-      emit('toast', 'ok', res.state === 'saved' ? '已提交的设置已保存并重载' : '配置未变化');
+    if (disposed || scope !== effectiveScope.value) return;
+    const classified = classifySettingsSaveResponse(res);
+    lastOutcome.value = classified.outcome;
+    emit('toast', classified.toastTone, classified.toastText);
+
+    if (classified.outcome === 'saved' || classified.outcome === 'available') {
+      submitLocked.value = false;
+      canAcknowledgePending.value = false;
+      outcomeNotice.value = '';
+      for (const key of Object.keys(changes)) {
+        clearPersistedFieldDraft(scope, section.value, key);
+        clearPendingWrite(scope, section.value, key);
+      }
+      if (Array.isArray(res?.fields)) {
+        snapshot.value = res;
+        const edits = Object.entries(draft.value).filter(([key, value]) => submitted[key] !== value);
+        syncDraftFromSnapshot(res, false);
+        for (const [key, value] of edits) if (key in draft.value) draft.value[key] = value;
+        persistDirtySectionDrafts();
+      } else {
+        void loadSettings(false, true);
+      }
       saved.confirm();
       emit('saved');
+    } else if (classified.outcome === 'save_failed') {
+      outcomeNotice.value = classified.notice;
+      outcomeTone.value = 'err';
+      submitLocked.value = false;
+      canAcknowledgePending.value = false;
+      persistDirtySectionDrafts({
+        outcome: 'save_failed',
+        notice: classified.notice,
+      });
     } else {
-      emit('toast', 'warn', `保存未完成：${formatApiState(res?.state)}`);
+      const outcomeKind =
+        classified.outcome === 'saved_reload_failed'
+          ? 'saved_reload_failed'
+          : classified.outcome === 'conflict'
+            ? 'conflict'
+            : classified.outcome === 'timeout'
+              ? 'timeout'
+              : 'unknown';
+      for (const [key, val] of Object.entries(changes)) {
+        setPendingWrite({
+          scope,
+          section: section.value,
+          fieldPath: key,
+          baselineRevision: snapshot.value.revision,
+          submittedValue: val,
+          outcomeKind,
+          reloadUnconfirmed: outcomeKind === 'saved_reload_failed',
+          notice: classified.notice,
+        });
+      }
+      persistDirtySectionDrafts();
+      syncPendingStateFromLedger();
     }
-  } catch {
-    emit('toast', 'err', '保存回执未返回，请刷新核对');
+  } catch (err) {
+    if (disposed || scope !== effectiveScope.value) return;
+    const classified = classifySettingsSaveError(err);
+    const outcomeKind = classified.outcome === 'timeout' ? 'timeout' : 'unknown';
+    for (const [key, val] of Object.entries(changes)) {
+      setPendingWrite({
+        scope,
+        section: section.value,
+        fieldPath: key,
+        baselineRevision: snapshot.value?.revision,
+        submittedValue: val,
+        outcomeKind,
+        reloadUnconfirmed: false,
+        notice: classified.notice,
+      });
+    }
+    persistDirtySectionDrafts();
+    syncPendingStateFromLedger();
+    emit('toast', classified.toastTone, classified.toastText);
   } finally {
     saving.value = false;
   }
 }
+
+const SCOPE_RESET_EVENTS = ['iris:auth-changed', 'iris:session-reset'];
+function onScopeReset() {
+  clearPersistedSettingsScope(effectiveScope.value);
+  outcomeNotice.value = '';
+  submitLocked.value = false;
+  canAcknowledgePending.value = false;
+  lastOutcome.value = null;
+}
+
+onBeforeUnmount(() => {
+  disposed = true;
+  for (const name of SCOPE_RESET_EVENTS) {
+    document.removeEventListener(name, onScopeReset);
+  }
+});
 
 watch(() => props.initialSubtab, (tab) => {
   activeSubtab.value = tabs.value.find(t => t.id === tab)?.id ?? tabs.value[0]?.id ?? 'settings';
@@ -312,6 +559,9 @@ watch(() => props.bridgeReady, (ready) => {
 });
 
 onMounted(() => {
+  for (const name of SCOPE_RESET_EVENTS) {
+    document.addEventListener(name, onScopeReset);
+  }
   if (props.bridgeReady && activeSubtab.value === 'settings') void loadSettings();
 });
 </script>
@@ -362,7 +612,7 @@ onMounted(() => {
       @toast="(t, m) => emit('toast', t, m)"
     />
 
-    <form v-else class="st-form" @submit.prevent="save">
+    <form v-else class="st-form" @input.capture="clearConfirmReload" @change.capture="clearConfirmReload" @submit.prevent="save">
       <div v-if="showProgress" class="iris-load-bar" role="progressbar" aria-busy="true" aria-label="正在读取设置" />
       <div class="st-toolbar">
         <span class="st-status" role="status" :class="{ 'is-dirty': readError || changedFields.length > 0 }"
@@ -377,8 +627,20 @@ onMounted(() => {
           <button type="button" class="od-btn od-btn--sm" :disabled="!changedFields.length || saving || loading" @click="resetDraft">
             <RotateCcw :size="13" /><span>撤销</span>
           </button>
-          <button type="submit" class="od-btn od-btn--sm od-btn--primary" :disabled="!changedFields.length || saving || loading">
-            <ReceiptCheck v-if="!saving && saved.done.value" class="motion-check" :size="13"/><Save v-else :class="{ 'is-spinning': saving }" :size="13" /><span>{{ saving ? '保存中…' : saved.done.value ? '已保存' : '保存并重载' }}</span>
+          <button type="submit" class="od-btn od-btn--sm od-btn--primary" :disabled="!changedFields.length || saving || loading || submitLocked">
+            <ReceiptCheck v-if="!saving && saved.done.value" class="motion-check" :size="13"/><Save v-else :class="{ 'is-spinning': saving }" :size="13" /><span>{{ saving ? '保存中…' : submitLocked ? '请先刷新核对' : saved.done.value ? '已保存' : '保存并重载' }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="outcomeNotice" class="st-outcome-notice" :class="`is-${outcomeTone}`" role="alert">
+        <span>{{ outcomeNotice }}</span>
+        <div class="st-toolbar-btns">
+          <button type="button" class="od-btn od-btn--sm" :disabled="loading || saving" @click="loadSettings(true, true)">
+            {{ lastOutcome === 'conflict' ? '重新读取最新值' : '刷新核对' }}
+          </button>
+          <button v-if="canAcknowledgePending" type="button" class="od-btn od-btn--sm" :disabled="loading || saving" @click="acknowledgeSectionPending">
+            确认已知晓并解锁
           </button>
         </div>
       </div>
@@ -429,7 +691,7 @@ onMounted(() => {
                 :model-value="String(draft[fieldId(field)] ?? '')"
                 :options="fieldChoices(field).map((opt) => ({ label: opt.label, value: String(opt.value) }))"
                 :title="String(draft[fieldId(field)] ?? '')"
-                @update:model-value="(v) => draft[fieldId(field)] = v"
+                @update:model-value="(v) => { draft[fieldId(field)] = v; clearConfirmReload(); }"
               />
               <textarea
                 v-else-if="field.type === 'textarea'"
@@ -665,5 +927,23 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.st-outcome-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--status-warn) 44%, var(--border-strong));
+  background: color-mix(in srgb, var(--status-warn) 10%, var(--bg-surface));
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.st-outcome-notice.is-err {
+  border-color: color-mix(in srgb, var(--status-err) 46%, var(--border-strong));
+  background: color-mix(in srgb, var(--status-err) 11%, var(--bg-surface));
 }
 </style>

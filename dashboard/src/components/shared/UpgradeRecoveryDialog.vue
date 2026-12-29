@@ -58,6 +58,7 @@ import {
   type ApiEnvelope,
   type VersionData,
 } from '@/api/v1';
+import { getToken } from '@/api/http';
 import { useI18n } from '@/i18n/composables';
 
 type StartTimeData = {
@@ -118,10 +119,19 @@ function getDismissKey() {
 
 function recoveryRequestConfig(validateStatus = false): AxiosRequestConfig {
   const headers: Record<string, string> = {};
-  const token =
-    localStorage.getItem('token') ||
-    sessionStorage.getItem(UPGRADE_RECOVERY_TOKEN_KEY);
-  const locale = localStorage.getItem('astrbot-locale');
+  let fallbackRecoveryToken: string | null = null;
+  let locale: string | null = null;
+  try {
+    fallbackRecoveryToken = sessionStorage.getItem(UPGRADE_RECOVERY_TOKEN_KEY);
+  } catch {
+    fallbackRecoveryToken = null;
+  }
+  try {
+    locale = localStorage.getItem('astrbot-locale');
+  } catch {
+    locale = null;
+  }
+  const token = getToken() || fallbackRecoveryToken;
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -232,8 +242,13 @@ function handleRecoveryEvent(event: Event) {
   void showRecoveryDialog(versionData, !!versionData.blocking);
 }
 
-async function detectUpgradeMismatch() {
+let verifiedClean = false;
+
+async function detectUpgradeMismatch(force = false) {
   if (detecting || visible.value || restarting.value) {
+    return;
+  }
+  if (verifiedClean && !force) {
     return;
   }
   detecting = true;
@@ -243,6 +258,9 @@ async function detectUpgradeMismatch() {
       recoveryRequestConfig(true),
     );
     if (!isMissingApiKeyResponse(v1Response)) {
+      if (v1Response.status >= 200 && v1Response.status < 500 && v1Response.status !== 404) {
+        verifiedClean = true;
+      }
       return;
     }
 
@@ -262,20 +280,26 @@ async function detectUpgradeMismatch() {
   }
 }
 
+function handleOnline() {
+  void detectUpgradeMismatch(true);
+}
+
 onMounted(() => {
   window.addEventListener(UPGRADE_RECOVERY_EVENT, handleRecoveryEvent);
-  void detectUpgradeMismatch();
+  window.addEventListener('online', handleOnline);
+  void detectUpgradeMismatch(true);
 });
 
 watch(
-  () => route.fullPath,
-  () => {
-    void detectUpgradeMismatch();
+  () => route.path,
+  (path) => {
+    void detectUpgradeMismatch(path.startsWith('/auth/'));
   },
 );
 
 onBeforeUnmount(() => {
   window.removeEventListener(UPGRADE_RECOVERY_EVENT, handleRecoveryEvent);
+  window.removeEventListener('online', handleOnline);
   clearRestartTimer();
 });
 </script>

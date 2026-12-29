@@ -13,6 +13,7 @@ import time
 import zoneinfo
 from collections.abc import Coroutine
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,7 +35,6 @@ from astrbot.core.astr_main_agent_resources import (
     TOOL_CALL_PROMPT,
     TOOL_CALL_PROMPT_SKILLS_LIKE_MODE,
 )
-from astrbot.core.computer.booters.local import resolve_windows_shell
 from astrbot.core.conversation_mgr import Conversation
 from astrbot.core.db import BaseDatabase
 from astrbot.core.db.po import Personality
@@ -541,6 +541,28 @@ def _apply_prompt_prefix(req: ProviderRequest, cfg: dict) -> None:
         req.prompt = f"{prefix}{req.prompt}"
 
 
+_WINDOWS_SHELL_CACHE: tuple[str, str] | None = None
+_BUILD_WORKSPACE_CACHE: ContextVar[dict[tuple[int, str], Path] | None] = ContextVar(
+    "_build_workspace_cache", default=None
+)
+
+
+def resolve_windows_shell() -> str:
+    """Lazy-import and cache Windows shell resolution keyed by PATH."""
+    global _WINDOWS_SHELL_CACHE
+    path_env = os.environ.get("PATH", "")
+    cached = _WINDOWS_SHELL_CACHE
+    if cached is not None and cached[0] == path_env:
+        return cached[1]
+    from astrbot.core.computer.booters.local import (
+        resolve_windows_shell as _resolve_windows_shell,
+    )
+
+    shell = _resolve_windows_shell()
+    _WINDOWS_SHELL_CACHE = (path_env, shell)
+    return shell
+
+
 async def _get_workspace_path_for_umo(umo: str, plugin_context: Context) -> Path:
     """Resolve the workspace path for the current request.
 
@@ -551,16 +573,24 @@ async def _get_workspace_path_for_umo(umo: str, plugin_context: Context) -> Path
     Returns:
         Workspace path used as cwd.
     """
+    cache = _BUILD_WORKSPACE_CACHE.get()
+    cache_key = (id(plugin_context), umo)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     fallback_root = (
         Path(get_astrbot_workspaces_path()) / normalize_umo_for_workspace(umo)
     ).resolve(strict=False)
     db = getattr(plugin_context, "_db", None)
     if not isinstance(db, BaseDatabase):
-        return fallback_root
-    try:
-        return await resolve_workspace_root_for_umo(umo, db)
-    except Exception:
-        return fallback_root
+        resolved = fallback_root
+    else:
+        try:
+            resolved = await resolve_workspace_root_for_umo(umo, db)
+        except Exception:
+            resolved = fallback_root
+    if cache is not None:
+        cache[cache_key] = resolved
+    return resolved
 
 
 _EXTRA_PROMPT_CACHE: dict[str, tuple[int, int, str]] = {}
@@ -743,6 +773,31 @@ async def _select_request_persona(
     return selection
 
 
+_SHARED_SKILL_MANAGER_CACHE: tuple[tuple[str, str, str], SkillManager] | None = None
+
+
+def _get_shared_skill_manager() -> SkillManager:
+    """Reuse SkillManager when configured paths are unchanged, avoiding repeated makedirs."""
+    global _SHARED_SKILL_MANAGER_CACHE
+    from astrbot.core.utils.astrbot_path import (
+        get_astrbot_data_path,
+        get_astrbot_plugin_path,
+        get_astrbot_skills_path,
+    )
+
+    key = (
+        str(get_astrbot_skills_path()),
+        str(get_astrbot_plugin_path()),
+        str(get_astrbot_data_path()),
+    )
+    cached = _SHARED_SKILL_MANAGER_CACHE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    manager = SkillManager()
+    _SHARED_SKILL_MANAGER_CACHE = (key, manager)
+    return manager
+
+
 async def _ensure_persona_and_skills(
     req: ProviderRequest,
     cfg: dict,
@@ -789,7 +844,7 @@ async def _ensure_persona_and_skills(
     skills: list[SkillInfo] = []
     skill_manager = None
     try:
-        skill_manager = SkillManager()
+        skill_manager = _get_shared_skill_manager()
         skills = await asyncio.to_thread(
             skill_manager.list_skills, active_only=True, runtime=runtime
         )
@@ -1839,14 +1894,35 @@ async def _wire_nextgen_turn_seams(
                 restraint_mode = str(turn_ctx.mood_state.get("restraint_mode", "normal") or "normal")
         if soul is not None:
             try:
-                list_genes = getattr(getattr(soul, "store", None), "list_aesthetic_genes", None)
-                if callable(list_genes):
-                    genes = await list_genes(persona_id, include_suppressed=False)
-                    aesthetic_tags = [
-                        str(g["tag"])[:32]
-                        for g in (genes or ())[:6]
-                        if isinstance(g, dict) and isinstance(g.get("tag"), str)
-                    ]
+                genes_cache_key = ("aesthetic_genes", persona_id)
+                cached_genes = (
+                    turn_ctx.preferences.get(genes_cache_key)
+                    if turn_ctx is not None
+                    and not turn_ctx.invalidated
+                    and isinstance(getattr(turn_ctx, "preferences", None), dict)
+                    else None
+                )
+                if isinstance(cached_genes, tuple):
+                    aesthetic_tags = list(cached_genes)
+                else:
+                    list_genes = getattr(
+                        getattr(soul, "store", None), "list_aesthetic_genes", None
+                    )
+                    if callable(list_genes):
+                        genes = await list_genes(persona_id, include_suppressed=False)
+                        aesthetic_tags = [
+                            str(g["tag"])[:32]
+                            for g in (genes or ())[:6]
+                            if isinstance(g, dict) and isinstance(g.get("tag"), str)
+                        ]
+                        if (
+                            turn_ctx is not None
+                            and not turn_ctx.invalidated
+                            and isinstance(getattr(turn_ctx, "preferences", None), dict)
+                        ):
+                            turn_ctx.preferences[genes_cache_key] = tuple(
+                                aesthetic_tags
+                            )
             except Exception:  # noqa: BLE001
                 aesthetic_tags = []
         previous_prefix_hash = getattr(req, "_nextgen_prefix_hash", None)
@@ -3935,6 +4011,35 @@ async def build_main_agent(
         The configured agent and request, or None when the request is rejected.
     """
     assembly_started = time.perf_counter()
+    workspace_cache_token = _BUILD_WORKSPACE_CACHE.set({})
+    try:
+        return await _build_main_agent_impl(
+            event=event,
+            plugin_context=plugin_context,
+            config=config,
+            provider=provider,
+            req=req,
+            apply_reset=apply_reset,
+            prepared_images=prepared_images,
+            history_preview=history_preview,
+            assembly_started=assembly_started,
+        )
+    finally:
+        _BUILD_WORKSPACE_CACHE.reset(workspace_cache_token)
+
+
+async def _build_main_agent_impl(
+    *,
+    event: AstrMessageEvent,
+    plugin_context: Context,
+    config: MainAgentBuildConfig,
+    provider: Provider | None,
+    req: ProviderRequest | None,
+    apply_reset: bool,
+    prepared_images: dict[str, dict] | None,
+    history_preview,
+    assembly_started: float,
+) -> MainAgentBuildResult | None:
     with measure_preparation("provider"):
         provider = provider or await _select_provider(event, plugin_context)
     if provider is None:
@@ -4198,6 +4303,25 @@ async def build_main_agent(
 
     req.func_tool = await SessionPluginManager.filter_tools_by_session(
         event, req.func_tool
+    )
+    event.set_extra(
+        "_session_tools_filtered_snapshot",
+        (
+            event.unified_msg_origin,
+            id(req.func_tool),
+            tuple(
+                (
+                    id(tool),
+                    getattr(tool, "name", None),
+                    bool(getattr(tool, "active", True)),
+                    getattr(tool, "handler_module_path", None),
+                )
+                for tool in req.func_tool.tools
+            )
+            if req.func_tool
+            else (),
+            event.get_extra("_session_disabled_plugins"),
+        ),
     )
     # Runtime tools are added after persona selection. Handoffs can only use
     # the builtins that were actually offered on the current main request.

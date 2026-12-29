@@ -103,6 +103,13 @@
       "downloadAndUpdate": "Скачать и обновить"
     }
   },
+  "pluginSlot": {
+    "connected": "Плагин подключён",
+    "openCommandPalette": "Открыть палитру команд ({shortcut})",
+    "searchPlaceholder": "Поиск…",
+    "pluginNavigation": "Навигация плагина",
+    "pluginViewSwitch": "Переключение вкладок плагина"
+  },
   "accountDialog": {
     "title": "Изменить аккаунт",
     "securityWarning": "Безопасность: Пожалуйста, смените пароль для защиты аккаунта",

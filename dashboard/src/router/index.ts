@@ -5,6 +5,11 @@ import AuthRoutes from './AuthRoutes';
 import ChatBoxRoutes from './ChatBoxRoutes';
 import { useAuthStore } from '@/stores/auth';
 import { useRouterLoadingStore } from '@/stores/routerLoading';
+import {
+  CHUNK_RELOAD_PREFIX,
+  clearChunkReloadGuard,
+  handleDynamicChunkLoadError,
+} from '@/utils/chunkReloadGuard';
 
 export const router = createRouter({
   history: createWebHashHistory(import.meta.env.BASE_URL),
@@ -26,6 +31,7 @@ interface AuthStore {
   ): Promise<void | 'totp_required' | 'upgrade_recovery_required'>;
   logout(): void;
   has_token(): boolean;
+  resolvePostAuthLandingRoute(): Promise<string>;
 }
 
 router.beforeEach(async (to, from, next) => {
@@ -40,9 +46,16 @@ router.beforeEach(async (to, from, next) => {
   const authRequired = !publicPages.includes(to.path);
   const auth: AuthStore = useAuthStore();
 
-  // 如果用户已登录且试图访问登录页面，则重定向到首页
+  // 如果用户已登录且试图访问登录页面，按 §2.8 单跳优先级直达目标页
   if (to.path === '/auth/login' && auth.has_token()) {
-    return next('/welcome');
+    const queryRedirect =
+      (typeof to.query.redirect === 'string' ? to.query.redirect.trim() : '') ||
+      (new URLSearchParams(window.location.search).get('redirect') || '').trim();
+    if (queryRedirect) {
+      auth.returnUrl = queryRedirect;
+    }
+    const landing = await auth.resolvePostAuthLandingRoute();
+    return next(landing);
   }
 
   if (to.matched.some((record) => record.meta.requiresAuth)) {
@@ -56,27 +69,10 @@ router.beforeEach(async (to, from, next) => {
   }
 });
 
-const CHUNK_RELOAD_PREFIX = 'astrbot:chunk-reload:';
-const CHUNK_RELOAD_WINDOW_MS = 15_000;
-
-function isDynamicChunkLoadError(error: unknown): boolean {
-  const message =
-    error instanceof Error
-      ? `${error.name} ${error.message}`
-      : String(error || '');
-  return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Unable to preload CSS|ChunkLoadError|Loading chunk \d+ failed/i.test(
-    message,
-  );
-}
-
 router.afterEach((to) => {
   const loadingStore = useRouterLoadingStore();
   loadingStore.finish();
-  try {
-    sessionStorage.removeItem(`${CHUNK_RELOAD_PREFIX}${to.fullPath}`);
-  } catch {
-    // ignore storage errors
-  }
+  clearChunkReloadGuard(`${CHUNK_RELOAD_PREFIX}${to.fullPath}`);
   if (to.path !== '/chat' && !to.path.startsWith('/chat/')) {
     nextTick(() => {
       document.querySelector('.page-content')?.scrollTo({ top: 0 });
@@ -87,23 +83,6 @@ router.afterEach((to) => {
 router.onError((error, to) => {
   const loadingStore = useRouterLoadingStore();
   loadingStore.finish();
-  if (!isDynamicChunkLoadError(error)) {
-    return;
-  }
   const targetPath = to?.fullPath || router.currentRoute.value.fullPath || '/welcome';
-  const guardKey = `${CHUNK_RELOAD_PREFIX}${targetPath}`;
-  try {
-    const lastTs = Number(sessionStorage.getItem(guardKey) || '0');
-    if (Number.isFinite(lastTs) && Date.now() - lastTs < CHUNK_RELOAD_WINDOW_MS) {
-      return;
-    }
-    sessionStorage.setItem(guardKey, String(Date.now()));
-  } catch {
-    // ignore storage errors and still attempt a single reload
-  }
-  const nextHash = `#${targetPath.startsWith('/') ? targetPath : `/${targetPath}`}`;
-  if (window.location.hash !== nextHash) {
-    window.location.hash = nextHash;
-  }
-  window.location.reload();
+  handleDynamicChunkLoadError(error, targetPath);
 });

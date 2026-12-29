@@ -71,6 +71,7 @@ import {
   normalizeMessageParts,
   parseJsonSafe,
   payloadText,
+  readSseStream,
   upsertToolCall,
   type ChatRecord,
   type MessagePart,
@@ -322,43 +323,6 @@ function normalizeRecord(record: any): ChatRecord {
       refs: content.refs,
     },
   };
-}
-
-async function readSseStream(
-  stream: ReadableStream<Uint8Array>,
-  onPayload: (payload: any) => void,
-) {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const emitChunk = (chunk: string) => {
-    const data = chunk
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-    if (!data) return;
-    try {
-      onPayload(JSON.parse(data));
-    } catch (error) {
-      console.error("Failed to parse thread SSE payload:", error, data);
-    }
-  };
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    buffer = buffer.replace(/\r\n/g, "\n");
-    const chunks = buffer.split("\n\n");
-    buffer = chunks.pop() || "";
-    for (const chunk of chunks) emitChunk(chunk);
-  }
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const chunk of buffer.replace(/\r\n/g, "\n").split("\n\n")) {
-      emitChunk(chunk);
-    }
-  }
 }
 
 function processPayload(

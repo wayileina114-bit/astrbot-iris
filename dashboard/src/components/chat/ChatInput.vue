@@ -179,22 +179,11 @@
             :disabled="disabled"
             :placeholder="props.placeholder || tm('input.placeholder')"
             class="chat-textarea"
-            :class="{ 'has-smooth-caret': caretActive }"
             autocomplete="off"
             autocorrect="off"
             autocapitalize="sentences"
             spellcheck="false"
           ></textarea>
-          <span
-            v-show="caretActive"
-            class="smooth-caret"
-            :class="{
-              'is-moving': caretMoving,
-              'is-snapping': caretSnapping,
-            }"
-            :style="caretStyle"
-            aria-hidden="true"
-          />
         </div>
         <div class="input-left-actions">
           <!-- Settings Menu -->
@@ -393,7 +382,6 @@ import ProviderModelMenu from "./ProviderModelMenu.vue";
 import StyledMenu from "@/components/shared/StyledMenu.vue";
 import CommandSuggestion from "./CommandSuggestion.vue";
 import { attachmentPresentation } from "./attachmentPresentation";
-import { useSmoothCaret } from "@/composables/useSmoothCaret";
 import type { Session } from "@/composables/useSessions";
 import type { FailedUploadView, ActiveUploadView } from "@/composables/useMediaHandling";
 import type { SuggestionCommand } from "./CommandSuggestion.vue";
@@ -428,6 +416,7 @@ interface Props {
   disabled: boolean;
   showSettings?: boolean;
   isRecording: boolean;
+  isRecordingRequesting?: boolean;
   isRunning: boolean;
   sessionId?: string | null;
   currentSession?: Session | null;
@@ -450,6 +439,7 @@ const props = withDefaults(defineProps<Props>(), {
   sendShortcut: "shift_enter",
   showProviderSelector: true,
   showSettings: false,
+  isRecordingRequesting: false,
   tokenUsage: null,
 });
 
@@ -466,10 +456,10 @@ const emit = defineEmits<{
   cancelActiveUpload: [index: number];
   startRecording: [];
   stopRecording: [];
+  cancelRecording: [];
   pasteImage: [event: ClipboardEvent];
   fileSelect: [files: FileList | File[]];
   clearReply: [];
-  openLiveMode: [];
 }>();
 
 const { tm } = useModuleI18n("features/chat");
@@ -488,13 +478,6 @@ const isReplyClosing = ref(false);
 const isComposing = ref(false);
 const lastCompositionEndAt = ref<number | null>(null);
 const longPasteThreshold = 10_000;
-
-const { caretActive, caretMoving, caretSnapping, caretStyle, syncCaret } =
-  useSmoothCaret(inputField, {
-    isComposing,
-    disabled: computed(() => Boolean(props.disabled)),
-    textSource: computed(() => props.prompt),
-  });
 
 // 待发送图片的全屏预览状态
 const imagePreview = reactive({ visible: false, url: "" });
@@ -681,8 +664,38 @@ function activePresentation(active: ActiveUploadView) {
 
 // Ctrl+B 长按录音相关
 const ctrlKeyDown = ref(false);
+const hotkeyRecordingActive = ref(false);
 const ctrlKeyTimer = ref<number | null>(null);
 const ctrlKeyLongPressThreshold = 300;
+
+function isRecordHotkeyB(e: KeyboardEvent) {
+  return e.code === "KeyB" || e.key?.toLowerCase() === "b" || e.keyCode === 66;
+}
+
+function releaseHotkeyRecording() {
+  ctrlKeyDown.value = false;
+  if (ctrlKeyTimer.value !== null) {
+    clearTimeout(ctrlKeyTimer.value);
+    ctrlKeyTimer.value = null;
+  }
+  if (hotkeyRecordingActive.value) {
+    hotkeyRecordingActive.value = false;
+    if (props.isRecording) {
+      emit("stopRecording");
+    } else {
+      emit("cancelRecording");
+    }
+  }
+}
+
+watch(
+  [() => props.isRecording, () => props.isRecordingRequesting],
+  ([recording, requesting]) => {
+    if (!recording && !requesting) {
+      hotkeyRecordingActive.value = false;
+    }
+  },
+);
 
 // 处理清除引用 - 触发关闭动画
 function handleClearReply() {
@@ -720,28 +733,85 @@ const tokenUsageColor = computed(() =>
     : "rgba(var(--v-theme-on-surface), 0.72)",
 );
 
-// Auto-resize textarea
-function autoResize() {
+// Auto-resize textarea without forcing per-keystroke write-then-read reflows.
+let autoResizeFrame = 0;
+let lastTextareaLength = 0;
+let lastTextareaNewlines = 0;
+let lastTextareaHeight = 48;
+
+function countNewlines(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+function autoResize(forceMeasure = false) {
   const el = inputField.value;
   if (!el) return;
+  const minHeight = 48;
+  const value = el.value;
+  const nextLength = value.length;
+
+  if (!value) {
+    if (lastTextareaHeight !== minHeight || el.style.height !== `${minHeight}px`) {
+      el.style.height = `${minHeight}px`;
+      lastTextareaHeight = minHeight;
+    }
+    lastTextareaLength = 0;
+    lastTextareaNewlines = 0;
+    return;
+  }
+
   const isMobileViewport =
     typeof window !== "undefined" &&
     window.matchMedia("(max-width: 768px)").matches;
   const viewportHeight =
     typeof window !== "undefined" ? window.innerHeight : 900;
-  const minHeight = 48;
   const maxHeight = isMobileViewport
     ? Math.min(220, Math.round(viewportHeight * 0.42))
     : Math.min(420, Math.round(viewportHeight * 0.48));
-  el.style.height = "auto";
-  el.style.height =
-    Math.min(Math.max(el.scrollHeight, minHeight), maxHeight) + "px";
-  syncCaret(false);
+
+  const nextNewlines = countNewlines(value);
+  const shrank =
+    nextLength < lastTextareaLength || nextNewlines < lastTextareaNewlines;
+  lastTextareaLength = nextLength;
+  lastTextareaNewlines = nextNewlines;
+
+  // Only reset to "auto" when shrinking a multi-line textarea or forced.
+  if ((shrank || forceMeasure) && lastTextareaHeight > minHeight) {
+    el.style.height = "auto";
+    const nextHeight = Math.min(Math.max(el.scrollHeight, minHeight), maxHeight);
+    el.style.height = `${nextHeight}px`;
+    lastTextareaHeight = nextHeight;
+    return;
+  }
+
+  // Growing path: avoid height="auto" write-then-read thrash; only write when overflow occurs.
+  const scrollHeight = el.scrollHeight;
+  const nextHeight = Math.min(Math.max(scrollHeight, minHeight), maxHeight);
+  if (nextHeight !== lastTextareaHeight) {
+    el.style.height = `${nextHeight}px`;
+    lastTextareaHeight = nextHeight;
+  }
+}
+
+function scheduleAutoResize() {
+  if (typeof requestAnimationFrame !== "function") {
+    autoResize();
+    return;
+  }
+  if (autoResizeFrame) return;
+  autoResizeFrame = requestAnimationFrame(() => {
+    autoResizeFrame = 0;
+    autoResize();
+  });
 }
 
 watch(
   () => props.prompt,
-  () => nextTick(autoResize),
+  () => nextTick(scheduleAutoResize),
 );
 
 function handleKeyDown(e: KeyboardEvent) {
@@ -778,13 +848,25 @@ function handleKeyDown(e: KeyboardEvent) {
   const isEnter = e.key === "Enter";
   if (!isEnter) {
     // Ctrl+B 录音
-    if (e.ctrlKey && e.keyCode === 66) {
+    if (
+      !isComposing.value &&
+      e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      isRecordHotkeyB(e)
+    ) {
       e.preventDefault();
-      if (ctrlKeyDown.value) return;
+      if (e.repeat || ctrlKeyDown.value) return;
 
       ctrlKeyDown.value = true;
       ctrlKeyTimer.value = window.setTimeout(() => {
-        if (ctrlKeyDown.value && !props.isRecording) {
+        ctrlKeyTimer.value = null;
+        if (
+          ctrlKeyDown.value &&
+          !props.isRecording &&
+          !props.isRecordingRequesting
+        ) {
+          hotkeyRecordingActive.value = true;
           emit("startRecording");
         }
       }, ctrlKeyLongPressThreshold);
@@ -803,11 +885,6 @@ function handleKeyDown(e: KeyboardEvent) {
 
   if (isSendHotkey) {
     e.preventDefault();
-    if (localPrompt.value.trim() === "/astr_live_dev") {
-      emit("openLiveMode");
-      localPrompt.value = "";
-      return;
-    }
     if (canSend.value) {
       emit("send");
     }
@@ -828,6 +905,7 @@ function handleInput() {
 /** 处理 blur 事件，延迟关闭命令提示以允许点击 */
 function handleBlur() {
   clearCompositionState();
+  releaseHotkeyRecording();
   // 延迟关闭，避免点击候选项时面板已消失
   setTimeout(() => {
     showCommandSuggestion.value = false;
@@ -911,17 +989,11 @@ function clearCompositionState({ keepLastEndAt = false } = {}) {
 }
 
 function handleKeyUp(e: KeyboardEvent) {
-  if (e.keyCode === 66) {
-    ctrlKeyDown.value = false;
-
-    if (ctrlKeyTimer.value) {
-      clearTimeout(ctrlKeyTimer.value);
-      ctrlKeyTimer.value = null;
-    }
-
-    if (props.isRecording) {
-      emit("stopRecording");
-    }
+  if (
+    (isRecordHotkeyB(e) || e.key === "Control") &&
+    (ctrlKeyDown.value || hotkeyRecordingActive.value)
+  ) {
+    releaseHotkeyRecording();
   }
 }
 
@@ -954,8 +1026,11 @@ function handleFileSelect(event: Event) {
 }
 
 function handleRecordClick() {
+  hotkeyRecordingActive.value = false;
   if (props.isRecording) {
     emit("stopRecording");
+  } else if (props.isRecordingRequesting) {
+    emit("cancelRecording");
   } else {
     emit("startRecording");
   }
@@ -989,14 +1064,21 @@ function focusInput() {
 
 onMounted(() => {
   document.addEventListener("keyup", handleKeyUp);
+  window.addEventListener("blur", releaseHotkeyRecording);
   // 预加载指令列表
   fetchCommands();
   nextTick(autoResize);
 });
 
 onBeforeUnmount(() => {
+  if (autoResizeFrame && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(autoResizeFrame);
+    autoResizeFrame = 0;
+  }
   clearCompositionState();
+  releaseHotkeyRecording();
   document.removeEventListener("keyup", handleKeyUp);
+  window.removeEventListener("blur", releaseHotkeyRecording);
 });
 
 defineExpose({
@@ -1213,56 +1295,9 @@ defineExpose({
   font-family: inherit;
   font-size: 14px;
   line-height: 22px;
+  caret-color: var(--obs-indigo, rgb(var(--v-theme-primary)));
   overflow-y: auto;
   overflow-wrap: break-word;
-}
-
-.chat-textarea.has-smooth-caret {
-  caret-color: transparent !important;
-}
-
-.smooth-caret {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 2px;
-  border-radius: 999px;
-  background: var(--obs-indigo, rgb(var(--v-theme-primary)));
-  box-shadow: 0 0 6px color-mix(in srgb, var(--obs-indigo, rgb(var(--v-theme-primary))) 28%, transparent);
-  pointer-events: none;
-  z-index: 2;
-  will-change: transform, opacity;
-  transition:
-    transform 88ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 140ms ease;
-  animation: smooth-caret-breath 1.08s ease-in-out infinite;
-}
-
-.smooth-caret.is-moving {
-  animation: none;
-  opacity: 1;
-}
-
-.smooth-caret.is-snapping {
-  transition: opacity 140ms ease;
-}
-
-@keyframes smooth-caret-breath {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.14;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .chat-textarea.has-smooth-caret {
-    caret-color: auto !important;
-  }
-  .smooth-caret {
-    display: none !important;
-  }
 }
 
 .chat-textarea::placeholder {

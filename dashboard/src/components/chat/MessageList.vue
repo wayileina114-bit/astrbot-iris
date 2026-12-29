@@ -275,14 +275,16 @@
 <script setup lang="ts">
 import botAvatarImg from "@/assets/images/bot-avatar.webp";
 import MessageContentTransition from "@/components/chat/MessageContentTransition.vue";
-import { computed, nextTick, reactive, ref } from "vue";
+import { computed, defineAsyncComponent, nextTick, reactive, ref } from "vue";
 import axios from "axios";
 import {
   CHAT_MARKDOWN_CUSTOM_TAGS,
   registerChatMarkdownComponents,
 } from "@/components/chat/chatMarkdownComponents";
 import { fileApi } from "@/api/v1";
-import IPythonToolBlock from "@/components/chat/message_list_comps/IPythonToolBlock.vue";
+const IPythonToolBlock = defineAsyncComponent(
+  () => import("@/components/chat/message_list_comps/IPythonToolBlock.vue"),
+);
 import MarkdownMessagePart from "@/components/chat/message_list_comps/MarkdownMessagePart.vue";
 import ReasoningBlock from "@/components/chat/message_list_comps/ReasoningBlock.vue";
 import RefsSidebar from "@/components/chat/message_list_comps/RefsSidebar.vue";

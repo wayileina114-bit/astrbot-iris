@@ -60,6 +60,14 @@ export interface DeskMood {
   owner_fatigue_est?: number;
 }
 
+export type DeskDraft = {
+  text: string;
+  link: string;
+  receipt?: string;
+  photo?: File;
+  reply?: { id: string; version: string; experienceKey?: string };
+};
+
 export interface DeskItem {
   id: string;
   kind?: string;
@@ -217,6 +225,7 @@ export interface MriSnapshot {
   cache_hit?: number[];
   token_cache_hit?: number[];
   mood_curve?: number[];
+  mood_history?: Array<number | { warmth?: number; valence?: number }>;
   mood_vector?: Record<string, number>;
   nodes: MriNode[];
   edges: MriEdge[];
@@ -227,6 +236,21 @@ export interface MriSnapshot {
   ambient?: { enabled?: boolean };
   cat_posture?: DeskPosture;
   sky_phase?: { label?: string };
+}
+
+export interface LifePage {
+  day: string;
+  kind: string;
+  cursor?: string;
+  limit: number;
+}
+
+export interface ReadingOrigin {
+  lifePage?: LifePage;
+  tab: 'diaries' | 'life';
+  id: string;
+  day: string;
+  title: string;
 }
 
 export interface DiarySummary {
@@ -265,6 +289,8 @@ export interface SettingsField {
 export interface SettingsSnapshot {
   state: string;
   revision: number | string;
+  applied_revision?: number | string | null;
+  reload_state?: 'ok' | 'reload_failed' | string;
   fields: SettingsField[];
 }
 

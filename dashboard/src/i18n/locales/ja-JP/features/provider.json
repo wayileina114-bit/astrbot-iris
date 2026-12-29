@@ -87,6 +87,9 @@
       "sessionSeparation": "セッション分離設定を更新しました"
     },
     "error": {
+      "update": "更新に失敗しました",
+      "add": "追加に失敗しました",
+      "providerNotEnabled": "このプロバイダーは有効になっていません",
       "sessionSeparation": "セッション分離設定の取得に失敗しました",
       "fetchStatus": "モデルプロバイダーのステータス取得に失敗しました",
       "testError": "{id} のテストに失敗しました: {error}"

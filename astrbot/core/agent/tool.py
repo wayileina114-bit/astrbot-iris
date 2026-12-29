@@ -106,12 +106,20 @@ class ToolSet:
                 # Overwrite if new tool is active, or if existing tool is not active
                 if new_active or not existing_active:
                     self.tools[i] = tool
+                    self._invalidate_schema_cache()
                 return
         self.tools.append(tool)
+        self._invalidate_schema_cache()
 
     def remove_tool(self, name: str) -> None:
         """Remove a tool by its name."""
         self.tools = [tool for tool in self.tools if tool.name != name]
+        self._invalidate_schema_cache()
+
+    def _invalidate_schema_cache(self) -> None:
+        cache = getattr(self, "_openai_schema_cache", None)
+        if cache is not None:
+            cache.clear()
 
     def get_tool(self, name: str) -> FunctionTool | None:
         """Get a tool by its name."""
@@ -202,25 +210,164 @@ class ToolSet:
         """Get the list of function tools."""
         return self.tools
 
-    def openai_schema(self, omit_empty_parameter_field: bool = False) -> list[dict]:
+    @staticmethod
+    def _clone_schema_value(value: Any) -> Any:
+        val_type = type(value)
+        if val_type is dict:
+            return {k: ToolSet._clone_schema_value(v) for k, v in value.items()}
+        if val_type is list:
+            return [ToolSet._clone_schema_value(item) for item in value]
+        if val_type is tuple:
+            return tuple(ToolSet._clone_schema_value(item) for item in value)
+        if val_type in (str, int, float, bool, type(None)):
+            return value
+        return copy.deepcopy(value)
+
+    def _schema_cache_signature(self) -> tuple:
+        return tuple(
+            (
+                id(tool),
+                tool.name,
+                tool.description,
+                id(tool.parameters),
+            )
+            for tool in self.tools
+        )
+
+    @staticmethod
+    def _strip_local_flags_canonical(
+        value: Any, *, _is_name_map: bool = False, _literal: bool = False
+    ) -> Any:
+        if isinstance(value, dict):
+            result: dict[str, Any] = {}
+            for key in sorted(value):
+                # Only schema keywords can be flags. Names and JSON instance
+                # values may contain literally any key, even in nested objects.
+                keyword = not (_is_name_map or _literal)
+                if keyword and key in {"_no_save", "cache_control"}:
+                    continue
+                result[key] = ToolSet._strip_local_flags_canonical(
+                    value[key],
+                    _is_name_map=keyword
+                    and key
+                    in {
+                        "properties",
+                        "patternProperties",
+                        "$defs",
+                        "definitions",
+                        "dependentSchemas",
+                        "dependencies",
+                    },
+                    _literal=_literal
+                    or (
+                        keyword
+                        and key
+                        in {
+                            "default",
+                            "const",
+                            "enum",
+                            "examples",
+                            "example",
+                            "dependentRequired",
+                        }
+                    ),
+                )
+            return result
+        if isinstance(value, (list, tuple)):
+            return [
+                ToolSet._strip_local_flags_canonical(item, _literal=_literal)
+                for item in value
+            ]
+        return value
+
+    @staticmethod
+    def _schema_values_equal(a: Any, b: Any) -> bool:
+        """Type-aware recursive equality so 0/False and 1/True never collide."""
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, dict):
+            if len(a) != len(b):
+                return False
+            if all(type(k) is str for k in a) and all(type(k) is str for k in b):
+                for key, val in a.items():
+                    if key not in b or not ToolSet._schema_values_equal(val, b[key]):
+                        return False
+                return True
+            b_typed = {(type(k), k): v for k, v in b.items()}
+            if len(b_typed) != len(b):
+                return False
+            for key, val in a.items():
+                tkey = (type(key), key)
+                if tkey not in b_typed or not ToolSet._schema_values_equal(
+                    val, b_typed[tkey]
+                ):
+                    return False
+            return True
+        if isinstance(a, (list, tuple)):
+            if len(a) != len(b):
+                return False
+            return all(
+                ToolSet._schema_values_equal(x, y)
+                for x, y in zip(a, b, strict=True)
+            )
+        if isinstance(a, (set, frozenset)):
+            if len(a) != len(b):
+                return False
+            return {(type(x), x) for x in a} == {(type(y), y) for y in b}
+        return a == b
+
+    def openai_schema(
+        self,
+        omit_empty_parameter_field: bool = False,
+        *,
+        strip_local_flags: bool = False,
+    ) -> list[dict]:
         """Convert tools to OpenAI API function calling schema format."""
+        cache = getattr(self, "_openai_schema_cache", None)
+        sig = self._schema_cache_signature()
+        cache_key = (bool(omit_empty_parameter_field), bool(strip_local_flags))
+        if cache is not None:
+            hit = cache.get(cache_key)
+            if (
+                hit is not None
+                and hit[0] == sig
+                and all(
+                    self._schema_values_equal(tool.parameters, saved_params)
+                    for tool, saved_params in zip(self.tools, hit[1], strict=True)
+                )
+            ):
+                return [self._clone_schema_value(item) for item in hit[2]]
+        else:
+            cache = {}
+            self._openai_schema_cache = cache
+
         result = []
         # Stable ordering preserves prompt-cache prefixes for compatible providers.
         for tool in sorted(self.tools, key=lambda tool: tool.name):
-            func_def = {"type": "function", "function": {"name": tool.name}}
+            func_body: dict[str, Any] = {}
             if tool.description:
-                func_def["function"]["description"] = tool.description
+                func_body["description"] = tool.description
+            func_body["name"] = tool.name
 
             if tool.parameters is not None:
                 if (
                     tool.parameters and tool.parameters.get("properties")
                 ) or not omit_empty_parameter_field:
-                    func_def["function"]["parameters"] = canonicalize_tool_schemas(
-                        [{"name": tool.name, "parameters": tool.parameters}]
-                    )[0]["parameters"]
+                    if strip_local_flags:
+                        func_body["parameters"] = self._strip_local_flags_canonical(
+                            tool.parameters
+                        )
+                    else:
+                        func_body["parameters"] = canonicalize_tool_schemas(
+                            [{"name": tool.name, "parameters": tool.parameters}]
+                        )[0]["parameters"]
 
-            result.append(func_def)
-        return result
+            result.append({"function": func_body, "type": "function"})
+        saved_params = tuple(
+            self._clone_schema_value(tool.parameters) for tool in self.tools
+        )
+        cache[cache_key] = (sig, saved_params, tuple(result))
+        return [self._clone_schema_value(item) for item in result]
 
     def anthropic_schema(self) -> list[dict]:
         """Convert tools to Anthropic API format.

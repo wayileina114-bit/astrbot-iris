@@ -1,4 +1,5 @@
 import { statsApi } from '@/api/v1'
+import { getToken } from '@/api/http'
 import { getDesktopRuntimeInfo } from '@/utils/desktopRuntime'
 
 type WaitingForRestartRef = {
@@ -32,7 +33,7 @@ export async function restartAstrBot(
     await getDesktopRuntimeInfo()
 
   if (desktopBridge && hasDesktopRestartCapability && isDesktopRuntime) {
-    const authToken = localStorage.getItem('token')
+    const authToken = getToken()
     const initialStartTime = await fetchCurrentStartTime()
     try {
       const restartPromise = desktopBridge.restartBackend(authToken)

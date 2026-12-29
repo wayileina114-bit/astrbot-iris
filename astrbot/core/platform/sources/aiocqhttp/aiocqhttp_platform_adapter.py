@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import itertools
 import logging
+import math
 import time
 import uuid
 from collections import OrderedDict
@@ -9,6 +10,7 @@ from collections.abc import Awaitable
 from functools import partial
 from typing import Any, cast
 
+import aiocqhttp as _aiocqhttp_mod
 from aiocqhttp import CQHttp, Event
 from aiocqhttp.exceptions import ActionFailed
 
@@ -61,7 +63,11 @@ class AiocqhttpAdapter(Platform):
         self.settings = platform_settings
         self._received_message_ids: OrderedDict[tuple[str, ...], None] = OrderedDict()
         self._friend_ids_cache: dict[str, tuple[float, frozenset[str]]] = {}
+        self._friend_list_inflight: dict[str, asyncio.Task[frozenset[str] | None]] = {}
+        self._friend_cache_epoch: dict[str, int] = {}
         self._account_ready_callback = None
+        self._conn_epoch: int = 0
+        self._account_conn_epochs: dict[str, int] = {}
         self.host = platform_config.get("ws_reverse_host")
         self.port = platform_config.get("ws_reverse_port")
 
@@ -81,59 +87,106 @@ class AiocqhttpAdapter(Platform):
             ),  # 以防旧版本配置不存在
         )
 
+        # Guard CQHttp._wsr_api_clients deletion by websocket identity without
+        # patching venv packages so a late-exiting old connection for the same
+        # X-Self-ID cannot evict a newer active connection.
+        if callable(getattr(self.bot, "_remove_wsr_api_client", None)):
+
+            def _safe_remove_wsr_api_client() -> None:
+                try:
+                    ws_proxy = _aiocqhttp_mod.websocket
+                    self_id = ws_proxy.headers["X-Self-ID"]
+                    current_ws = ws_proxy._get_current_object()
+                except Exception:
+                    return
+                clients = getattr(self.bot, "_wsr_api_clients", None)
+                if isinstance(clients, dict) and clients.get(self_id) is current_ws:
+                    del clients[self_id]
+
+            self.bot._remove_wsr_api_client = _safe_remove_wsr_api_client
+
         @self.bot.on_request()
         async def request(event: Event) -> None:
-            try:
-                abm = await self.convert_message(event)
-                if not abm:
-                    return
-                await self.handle_msg(abm)
-            except Exception as e:
-                logger.exception(f"Handle request message failed: {e}")
-                return
+            await self._dispatch_incoming("request", event)
 
         @self.bot.on_notice()
         async def notice(event: Event) -> None:
-            try:
-                abm = await self.convert_message(event)
-                if abm:
-                    await self.handle_msg(abm)
-            except Exception as e:
-                logger.exception(f"Handle notice message failed: {e}")
-                return
+            await self._dispatch_incoming("notice", event)
 
         @self.bot.on_message("group")
         async def group(event: Event) -> None:
-            try:
-                abm = await self.convert_message(event)
-                if abm:
-                    await self.handle_msg(abm)
-            except Exception as e:
-                logger.exception(f"Handle group message failed: {e}")
-                return
+            await self._dispatch_incoming("group", event)
 
         @self.bot.on_message("private")
         async def private(event: Event) -> None:
-            try:
-                abm = await self.convert_message(event)
-                if abm:
-                    await self.handle_msg(abm)
-            except Exception as e:
-                logger.exception(f"Handle private message failed: {e}")
-                return
+            await self._dispatch_incoming("private", event)
 
         @self.bot.on_websocket_connection
         async def on_websocket_connection(event) -> None:
+            shutdown = getattr(self, "shutdown_event", None)
+            if shutdown is not None and shutdown.is_set():
+                logger.info(
+                    "aiocqhttp 适配器正在关闭，忽略新建立的 WebSocket 连接事件。"
+                )
+                return
+            self._conn_epoch = getattr(self, "_conn_epoch", 0) + 1
+            epoch = self._conn_epoch
+            self_id = str(event.get("self_id", ""))
+            epochs = getattr(self, "_account_conn_epochs", None)
+            if not isinstance(epochs, dict):
+                epochs = {}
+                self._account_conn_epochs = epochs
+            epochs[self_id] = epoch
             logger.info("aiocqhttp(OneBot v11) 适配器已连接。")
-            if self._account_ready_callback is not None:
-                await self._account_ready_callback(self, str(event.get("self_id", "")))
+            callback = self._account_ready_callback
+            if callback is not None:
+                if (
+                    (shutdown is not None and shutdown.is_set())
+                    or epochs.get(self_id) != epoch
+                ):
+                    return
+                await callback(self, self_id)
 
-    def _ensure_transport_available(self, bot: CQHttp) -> None:
+    async def _dispatch_incoming(self, kind: str, event: Event) -> None:
+        try:
+            recv_ns = time.monotonic_ns()
+            convert_start_ns = time.perf_counter_ns()
+            abm = await self.convert_message(event)
+            if not abm:
+                return
+            abm._adapter_recv_ns = recv_ns
+            abm._adapter_convert_ms = (
+                time.perf_counter_ns() - convert_start_ns
+            ) / 1_000_000.0
+            await self.handle_msg(abm)
+        except Exception as e:
+            logger.exception(f"Handle {kind} message failed: {e}")
+
+    def _ensure_transport_available(
+        self, bot: CQHttp, *, self_id: str | None = None
+    ) -> None:
         shutdown = getattr(self, "shutdown_event", None)
         if shutdown is not None and shutdown.is_set():
             raise PlatformSendBlocked("OneBot adapter is shutting down")
         if self.bot is not bot:
             raise PlatformSendBlocked("Current OneBot connection is unavailable")
+        api_clients = getattr(bot, "_wsr_api_clients", None)
+        http_api = getattr(getattr(bot, "_api", None), "_http_api", None)
+        has_http_api = bool(getattr(http_api, "_api_root", None))
+        if isinstance(api_clients, dict) and not has_http_api:
+            if not api_clients:
+                raise PlatformSendBlocked("OneBot reverse WebSocket is disconnected")
+            account_id = str(self_id or "").strip()
+            if account_id:
+                ws = api_clients.get(account_id)
+                if ws is None:
+                    raise PlatformSendBlocked(
+                        "OneBot reverse WebSocket for account is disconnected"
+                    )
+                if getattr(ws, "closed", False) is True:
+                    raise PlatformSendBlocked("OneBot reverse WebSocket is closed")
+            elif all(getattr(ws, "closed", False) is True for ws in api_clients.values()):
+                raise PlatformSendBlocked("OneBot reverse WebSocket is closed")
 
     async def send_by_session(
         self,
@@ -168,7 +221,10 @@ class AiocqhttpAdapter(Platform):
             authority = outgoing_send_authority.get()
             if callable(authority):
                 await authority()
-            self._ensure_transport_available(bot)
+            self._ensure_transport_available(
+                bot,
+                self_id=account if routing_event is not None else None,
+            )
             if routing_event is not None and (
                 not current._execution_active
                 or current.bot is not bot
@@ -211,16 +267,21 @@ class AiocqhttpAdapter(Platform):
         await super().send_by_session(session, message_chain)
 
     _FRIEND_LIST_CACHE_TTL_SECONDS = 300.0
+    _FRIEND_LIST_TIMEOUT_SECONDS = 5.0
 
     async def _is_confirmed_non_friend(
         self, event: Event, self_id: str, user_id: str
     ) -> bool:
         """Return True only when OneBot friend-list confirms ``user_id`` is not a friend.
 
-        Fails open (returns False) if the adapter cannot query ``get_friend_list``
-        or receives an empty/unexpected response, so real friends and minimal
-        test mocks are never falsely dropped.
+        Uses a short timeout and per-``self_id`` singleflight deduplication so
+        bursts of non-friend messages do not stampede ``get_friend_list`` or
+        inherit the 180s default API timeout. Fails open (returns False) on
+        errors or unexpected payloads.
         """
+        shutdown = getattr(self, "shutdown_event", None)
+        if shutdown is not None and shutdown.is_set():
+            return False
         cache_key = str(self_id or "")
         now = time.monotonic()
         friend_cache = getattr(self, "_friend_ids_cache", None)
@@ -234,24 +295,77 @@ class AiocqhttpAdapter(Platform):
         call_action = getattr(bot, "call_action", None)
         if not callable(call_action):
             return False
-        routing_params = {"self_id": event.self_id} if event.get("self_id") else {}
+
+        inflight = getattr(self, "_friend_list_inflight", None)
+        if not isinstance(inflight, dict):
+            inflight = {}
+            self._friend_list_inflight = inflight
+
+        epochs = getattr(self, "_friend_cache_epoch", None)
+        if not isinstance(epochs, dict):
+            epochs = {}
+            self._friend_cache_epoch = epochs
+        call_epoch = epochs.setdefault(cache_key, 0)
+
+        task = inflight.get(cache_key)
+        if task is None or task.done():
+            routing_params = {"self_id": event.self_id} if event.get("self_id") else {}
+            start_epoch = call_epoch
+
+            async def _fetch_friend_ids() -> frozenset[str] | None:
+                try:
+                    raw_friends = await asyncio.wait_for(
+                        call_action("get_friend_list", **routing_params),
+                        timeout=self._FRIEND_LIST_TIMEOUT_SECONDS,
+                    )
+                except Exception:
+                    return None
+                if not isinstance(raw_friends, list) or not raw_friends:
+                    return None
+                parsed_ids = frozenset(
+                    str(entry["user_id"])
+                    for entry in raw_friends
+                    if isinstance(entry, dict) and entry.get("user_id") is not None
+                )
+                if not parsed_ids:
+                    return None
+                if epochs.get(cache_key, 0) != start_epoch:
+                    return None
+                friend_cache[cache_key] = (
+                    time.monotonic() + self._FRIEND_LIST_CACHE_TTL_SECONDS,
+                    parsed_ids,
+                )
+                return parsed_ids
+
+            task = asyncio.create_task(_fetch_friend_ids())
+            inflight[cache_key] = task
+
+            def _cleanup_inflight(done_task: asyncio.Task) -> None:
+                if inflight.get(cache_key) is done_task:
+                    inflight.pop(cache_key, None)
+
+            task.add_done_callback(_cleanup_inflight)
+
         try:
-            raw_friends = await call_action("get_friend_list", **routing_params)
+            friend_ids = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            cancelling = getattr(current, "cancelling", None)
+            if callable(cancelling):
+                if cancelling() > 0:
+                    raise
+                if task.cancelled():
+                    return False
+                raise
+            if task.cancelled():
+                return False
+            raise
         except Exception:
             return False
-        if not isinstance(raw_friends, list) or not raw_friends:
+        if epochs.get(cache_key, 0) != call_epoch:
             return False
-        friend_ids = frozenset(
-            str(entry["user_id"])
-            for entry in raw_friends
-            if isinstance(entry, dict) and entry.get("user_id") is not None
-        )
         if not friend_ids:
             return False
-        friend_cache[cache_key] = (
-            now + self._FRIEND_LIST_CACHE_TTL_SECONDS,
-            friend_ids,
-        )
         return user_id not in friend_ids
 
     async def convert_message(self, event: Event) -> AstrBotMessage | None:
@@ -298,9 +412,19 @@ class AiocqhttpAdapter(Platform):
                 self_id = str(event.get("self_id") or "")
                 user_id = str(event.get("user_id") or "")
                 AiocqhttpMessageEvent._clear_non_friend(self_id, user_id)
+                friend_epochs = getattr(self, "_friend_cache_epoch", None)
+                if not isinstance(friend_epochs, dict):
+                    friend_epochs = {}
+                    self._friend_cache_epoch = friend_epochs
+                friend_epochs[self_id] = friend_epochs.get(self_id, 0) + 1
                 friend_cache = getattr(self, "_friend_ids_cache", None)
                 if isinstance(friend_cache, dict):
                     friend_cache.pop(self_id, None)
+                inflight = getattr(self, "_friend_list_inflight", None)
+                if isinstance(inflight, dict):
+                    old_task = inflight.pop(self_id, None)
+                    if old_task is not None and not old_task.done():
+                        old_task.cancel()
             abm = await self._convert_handle_notice_event(event)
         elif event["post_type"] == "request":
             abm = await self._convert_handle_request_event(event)
@@ -651,6 +775,29 @@ class AiocqhttpAdapter(Platform):
     async def terminate(self) -> None:
         if hasattr(self, "shutdown_event"):
             self.shutdown_event.set()
+        self._conn_epoch = getattr(self, "_conn_epoch", 0) + 1
+        epochs = getattr(self, "_account_conn_epochs", None)
+        if isinstance(epochs, dict):
+            epochs.clear()
+        inflight = getattr(self, "_friend_list_inflight", None)
+        friend_epochs = getattr(self, "_friend_cache_epoch", None)
+        if not isinstance(friend_epochs, dict):
+            friend_epochs = {}
+            self._friend_cache_epoch = friend_epochs
+        keys_to_bump = set(friend_epochs.keys())
+        if isinstance(inflight, dict):
+            keys_to_bump.update(inflight.keys())
+        for key in keys_to_bump:
+            friend_epochs[key] = friend_epochs.get(key, 0) + 1
+        friend_cache = getattr(self, "_friend_ids_cache", None)
+        if isinstance(friend_cache, dict):
+            friend_cache.clear()
+        if isinstance(inflight, dict):
+            tasks = list(inflight.values())
+            inflight.clear()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
         await self._close_reverse_ws_connections()
 
     async def _close_reverse_ws_connections(self) -> None:
@@ -703,14 +850,30 @@ class AiocqhttpAdapter(Platform):
             Created aiocqhttp message event.
         """
         bot = self.bot
-        return AiocqhttpMessageEvent(
+        created_event = AiocqhttpMessageEvent(
             message_str=message.message_str,
             message_obj=message,
             platform_meta=self.meta(),
             session_id=message.session_id,
             bot=bot,
-            transport_guard=partial(self._ensure_transport_available, bot),
+            transport_guard=partial(
+                self._ensure_transport_available,
+                bot,
+                self_id=str(message.self_id or ""),
+            ),
         )
+        recv_ns = getattr(message, "_adapter_recv_ns", None)
+        convert_ms = getattr(message, "_adapter_convert_ms", None)
+        if isinstance(recv_ns, int) and not isinstance(recv_ns, bool) and recv_ns > 0:
+            created_event.set_extra("_adapter_recv_ns", recv_ns)
+        if (
+            isinstance(convert_ms, (int, float))
+            and not isinstance(convert_ms, bool)
+            and math.isfinite(convert_ms)
+            and convert_ms >= 0
+        ):
+            created_event.set_extra("_adapter_convert_ms", float(convert_ms))
+        return created_event
 
     async def handle_msg(self, message: AstrBotMessage) -> None:
         """Admit incoming messages once without filtering distinct user actions.
