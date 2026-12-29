@@ -1,7 +1,7 @@
 import asyncio
 import os
 import threading
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from copy import deepcopy
 from typing import Any, TypeVar, overload
 
@@ -16,6 +16,7 @@ from .astrbot_path import get_astrbot_data_path
 
 _VT = TypeVar("_VT")
 _MISSING = object()
+_CACHE_MAX_ENTRIES = 512
 _AUTH_POLICY_KEYS = frozenset(
     {
         "session_plugin_config",
@@ -63,7 +64,9 @@ class SharedPreferences:
         # connection so they never block on (or deadlock against) the async pool.
         # See https://github.com/AstrBotDevs/AstrBot/pull/9649 for the original
         # deadlock scenario and design rationale.
-        self._cache: dict[tuple[str, str, str], Any] = {}
+        self._cache: OrderedDict[tuple[str, str, str], Any] = OrderedDict()
+        self._dirty_write_counts: dict[tuple[str, str, str], int] = {}
+        self._dirty_clear_scopes: dict[tuple[str, str], int] = {}
         self._cache_lock = threading.RLock()
         self._cache_initialized = False
         self._initializing = False
@@ -86,6 +89,50 @@ class SharedPreferences:
     def _clear_temporary_cache(self) -> None:
         self.temporary_cache.clear()
 
+    def _evict_clean_cache_locked(self) -> None:
+        """Evict least-recently-used entries that have no uncommitted writes."""
+        if len(self._cache) <= _CACHE_MAX_ENTRIES:
+            return
+        for cache_key in list(self._cache):
+            if len(self._cache) <= _CACHE_MAX_ENTRIES:
+                break
+            if self._dirty_write_counts.get(cache_key, 0) > 0:
+                continue
+            if self._dirty_clear_scopes.get((cache_key[0], cache_key[1]), 0) > 0:
+                continue
+            self._cache.pop(cache_key, None)
+
+    def _mark_write_dirty_locked(self, operation: _WriteOperation) -> None:
+        action, scope, scope_id, key, _value, _completion = operation
+        if action in ("put", "remove") and key is not None:
+            cache_key = (scope, scope_id, key)
+            self._dirty_write_counts[cache_key] = (
+                self._dirty_write_counts.get(cache_key, 0) + 1
+            )
+        elif action == "clear":
+            scope_key = (scope, scope_id)
+            self._dirty_clear_scopes[scope_key] = (
+                self._dirty_clear_scopes.get(scope_key, 0) + 1
+            )
+
+    def _clear_write_dirty_locked(self, operation: _WriteOperation) -> None:
+        action, scope, scope_id, key, _value, _completion = operation
+        if action in ("put", "remove") and key is not None:
+            cache_key = (scope, scope_id, key)
+            remaining = self._dirty_write_counts.get(cache_key, 0) - 1
+            if remaining > 0:
+                self._dirty_write_counts[cache_key] = remaining
+            else:
+                self._dirty_write_counts.pop(cache_key, None)
+        elif action == "clear":
+            scope_key = (scope, scope_id)
+            remaining = self._dirty_clear_scopes.get(scope_key, 0) - 1
+            if remaining > 0:
+                self._dirty_clear_scopes[scope_key] = remaining
+            else:
+                self._dirty_clear_scopes.pop(scope_key, None)
+        self._evict_clean_cache_locked()
+
     def _apply_cache_operation(self, operation: _WriteOperation) -> None:
         """Apply one preference mutation to the in-memory cache.
 
@@ -95,7 +142,10 @@ class SharedPreferences:
         action, scope, scope_id, key, value, _ = operation
         with self._cache_lock:
             if action == "put" and key is not None:
-                self._cache[(scope, scope_id, key)] = deepcopy(value)
+                cache_key = (scope, scope_id, key)
+                self._cache[cache_key] = deepcopy(value)
+                self._cache.move_to_end(cache_key)
+                self._evict_clean_cache_locked()
             elif action == "remove" and key is not None:
                 self._cache.pop((scope, scope_id, key), None)
             elif action == "clear":
@@ -170,14 +220,21 @@ class SharedPreferences:
         action, scope, _scope_id, key, _value, _completion = operation
         callbacks: tuple[Any, ...] = ()
         with self._cache_lock:
-            self._apply_cache_operation(operation)
-            if (scope == "umo" and (action == "clear" or key in _AUTH_POLICY_KEYS)) or (
-                scope == "global"
-                and (action == "clear" or key in _GLOBAL_AUTH_POLICY_KEYS)
-            ):
-                self.auth_generation += 1
-                callbacks = tuple(self._auth_change_callbacks)
-            self._schedule_write(operation)
+            self._mark_write_dirty_locked(operation)
+            try:
+                self._apply_cache_operation(operation)
+                if (
+                    scope == "umo" and (action == "clear" or key in _AUTH_POLICY_KEYS)
+                ) or (
+                    scope == "global"
+                    and (action == "clear" or key in _GLOBAL_AUTH_POLICY_KEYS)
+                ):
+                    self.auth_generation += 1
+                    callbacks = tuple(self._auth_change_callbacks)
+                self._schedule_write(operation)
+            except BaseException:
+                self._clear_write_dirty_locked(operation)
+                raise
         for callback in callbacks:
             try:
                 callback()
@@ -228,6 +285,8 @@ class SharedPreferences:
                 if completion is not None and not completion.done():
                     completion.set_result(None)
             finally:
+                with self._cache_lock:
+                    self._clear_write_dirty_locked(operation)
                 queue.task_done()
 
     async def initialize(self) -> None:
@@ -327,8 +386,10 @@ class SharedPreferences:
         if scope_id is None or key is None:
             return default
         with self._cache_lock:
-            value = self._cache.get((scope, scope_id, key), _MISSING)
+            cache_key = (scope, scope_id, key)
+            value = self._cache.get(cache_key, _MISSING)
             if value is not _MISSING:
+                self._cache.move_to_end(cache_key)
                 return deepcopy(value)
         preference = await self.db_helper.get_preference(scope, scope_id, key)
         if preference is None:
@@ -498,8 +559,10 @@ class SharedPreferences:
         resolved_scope = scope or "unknown"
         resolved_scope_id = scope_id or "unknown"
         with self._cache_lock:
-            value = self._cache.get((resolved_scope, resolved_scope_id, key), _MISSING)
+            cache_key = (resolved_scope, resolved_scope_id, key)
+            value = self._cache.get(cache_key, _MISSING)
             if value is not _MISSING:
+                self._cache.move_to_end(cache_key)
                 return default if value is None else deepcopy(value)
         # Overlay miss: fall back to a point query through a dedicated
         # synchronous database connection. This briefly blocks the calling

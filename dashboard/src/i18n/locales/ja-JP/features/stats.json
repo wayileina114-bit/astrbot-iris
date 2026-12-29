@@ -46,7 +46,9 @@
   },
   "messageTrend": {
     "title": "メッセージの推移",
-    "totalMessages": "メッセージ総数"
+    "totalMessages": "メッセージ総数",
+    "totalMessagesCumulative": "メッセージ総数（累計）",
+    "messageUnit": "件"
   },
   "platformRanking": {
     "title": "プラットフォーム別メッセージランキング"
@@ -79,7 +81,8 @@
   },
   "chart": {
     "messages": "メッセージ",
-    "others": "その他"
+    "others": "その他",
+    "defaultAriaLabel": "統計チャート"
   },
   "units": {
     "tokens": "トークン",

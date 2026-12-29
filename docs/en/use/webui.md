@@ -4,25 +4,61 @@ The AstrBot admin panel features plugin management, log viewing, visual configur
 
 ## Navigation and Previous Entry Points
 
-These paths use the current default sidebar with a fixed menu order. Extension items still support collapsing, pinning, and grouping by plugin.
+These paths use the current four-group sidebar: **Chat** (Welcome, Chat, Platforms, Custom Rules), **Study** (Persona, Knowledge Base, and active Companion study views), **Settings** (Providers, Config, plus System Settings in the footer), and **Extensions & Data** (Extensions, Future Tasks, SubAgents, Data & Logs, and other plugin views). The sidebar uses a fixed menu order; extension items still support collapsing, pinning, and grouping by plugin.
 
 | Previous entry point or name | Current entry point |
 | --- | --- |
-| Providers → Add Provider → Agent Runner | Config → Select a profile → AI → `…` beside the AI heading → Change execution mode |
-| Providers → Decision (after Chat Completion) | Providers → Decision (balance-scale icon, between Text to Speech and Embedding) |
-| Data / Dashboard | Data & Logs → Statistics |
-| Conversation Management / Conversations | Data & Logs → Conversations |
-| Logs / Console | Data & Logs → Logs |
-| Trace | Data & Logs → Trace |
-| Config → Normal Config | Config → Select a profile |
+| Providers → Add Provider → Agent Runner | Settings → Config → Select a profile → AI → `…` beside the AI heading → Change execution mode |
+| Providers → Decision (after Chat Completion) | Settings → Providers → Decision (balance-scale icon, between Text to Speech and Embedding) |
+| Data / Dashboard | Extensions & Data → Data & Logs → Statistics |
+| Conversation Management / Conversations | Extensions & Data → Data & Logs → Conversations |
+| Logs / Console | Extensions & Data → Data & Logs → Logs |
+| Trace | Extensions & Data → Data & Logs → Trace |
+| Config → Normal Config | Settings → Config → Select a profile |
 | Config → System Config | System Settings → General, Appearance, Network, or Security, depending on the setting |
-| Commands / Command Management | Extensions → Handlers → Command |
-| Standalone MCP / Skills entries | Extensions → MCP Servers / Skills |
+| Commands / Command Management | Extensions & Data → Extensions → Handlers → Command |
+| Standalone MCP / Skills entries | Extensions & Data → Extensions → MCP Servers / Skills |
 | System Settings → General → Cache → Export diagnostics | System Settings → Maintenance → Diagnostics → Export diagnostics |
 | System Settings → Appearance → Customize Sidebar | Removed; the sidebar uses the default menu layout |
-| Custom Rules / Future Tasks / SubAgents | Custom Rules is under the sidebar `System` group; Future Tasks and SubAgents are under the `Extensions` group |
+| Custom Rules / Future Tasks / SubAgents | Custom Rules is under the sidebar `Chat` group; Future Tasks and SubAgents are under the `Extensions & Data` group |
 
 Old log, trace, conversation, and statistics URLs still redirect to the corresponding tabs. Agent runners are now saved in each profile; they are no longer created as model providers. See [Agent Execution Mode](./agent-runner.md) for the setup steps.
+
+## Iris window study
+
+When Cat Companion is enabled, open the observatory from Welcome. The view outside follows the time of day. The theme controls the interface colors. The core status in the footer reports the last version check. Check the separate model and platform indicators below the greeting.
+
+![Welcome page showing both entry points with sample data](/iris-study/welcome.jpg)
+
+| Previous entry | Current entry |
+| --- | --- |
+| Welcome → Enter observatory | Welcome → Observatory ("Enter room") |
+| Chat WebUI → Start chat | Continue chat resumes the latest conversation when available (Start chat when none exists); Start new chat creates a new one. |
+| Latest journal → Open journal | Read this moment opens the featured life entry. Open journal opens the diary index. |
+| Tools in the diary card header | Codex & Journal → Diary → toolbar above the entry. Hover over an icon in a narrow window to see its name. |
+| Route details below model assignments | Rack Hub → Model Assignments → List. Select Wiring to trace connections. |
+
+![The observatory and its featured life entry with sample data](/iris-study/observatory.jpg)
+
+In Shared Desk, open the composer. Pick, paste or drop a single PNG, JPEG or WebP image up to 2 MB. Select Place on desk to send. If delivery is unconfirmed, retry with the same draft. Capsules collect recent life entries. Transfer a handwritten draft to a note before sending it.
+
+![Pinned note, reply and dream postcard on the shared desk](/iris-study/desk.jpg)
+
+Open Codex & Journal → Diary for a diary index grouped by month. Search by date (such as “Nov”), title or type (such as “Archive” for archived entries). Press Enter to open the first match. Use the left and right arrows while reading to move through the results. Press Esc in the search box to clear it, or select Latest to open the latest entry.
+
+Use Aa to cycle through three text sizes. Select Focus mode to hide the index and press Esc to bring it back. When you return from the desk or map in the same console, the reader resumes the last entry at approximately the same scroll percentage. That position stays in memory and clears on page reload, an entry revision change or loss of access.
+
+![Monthly diary index and reader with sample data](/iris-study/journal.jpg)
+
+[View the dark theme](/iris-study/journal-night.jpg)
+
+Select Open in Memory Map on a diary or life entry to open the memory map. Matching identifiers take priority. A shared date or similar title is a search hint. Use Back to journal or Back to moment to return to the original entry. Select a star or open the inspector to see details.
+
+![Memory map with the inspector closed](/iris-study/map.jpg)
+
+In Model Assignments, select Issues only to review missing, disabled or fallback routes. Select a task to see its settings on the right or at the bottom of a narrow screen. Saving an editable assignment with Save & Reload reloads the plugin.
+
+![Model assignment wiring and status filters with sample data](/iris-study/routes.jpg)
 
 ## Documentation Navigation
 

@@ -3,7 +3,6 @@
 import asyncio
 import json
 import math
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,10 +44,8 @@ SKY_PHASES = (
     (range(17, 19), "dusk", "黄昏"),
     (range(19, 24), "night", "夜晚"),
 )
-VIEWS = (
-    Path(__file__).resolve().parents[1]
-    / "data/plugins/astrbot_plugin_cat_companion/views/companion"
-)
+UI = Path(__file__).resolve().parents[1] / "companion-ui/src"
+VIEWS = UI / "console/views"
 
 
 @pytest.fixture(autouse=True)
@@ -656,28 +653,31 @@ async def test_mri_snapshot_projects_history_posture_dreams_and_genes(page, soul
 
 
 def test_static_desk_controls_and_sky_styles():
-    desk = (VIEWS / "shared-desk.js").read_text(encoding="utf-8")
-    css = (VIEWS / "nextgen.css").read_text(encoding="utf-8")
-    assert '"data-sky"' in desk and re.search(r"\.dataset\.sky\s*=\s*sky\.phase", desk)
+    desk = (VIEWS / "SharedDeskView.vue").read_text(encoding="utf-8")
+    stage = (VIEWS / "ObservatoryStageView.vue").read_text(encoding="utf-8")
+    assert ':data-sky="phase"' in stage and "desk?.sky_phase?.phase" in stage
     for _, phase, _ in SKY_PHASES:
-        assert f'[data-sky="{phase}"]' in css
-    assert re.search(r'apiPost\("page/desk/cat-reply"', desk)
-    assert re.search(r'apiPost\("page/desk/pin-dream",\s*\{\s*dream_id:', desk)
-    assert ".cat-reply-body" in css
+        assert f'[data-sky="{phase}"]' in stage
+    assert "'page/desk/cat-reply'" in desk
+    assert "'page/desk/pin-dream', { dream_id:" in desk
+    assert ".dk-card.mat-letter .dk-card-body" in desk
+    assert "source === 'llm'" in desk
 
 
 def test_static_mri_svg_radar_and_mood_history():
-    mri = (VIEWS / "subconscious-mri.js").read_text(encoding="utf-8")
-    css = (VIEWS / "nextgen.css").read_text(encoding="utf-8")
-    assert 'createElementNS("http://www.w3.org/2000/svg", tag)' in mri
-    assert re.search(r'svgEl\("svg",\s*\{\s*class:\s*"mri-radar"', mri)
-    assert re.search(r"replaceChildren\(radar\(vector\)\)", mri)
-    assert "snapshot?.mood_history" in mri
-    assert re.search(r"moodTrace\.replaceChildren\(samples\.length\s*\?\s*sparkline\(samples,", mri)
-    assert 'createElementNS(ns, "polyline")' in mri
-    assert ".mri-radar" in css
+    mri = (VIEWS / "MriView.vue").read_text(encoding="utf-8")
+    assert '<svg v-if="moodEntries.length >= 3" class="mri-radar"' in mri
+    assert '<polygon :points="moodPolygon"' in mri
+    assert "moodEntries.value.map((m, i) => radarPoint(i, m.value))" in mri
+    assert "data?.mood_history" in mri and "data?.mood_curve" in mri
+    assert '<Sparkline v-if="warmthHistory.length > 1" :values="warmthHistory"' in mri
+    chart = (UI / "shared/components/Sparkline.vue").read_text(encoding="utf-8")
+    assert "<svg" in chart and "<path" in chart
 
 
-@pytest.mark.parametrize("filename", ["shared-desk.js", "subconscious-mri.js", "nextgen.css"])
+@pytest.mark.parametrize(
+    "filename", ["SharedDeskView.vue", "MriView.vue", "ObservatoryStageView.vue"]
+)
 def test_living_assets_never_use_inner_html(filename):
-    assert "innerHTML" not in (VIEWS / filename).read_text(encoding="utf-8")
+    source = (VIEWS / filename).read_text(encoding="utf-8")
+    assert "innerHTML" not in source and "v-html" not in source

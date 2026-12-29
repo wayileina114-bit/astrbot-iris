@@ -1,7 +1,8 @@
-import { reactive, shallowRef, onMounted, watch } from "vue";
+import { reactive, shallowRef, onMounted, onUnmounted, watch } from "vue";
 import { pluginApi } from "@/api/v1";
 import { useI18n } from "@/i18n/composables";
 import { resolvePluginI18n } from "@/utils/pluginI18n";
+import { observeSession } from "@/utils/sessionBoundary";
 import type { menu } from "@/layouts/full/vertical-sidebar/sidebarItem";
 
 const DEFAULT_ICON = "mdi-puzzle";
@@ -114,17 +115,50 @@ function buildPluginGroups(plugins: PluginEntry[], locale: string): menu[] {
 }
 
 let initialFetched = false;
+let pluginFetchEpoch = 0;
+
+export function resetPluginSidebarState() {
+  pluginFetchEpoch += 1;
+  initialFetched = false;
+  pluginSidebarState.plugins = [];
+}
 
 async function initPluginState() {
   if (initialFetched) return;
   initialFetched = true;
+  const epoch = pluginFetchEpoch;
   try {
     const res = await pluginApi.list();
+    if (epoch !== pluginFetchEpoch) return;
     if (res.data?.status === "ok") {
       pluginSidebarState.plugins = res.data.data ?? [];
+    } else {
+      initialFetched = false;
     }
   } catch {
+    if (epoch === pluginFetchEpoch) {
+      initialFetched = false;
+    }
     // 静默失败，后续 getExtensions() 会补充
+  }
+}
+
+export async function refreshPluginSidebarState() {
+  pluginFetchEpoch += 1;
+  initialFetched = true;
+  const epoch = pluginFetchEpoch;
+  try {
+    const res = await pluginApi.list();
+    if (epoch !== pluginFetchEpoch) return;
+    if (res.data?.status === "ok") {
+      pluginSidebarState.plugins = res.data.data ?? [];
+    } else {
+      initialFetched = false;
+    }
+  } catch {
+    if (epoch === pluginFetchEpoch) {
+      initialFetched = false;
+    }
   }
 }
 
@@ -132,6 +166,8 @@ export function usePluginSidebarItems() {
   const { locale } = useI18n();
   const pluginItems = shallowRef<menu | null>(null);
   const pluginGroups = shallowRef<menu[]>([]);
+  let sessionObserver: { check: () => boolean; dispose: () => void } | null =
+    null;
 
   function refreshItems() {
     pluginItems.value = buildPluginItems(
@@ -145,8 +181,22 @@ export function usePluginSidebarItems() {
   }
 
   onMounted(async () => {
+    sessionObserver = observeSession((authenticated) => {
+      resetPluginSidebarState();
+      refreshItems();
+      if (authenticated) {
+        void initPluginState().then(() => {
+          refreshItems();
+        });
+      }
+    });
     await initPluginState();
     refreshItems();
+  });
+
+  onUnmounted(() => {
+    sessionObserver?.dispose();
+    sessionObserver = null;
   });
 
   watch(
@@ -154,6 +204,7 @@ export function usePluginSidebarItems() {
     () => {
       refreshItems();
     },
+    { deep: true },
   );
 
   return { pluginItems, pluginGroups };

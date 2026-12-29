@@ -460,13 +460,19 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, ref, shallowRef, watch } from "vue";
 import { useDisplay } from "vuetify";
 import { providerApi } from "@/api/v1";
-import AstrBotConfig from "@/components/shared/AstrBotConfig.vue";
 import { useProviderModelConfigDialog } from "@/composables/useProviderModelConfigDialog";
-import ProviderChatCompletionPanel from "@/components/provider/ProviderChatCompletionPanel.vue";
-import ProviderPage from "@/views/ProviderPage.vue";
+const AstrBotConfig = defineAsyncComponent(
+  () => import("@/components/shared/AstrBotConfig.vue"),
+);
+const ProviderChatCompletionPanel = defineAsyncComponent(
+  () => import("@/components/provider/ProviderChatCompletionPanel.vue"),
+);
+const ProviderPage = defineAsyncComponent(
+  () => import("@/views/ProviderPage.vue"),
+);
 import { useModuleI18n } from "@/i18n/composables";
 import { useToast } from "@/utils/toast";
 import {

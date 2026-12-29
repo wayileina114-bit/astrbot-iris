@@ -1,8 +1,9 @@
 import { defineStore } from 'pinia';
-import { notifySessionChanged } from '@/utils/sessionBoundary';
+import { advanceAuthSession } from '@/utils/sessionBoundary';
 import { router } from '@/router';
 import {
   authApi,
+  pluginApi,
   providerApi,
   systemConfigApi,
   UPGRADE_RECOVERY_EVENT,
@@ -10,54 +11,156 @@ import {
   type ApiEnvelope,
   type VersionData,
 } from '@/api/v1';
-import { httpClient } from '@/api/http';
+import {
+  clearAuthSessionStorage,
+  getToken,
+  httpClient,
+  isAuthStorageUnavailable,
+  registerUnauthorizedCleanup,
+  setAuthSession,
+} from '@/api/http';
+import {
+  pluginSidebarState,
+  resetPluginSidebarState,
+} from '@/composables/usePluginSidebarItems';
 import { useProviderModelSelection } from '@/composables/useProviderModelSelection';
+
+const DEFAULT_HOME_KEY = 'astrbot:default_home';
+const HOME_REDIRECTED_KEY = 'astrbot:home_redirected';
+
+export function isSafeReturnUrl(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const rawReturnUrl = raw.trim();
+  return (
+    rawReturnUrl.startsWith('/') &&
+    !rawReturnUrl.startsWith('//') &&
+    !rawReturnUrl.startsWith('/\\') &&
+    !rawReturnUrl.startsWith('/auth/login') &&
+    !rawReturnUrl.startsWith('/auth/setup')
+  );
+}
+
+/**
+ * Bare root landing paths ('/' and '/welcome' with no query/hash) are default
+ * entry points rather than explicit deep links, so post-login landing should
+ * continue evaluating default-home and onboarding priority instead of
+ * double-redirecting through WelcomePage.
+ */
+export function isDeepLinkReturnUrl(raw: unknown): raw is string {
+  if (!isSafeReturnUrl(raw)) return false;
+  const trimmed = raw.trim();
+  return trimmed !== '/' && trimmed !== '/welcome';
+}
+
+async function resolveEnabledDefaultHomeRoute(): Promise<string | null> {
+  try {
+    if (localStorage.getItem(DEFAULT_HOME_KEY) !== 'companion') return null;
+  } catch {
+    return null;
+  }
+  const pickCompanion = (list: any[]) => {
+    const entry = list.find(
+      (item) =>
+        item?.name === 'astrbot_plugin_cat_companion' &&
+        item?.activated &&
+        Array.isArray(item?.pages) &&
+        item.pages.length > 0,
+    );
+    if (!entry) return null;
+    const page = entry.pages.includes('companion') ? 'companion' : entry.pages[0];
+    return `/plugin-view/${encodeURIComponent(entry.name)}/${encodeURIComponent(page)}`;
+  };
+  let target = pickCompanion(pluginSidebarState.plugins);
+  if (!target && pluginSidebarState.plugins.length === 0) {
+    try {
+      const res = await pluginApi.list();
+      if (res.data?.status === 'ok' && Array.isArray(res.data.data)) {
+        pluginSidebarState.plugins = res.data.data;
+        target = pickCompanion(res.data.data);
+      }
+    } catch {
+      return null;
+    }
+  }
+  return target;
+}
 
 export const useAuthStore = defineStore("auth", {
   state: () => ({
     // @ts-ignore
     username: '',
-    returnUrl: null,
+    returnUrl: null as string | null,
+    storageUnavailable: isAuthStorageUnavailable(),
   }),
   actions: {
     async finishAuthenticatedSession(data: any): Promise<void> {
       this.username = data.username;
-      localStorage.setItem('user', this.username);
-      localStorage.setItem('token', data.token);
-      notifySessionChanged();
+      resetPluginSidebarState();
+      try {
+        sessionStorage.removeItem(HOME_REDIRECTED_KEY);
+      } catch {
+        // ignore storage limits
+      }
+      const { storageUnavailable } = setAuthSession(
+        String(data.token || ''),
+        String(this.username || ''),
+      );
+      this.storageUnavailable = storageUnavailable;
+      advanceAuthSession(Boolean(data.token), 'login');
       const passwordUpgradeRequired = !!data?.password_upgrade_required;
       const md5PwdHint = !!data?.md5_pwd_hint;
       const passwordWarning =
         !!data?.change_pwd_hint ||
         (md5PwdHint && !passwordUpgradeRequired);
-      if (passwordWarning) {
-        localStorage.setItem('change_pwd_hint', 'true');
-        if (md5PwdHint && !passwordUpgradeRequired) {
-          localStorage.setItem('md5_pwd_hint', 'true');
+      try {
+        if (passwordWarning) {
+          localStorage.setItem('change_pwd_hint', 'true');
+          if (md5PwdHint && !passwordUpgradeRequired) {
+            localStorage.setItem('md5_pwd_hint', 'true');
+          } else {
+            localStorage.removeItem('md5_pwd_hint');
+          }
         } else {
+          localStorage.removeItem('change_pwd_hint');
           localStorage.removeItem('md5_pwd_hint');
         }
-      } else {
-        localStorage.removeItem('change_pwd_hint');
-        localStorage.removeItem('md5_pwd_hint');
-      }
-      if (passwordUpgradeRequired) {
-        localStorage.setItem('password_upgrade_required', 'true');
-      } else {
-        localStorage.removeItem('password_upgrade_required');
+        if (passwordUpgradeRequired) {
+          localStorage.setItem('password_upgrade_required', 'true');
+        } else {
+          localStorage.removeItem('password_upgrade_required');
+        }
+      } catch {
+        // ignore storage limits
       }
 
-      const onboardingCompleted = await this.checkOnboardingCompleted();
-      this.returnUrl = null;
+      // Landing priority (§2.8): auth/setup -> valid safe deep-link returnUrl -> enabled & available default home -> fallback
       if (passwordWarning) {
         router.push('/auth/setup');
         return;
       }
-      if (onboardingCompleted) {
-        router.push('/dashboard/default');
-      } else {
-        router.push('/welcome');
+      const landing = await this.resolvePostAuthLandingRoute();
+      router.push(landing);
+    },
+    async resolvePostAuthLandingRoute(): Promise<string> {
+      const rawReturnUrl = typeof this.returnUrl === 'string' ? this.returnUrl.trim() : '';
+      this.returnUrl = null;
+      if (isDeepLinkReturnUrl(rawReturnUrl)) {
+        const resolved = router.resolve(rawReturnUrl);
+        if (resolved.matched.length > 0) {
+          return rawReturnUrl;
+        }
       }
+      const defaultHome = await resolveEnabledDefaultHomeRoute();
+      if (defaultHome) {
+        try {
+          sessionStorage.setItem(HOME_REDIRECTED_KEY, '1');
+        } catch {
+          // ignore storage limits
+        }
+        return defaultHome;
+      }
+      const onboardingCompleted = await this.checkOnboardingCompleted();
+      return onboardingCompleted ? '/dashboard/default' : '/welcome';
     },
     async login(
       username: string,
@@ -101,7 +204,11 @@ export const useAuthStore = defineStore("auth", {
             dashboardVersion &&
             coreVersion !== dashboardVersion
           ) {
-            sessionStorage.setItem(UPGRADE_RECOVERY_TOKEN_KEY, legacyToken);
+            try {
+              sessionStorage.setItem(UPGRADE_RECOVERY_TOKEN_KEY, legacyToken);
+            } catch {
+              // ignore storage limits
+            }
             window.dispatchEvent(
               new CustomEvent(UPGRADE_RECOVERY_EVENT, {
                 detail: {
@@ -176,28 +283,30 @@ export const useAuthStore = defineStore("auth", {
     },
     logout() {
       this.username = '';
+      this.returnUrl = null;
       useProviderModelSelection().setSelection('');
-      try {
-        localStorage.removeItem('user');
-        localStorage.removeItem('token');
-        localStorage.removeItem('change_pwd_hint');
-        localStorage.removeItem('md5_pwd_hint');
-        localStorage.removeItem('password_upgrade_required');
-        for (let index = localStorage.length - 1; index >= 0; index--) {
-          const key = localStorage.key(index);
-          if (key?.startsWith('chat.sessionProvider.')) {
-            localStorage.removeItem(key);
-          }
-        }
-      } catch {
-        // Storage availability must not prevent logout or the in-memory reset.
-      }
-      notifySessionChanged();
+      resetPluginSidebarState();
+      clearAuthSessionStorage();
+      this.storageUnavailable = isAuthStorageUnavailable();
+      advanceAuthSession(false, 'logout');
       void authApi.logout().catch(() => undefined);
       router.push('/auth/login');
     },
     has_token(): boolean {
-      return !!localStorage.getItem('token');
+      return Boolean(getToken());
     }
   }
+});
+
+registerUnauthorizedCleanup(() => {
+  try {
+    const authStore = useAuthStore();
+    authStore.username = '';
+    authStore.returnUrl = null;
+    authStore.storageUnavailable = isAuthStorageUnavailable();
+  } catch {
+    // Pinia may not be active yet in isolated calls.
+  }
+  useProviderModelSelection().setSelection('');
+  resetPluginSidebarState();
 });

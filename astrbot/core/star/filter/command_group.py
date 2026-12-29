@@ -51,7 +51,8 @@ class CommandGroupFilter(HandlerFilter):
 
         if not parent_cmd_names:
             # 根节点
-            return [self.group_name] + list(self.alias)
+            self._cmpl_cmd_names = [self.group_name] + list(self.alias)
+            return self._cmpl_cmd_names
 
         result = []
         candidates = [self.group_name] + list(self.alias)

@@ -111,7 +111,10 @@
     "displayName": "Session Name",
     "displayNameUpdated": "Session name updated",
     "displayNameUpdateFailed": "Failed to update session name",
-    "confirmDelete": "Are you sure you want to delete \"{name}\"? This action cannot be undone."
+    "confirmDelete": "Are you sure you want to delete \"{name}\"? This action cannot be undone.",
+    "deleteFailed": "Failed to delete conversation",
+    "sessionNotFound": "Conversation was deleted or no longer exists",
+    "refreshFailed": "Conversation deleted, but refreshing the list failed. Please retry."
   },
   "modes": {
     "darkMode": "Switch to Dark Mode",
@@ -154,11 +157,25 @@
   "history": {
     "loadFailed": "Could not load messages",
     "loadEarlierFailed": "Could not load earlier messages",
-    "loading": "Loading earlier messages"
+    "loading": "Loading earlier messages",
+    "earlierHiddenCount": "{count} earlier messages",
+    "expandEarlier": "Show earlier",
+    "expandAll": "Show all",
+    "newerHiddenCount": "{count} newer messages below",
+    "expandNewer": "Load newer",
+    "returnLatest": "Return to latest",
+    "returnToReadingPosition": "Return to reading position",
+    "dismissReturnPosition": "Dismiss return prompt"
   },
   "reply": {
     "replyTo": "Reply to",
-    "notFound": "Message not found"
+    "notFound": "Message not found",
+    "targetTooOld": "Referenced message is too far back in history",
+    "jumpTimeout": "Timed out locating the referenced message. Please retry."
+  },
+  "companion": {
+    "label": "Companion Sync",
+    "toggleTitle": "Toggle Companion Sync sidebar"
   },
   "project": {
     "title": "Projects",
@@ -252,5 +269,27 @@
     "exit": "Exit",
     "partialFailure": "{failed} of {total} conversations failed to delete",
     "requestFailed": "Failed to delete conversations. Please try again."
+  },
+  "codeBlock": {
+    "wordWrap": "Wrap",
+    "wordWrapOn": "Enable word wrap",
+    "wordWrapOff": "Disable word wrap",
+    "copied": "Copied"
+  },
+  "lightbox": {
+    "previewLabel": "Image preview",
+    "prev": "Previous image",
+    "next": "Next image",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "resetZoom": "Reset zoom",
+    "close": "Close preview"
+  },
+  "streamStatus": {
+    "thinking": "Thinking...",
+    "generating": "Generating response...",
+    "waitingTool": "Waiting for tool result...",
+    "reconnecting": "Connection interrupted, reconnecting...",
+    "failed": "Generation interrupted or connection failed"
   }
 }

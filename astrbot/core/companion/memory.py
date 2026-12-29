@@ -38,6 +38,10 @@ from astrbot.core.db.po import (
     SourceRevision,
 )
 from astrbot.core.exceptions import NumericPreparationPermissionChanged
+from astrbot.core.source_manager import (
+    _parse_scope_or_domain_tuple,
+    _session_ro_json_memo,
+)
 from astrbot.core.utils.turn_timing import get_turn_timing
 
 from .authority import (
@@ -926,7 +930,7 @@ def audit_legacy_self_utterance_buckets(
         targets = {}
         for scope, sid, rev, raw in rows:
             try:
-                _, platform, _, kind, target = json.loads(scope)
+                _, platform, _, kind, target = _parse_scope_or_domain_tuple(scope)
                 body = json.loads(raw).get("text")
             except (TypeError, ValueError, AttributeError):
                 continue
@@ -952,8 +956,8 @@ def audit_legacy_self_utterance_buckets(
         if timestamp(src.get("occurred_at")) is None:
             counts["missing_occurred_at"] += 1
         try:
-            scope_parts = json.loads(scope)
-            self_id = str(scope_parts[2]) if isinstance(scope_parts, list) and len(scope_parts) >= 3 else str(src.get("sender_id") or "")
+            scope_parts = _parse_scope_or_domain_tuple(scope)
+            self_id = str(scope_parts[2]) if isinstance(scope_parts, (list, tuple)) and len(scope_parts) >= 3 else str(src.get("sender_id") or "")
         except Exception:
             self_id = str(src.get("sender_id") or "")
         corroborated = conv_index.get((scope, sid, srev), set())
@@ -3837,14 +3841,28 @@ class MemoryService:
             return []
         decoded: list[tuple[CompanionRevision, dict, list]] = []
         floor_revision = 1
+        ro_memo = _session_ro_json_memo(session)
         # Walk newest -> oldest to establish the strict fail-closed privacy floor.
         for row in reversed(rows):
-            try:
-                payload = json.loads(row.payload)
-                refs = json.loads(row.source_refs)
-            except (TypeError, ValueError):
-                floor_revision = max(floor_revision, row.revision + 1)
-                continue
+            memo_key = (
+                "companion_rev",
+                head.domain,
+                head.kind,
+                head.entry_id,
+                row.revision,
+            )
+            cached_pair = ro_memo.get(memo_key) if ro_memo is not None else None
+            if cached_pair is not None:
+                payload, refs = cached_pair
+            else:
+                try:
+                    payload = json.loads(row.payload)
+                    refs = json.loads(row.source_refs)
+                except (TypeError, ValueError):
+                    floor_revision = max(floor_revision, row.revision + 1)
+                    continue
+                if ro_memo is not None:
+                    ro_memo[memo_key] = (payload, refs)
             if not isinstance(payload, dict) or not isinstance(refs, list):
                 floor_revision = max(floor_revision, row.revision + 1)
                 continue

@@ -60,16 +60,23 @@
               </div>
               <div class="card-head-actions">
                 <div class="section-metric">
-                  <span class="metric-label">{{ t('messageTrend.totalMessages') }}（累计）</span>
-                  <span class="metric-value"><span v-count="formatNumber(baseStats?.message_count ?? 0)">{{ formatNumber(baseStats?.message_count ?? 0) }}</span> <small class="metric-unit">条</small></span>
+                  <span class="metric-label">{{ t('messageTrend.totalMessagesCumulative') }}</span>
+                  <span class="metric-value"><span v-count="formatNumber(baseStats?.message_count ?? 0)">{{ formatNumber(baseStats?.message_count ?? 0) }}</span> <small class="metric-unit">{{ t('messageTrend.messageUnit') }}</small></span>
                 </div>
               </div>
             </div>
-            <VueApexCharts
+            <StatsSvgChart
               type="area"
-              height="320"
-              :options="messageChartOptions"
+              :height="320"
               :series="messageChartSeries"
+              :colors="[themePalette.primary]"
+              :is-dark="isDark"
+              :grid-color="chartGridColor"
+              :axis-text-color="chartAxisTextColor"
+              :format-y="formatCompactNumber"
+              :format-value="formatNumber"
+              :aria-label="t('messageTrend.title')"
+              :empty-text="t('empty.platformStats')"
             />
           </section>
 
@@ -115,11 +122,19 @@
                 <div class="section-title">{{ t('modelTrend.title') }}</div>
               </div>
             </div>
-            <VueApexCharts
-              type="bar"
-              height="420"
-              :options="providerChartOptions"
+            <StatsSvgChart
+              type="stacked-bar"
+              :height="420"
               :series="providerTrendSeries"
+              :colors="providerChartColors"
+              :is-dark="isDark"
+              :show-legend="true"
+              :grid-color="chartGridColor"
+              :axis-text-color="chartAxisTextColor"
+              :format-y="formatCompactNumber"
+              :format-value="formatNumber"
+              :aria-label="t('modelTrend.title')"
+              :empty-text="t('empty.modelCalls', { range: rangeLabel })"
             />
           </section>
 
@@ -258,8 +273,7 @@
 </template>
 
 <script setup lang="ts">
-import VueApexCharts from 'vue3-apexcharts'
-import type { ApexOptions } from 'apexcharts'
+import StatsSvgChart, { type SvgChartSeriesItem } from './StatsSvgChart.vue'
 import {
   Check,
   Clock,
@@ -282,10 +296,7 @@ import { getPlatformIcon } from '@/utils/platformUtils'
 import { useDelayedLoading } from '@/utils/livingMotion'
 
 type TokenRange = 1 | 3 | 7
-type ChartSeries = Array<{
-  name: string
-  data: unknown[]
-}>
+type ChartSeries = SvgChartSeriesItem[]
 
 interface RunningStats {
   hours: number
@@ -458,10 +469,14 @@ function formatRunningTime(running?: RunningStats | null): string {
   return parts.join(' ')
 }
 
-function aggregateOverflowSeries(series: ProviderTrendItem[]): ProviderTrendItem[] {
-  if (series.length <= 5) return series
-  const leading = series.slice(0, 4)
-  const overflow = series.slice(4)
+function aggregateOverflowSeries(series: ProviderTrendItem[]): Array<ProviderTrendItem & { id: string }> {
+  const mapped = series.map((item, idx) => ({
+    ...item,
+    id: `provider:${idx}:${item.name}`,
+  }))
+  if (mapped.length <= 5) return mapped
+  const leading = mapped.slice(0, 4)
+  const overflow = mapped.slice(4)
   const mergedPoints = overflow[0].data.map(([timestamp], index) => {
     const total = overflow.reduce((sum, item) => sum + (item.data[index]?.[1] ?? 0), 0)
     return [timestamp, total] as [number, number]
@@ -469,6 +484,7 @@ function aggregateOverflowSeries(series: ProviderTrendItem[]): ProviderTrendItem
   return [
     ...leading,
     {
+      id: '__overflow__',
       name: t('chart.others'),
       data: mergedPoints,
       total_tokens: overflow.reduce((sum, item) => sum + item.total_tokens, 0)
@@ -632,19 +648,20 @@ const overviewCards = computed(() => [
 
 const messageChartSeries = computed<ChartSeries>(() => [
   {
+    id: 'messages-total',
     name: t('chart.messages'),
-    data: (baseStats.value?.message_time_series ?? []).map(([timestamp, value]) => [
-      timestamp * 1000,
-      value
-    ])
-  }
+    data: (baseStats.value?.message_time_series ?? []).map(
+      ([timestamp, value]) => [timestamp * 1000, value] as [number, number],
+    ),
+  },
 ])
 
 const providerTrendSeries = computed<ChartSeries>(() =>
   aggregateOverflowSeries(providerStats.value?.trend.series ?? []).map((item) => ({
+    id: item.id,
     name: item.name,
-    data: item.data
-  }))
+    data: item.data,
+  })),
 )
 
 const rangeProviderRanking = computed(() => providerStats.value?.range_by_provider ?? [])
@@ -699,116 +716,13 @@ const providerChartColors = [
   '#2E7D32'
 ]
 
-const messageChartOptions = computed<ApexOptions>(() => ({
-  chart: {
-    background: 'transparent',
-    toolbar: { show: false },
-    zoom: { enabled: false },
-    animations: {
-      enabled: true,
-      speed: 240,
-      dynamicAnimation: { enabled: true, speed: 200 },
-    },
-    fontFamily: '"SF Pro Display", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
-  },
-  theme: {
-    mode: isDark.value ? 'dark' : 'light'
-  },
-  colors: [themePalette.value.primary],
-  stroke: {
-    curve: 'smooth',
-    width: 2.4
-  },
-  fill: {
-    type: 'solid',
-    opacity: 0.12
-  },
-  grid: {
-    borderColor: hexToRgba(themePalette.value.border, isDark.value ? 0.4 : 0.26),
-    strokeDashArray: 0
-  },
-  dataLabels: { enabled: false },
-  xaxis: {
-    type: 'datetime',
-    labels: {
-      datetimeUTC: false,
-      style: { colors: themePalette.value.mutedText }
-    },
-    axisBorder: { color: hexToRgba(themePalette.value.border, isDark.value ? 0.4 : 0.26) },
-    axisTicks: { color: hexToRgba(themePalette.value.border, isDark.value ? 0.4 : 0.26) }
-  },
-  yaxis: {
-    labels: {
-      formatter: (value) => formatCompactNumber(Number(value)),
-      style: { colors: themePalette.value.mutedText }
-    }
-  },
-  tooltip: {
-    theme: isDark.value ? 'dark' : 'light',
-    x: {
-      format: 'MM/dd HH:mm'
-    }
-  },
-  legend: { show: false }
-}))
+const chartGridColor = computed(() =>
+  hexToRgba(themePalette.value.border, isDark.value ? 0.36 : 0.24),
+)
 
-const providerChartOptions = computed<ApexOptions>(() => ({
-  chart: {
-    background: 'transparent',
-    toolbar: { show: false },
-    zoom: { enabled: false },
-    stacked: true,
-    animations: {
-      enabled: true,
-      speed: 240,
-      dynamicAnimation: { enabled: true, speed: 200 },
-    },
-    fontFamily: '"SF Pro Display", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
-  },
-  theme: {
-    mode: isDark.value ? 'dark' : 'light'
-  },
-  plotOptions: {
-    bar: {
-      horizontal: false,
-      borderRadius: 4,
-      columnWidth: '58%'
-    }
-  },
-  colors: providerChartColors,
-  dataLabels: { enabled: false },
-  grid: {
-    borderColor: hexToRgba(themePalette.value.border, isDark.value ? 0.4 : 0.26)
-  },
-  xaxis: {
-    type: 'datetime',
-    labels: {
-      datetimeUTC: false,
-      style: { colors: themePalette.value.mutedText }
-    },
-    axisBorder: { color: hexToRgba(themePalette.value.border, isDark.value ? 0.4 : 0.26) },
-    axisTicks: { color: hexToRgba(themePalette.value.border, isDark.value ? 0.4 : 0.26) }
-  },
-  yaxis: {
-    labels: {
-      formatter: (value) => formatCompactNumber(Number(value)),
-      style: { colors: themePalette.value.mutedText }
-    }
-  },
-  tooltip: {
-    theme: isDark.value ? 'dark' : 'light',
-    x: {
-      format: 'MM/dd HH:mm'
-    }
-  },
-  legend: {
-    position: 'top',
-    horizontalAlign: 'left',
-    labels: {
-      colors: themePalette.value.mutedText
-    }
-  }
-}))
+const chartAxisTextColor = computed(() =>
+  isDark.value ? '#B2BCD0' : '#4B5563',
+)
 
 watch(selectedRange, () => { void refreshStats(false) }, { flush: 'sync' })
 
@@ -845,8 +759,8 @@ onBeforeUnmount(() => {
   --stats-surface: rgb(var(--v-theme-surface));
   --stats-card: var(--obs-well, #f5f6f7);
   --stats-text: rgb(var(--v-theme-on-surface));
-  --stats-muted: rgba(var(--v-theme-on-surface), 0.68);
-  --stats-subtle: rgba(var(--v-theme-on-surface), 0.56);
+  --stats-muted: #4b5563;
+  --stats-subtle: #4b5563;
   --stats-border: rgba(var(--v-theme-on-surface), 0.1);
   --stats-border-strong: rgba(var(--v-theme-on-surface), 0.14);
   --stats-soft: rgba(var(--v-theme-primary), 0.08);
@@ -857,6 +771,8 @@ onBeforeUnmount(() => {
 
 .stats-page.is-dark {
   --stats-card: rgba(var(--v-theme-on-surface), 0.06);
+  --stats-muted: #b2bcd0;
+  --stats-subtle: #a6b0c6;
   --stats-border: rgba(var(--v-theme-on-surface), 0.14);
   --stats-border-strong: rgba(var(--v-theme-on-surface), 0.18);
   --stats-soft: rgba(var(--v-theme-primary), 0.12);

@@ -221,11 +221,9 @@ def test_provenance_dedup():
 
 @pytest.mark.asyncio
 async def test_decision_log_excludes_payload_and_preserves_errors(monkeypatch):
-    from astrbot.core.provider import decision
-
-    calls = []
-
     from unittest.mock import AsyncMock, MagicMock
+
+    from astrbot.core.provider import decision
 
     async def ask(questions, state):
         if state:
@@ -235,15 +233,17 @@ async def test_decision_log_excludes_payload_and_preserves_errors(monkeypatch):
     adapter = MagicMock(spec=decision.DecisionProvider)
     adapter.ask = AsyncMock(side_effect=ask)
 
-    monkeypatch.setattr(
-        decision.logger, "info", lambda fmt, *args: calls.append(fmt % args)
-    )
+    logger = MagicMock()
+    monkeypatch.setattr(decision, "logger", logger)
     service = decision.DecisionService(None)
     kwargs = {"provider_id": "private route", "provider": adapter}
     questions = {"private topic": "private body"}
     assert await service.ask(questions, **kwargs) is questions
     with pytest.raises(TimeoutError, match="private failure"):
         await service.ask(questions, True, **kwargs)
-    assert len(calls) == 2 and "private" not in str(calls)
+    assert [name for name, _, _ in logger.method_calls] == ["info", "warning"]
+    assert "private" not in str(logger.method_calls)
+    calls = [args[0] % args[1:] for _, args, _ in logger.method_calls]
+    assert "private" not in str(calls)
     assert "outcome=returned" in calls[0] and "questions=1" in calls[0]
     assert "outcome=TimeoutError" in calls[1]

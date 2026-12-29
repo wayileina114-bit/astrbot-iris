@@ -1,5 +1,6 @@
 """Offline Chromium contracts for the shipped console, iframe bridge and view lifetimes."""
 
+import os
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -8,7 +9,22 @@ import pytest_asyncio
 from playwright.async_api import async_playwright, expect
 
 CORE = Path(__file__).resolve().parents[2]
-VIEWS = CORE / "data/plugins/astrbot_plugin_cat_companion/views"
+_STAGE_ENV = os.environ.get("COMPANION_UI_STAGE_DIR", "").strip()
+VIEWS = (
+    (CORE / _STAGE_ENV).resolve()
+    if _STAGE_ENV
+    else CORE / "data/plugins/astrbot_plugin_cat_companion/views"
+)
+
+
+def _resolve_view_file(url_path: str) -> Path | None:
+    rel = unquote(url_path.lstrip("/"))
+    if _STAGE_ENV and rel.startswith("模型分工/"):
+        rel = "routing/" + rel[len("模型分工/") :]
+    candidate = (VIEWS / rel).resolve()
+    if candidate.is_relative_to(VIEWS) and candidate.is_file():
+        return candidate
+    return None
 ORIGIN = "http://companion.local"
 PIXEL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 HOST = """
@@ -92,8 +108,8 @@ async def host():
                         return await route.fulfill(
                             path=CORE / "astrbot/dashboard/plugin_page_bridge.js"
                         )
-                    path = (VIEWS / unquote(url.path.lstrip("/"))).resolve()
-                    if path.is_relative_to(VIEWS) and path.is_file():
+                    path = _resolve_view_file(url.path)
+                    if path is not None:
                         if path.name == "index.html":
                             html = path.read_text(encoding="utf-8")
                             return await route.fulfill(
@@ -300,13 +316,24 @@ async def test_late_settings_response_from_non_current_route_does_not_overwrite(
 async def test_missing_data_is_not_a_measurement(host):
     """#58, #75 A missing field and a zero are not the same value."""
     frame = await open_console(host)
-    await expect(frame.locator(".ps-memory span")).to_have_text("—")
     await expect(frame.locator(".ps-stale-dot")).to_be_visible()
-    await host.evaluate(
-        "replies['page/status'].records={entries:{memory:{available:0}}}"
-    )
+    await frame.locator(".star-face").click()
+    readings = frame.locator(".ps-astrolabe dialog .readings")
+    await expect(readings).to_contain_text("温暖 —")
+    await expect(readings).to_contain_text("活力 —")
+    await expect(readings).to_contain_text("好奇 —")
+    await frame.locator('.ps-astrolabe dialog [aria-label="关闭星盘"]').click()
+    await host.evaluate("""() => Object.assign(replies['page/desk/state'], {
+        presence: { status: 'live' },
+        mood: { warmth: 0, energy: 0, curiosity: 0 },
+    })""")
     await frame.locator(REFRESH).click()
-    await expect(frame.locator(".ps-memory span")).to_have_text("0")
+    await expect(frame.locator(".ps-stale-dot")).to_have_count(0)
+    await frame.locator(".star-face").click()
+    await expect(readings).to_contain_text("温暖 0%")
+    await expect(readings).to_contain_text("活力 0%")
+    await expect(readings).to_contain_text("好奇 0%")
+    await frame.locator('.ps-astrolabe dialog [aria-label="关闭星盘"]').click()
     await go(frame, "life")
     rhythm = frame.locator(".lf-side")
     await expect(rhythm).to_contain_text("待确认")
@@ -319,13 +346,13 @@ async def test_missing_data_is_not_a_measurement(host):
     await expect(rhythm).to_contain_text("今日 0 条")
     await go(frame, "subconscious-mri")
     await expect(frame.locator(".mri-time")).to_contain_text("未提供")
-    await expect(frame.locator(".mri-active")).to_have_text("—")
+    await expect(frame.locator(".mri-active")).to_have_text("活跃 —")
     await go(frame, "shared-desk")
     await expect(frame.locator(".dk-inbox")).to_contain_text("待同步")
     await host.evaluate("replies['page/mri/snapshot'].stats={active_nodes:0}")
     await go(frame, "subconscious-mri")
     await frame.locator(REFRESH).click()
-    await expect(frame.locator(".mri-active")).to_have_text("0")
+    await expect(frame.locator(".mri-active")).to_have_text("活跃 0")
 
 
 @pytest.mark.asyncio
@@ -668,7 +695,7 @@ async def test_200_cards_30_returns_no_hidden_work(host):
         await host.evaluate("calls.filter(q=>q.endpoint==='page/desk/media').length")
         == 4
     )
-    await expect(frame.locator(".dk-inbox")).to_contain_text("9 条")
+    await expect(frame.locator(".dk-inbox")).to_contain_text("等她看 · 9")
     assert (
         await host.evaluate("calls.filter(q=>q.endpoint==='page/mri/snapshot').length")
         >= 30
@@ -838,8 +865,8 @@ async def test_mri_canvas_and_raf_stop_when_hidden_under_no_preference_motion():
                         return await route.fulfill(
                             path=CORE / "astrbot/dashboard/plugin_page_bridge.js"
                         )
-                    path = (VIEWS / unquote(url.path.lstrip("/"))).resolve()
-                    if path.is_relative_to(VIEWS) and path.is_file():
+                    path = _resolve_view_file(url.path)
+                    if path is not None:
                         if path.name == "index.html":
                             html = path.read_text(encoding="utf-8")
                             return await route.fulfill(

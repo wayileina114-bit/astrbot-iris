@@ -1,5 +1,6 @@
 """HTTP contracts for Desk polaroids, atmosphere, and private envelopes."""
 
+import os
 import re
 import socket
 import subprocess
@@ -198,10 +199,24 @@ async def test_capsule_routes_guard_and_expose_reflection_only_on_explicit_open(
 
 
 def test_shared_desk_has_valid_javascript_and_zero_html_sinks():
-    script = (
-        Path(__file__).resolve().parents[1]
-        / "data/plugins/astrbot_plugin_cat_companion/views/companion/shared-desk.js"
+    core = Path(__file__).resolve().parents[1]
+    stage_env = os.environ.get("COMPANION_UI_STAGE_DIR", "").strip()
+    assets = (
+        (core / stage_env / "companion/assets").resolve()
+        if stage_env
+        else core / "data/plugins/astrbot_plugin_cat_companion/views/companion/assets"
     )
-    result = subprocess.run(["node", "--check", str(script)], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
-    assert re.findall(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", script.read_text(encoding="utf-8")) == []
+    chunks = list(assets.glob("SharedDeskView-*.js"))
+    assert chunks
+    for script in chunks:
+        assert not re.search(
+            r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|setHTMLUnsafe|parseHTMLUnsafe",
+            script.read_text(encoding="utf-8"),
+        )
+        result = subprocess.run(
+            ["node", "--check", str(script)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr

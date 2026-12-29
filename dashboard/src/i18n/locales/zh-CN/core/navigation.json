@@ -47,6 +47,10 @@
   "github": "GitHub",
   "drag": "拖拽",
   "groups": {
+    "chat": "对话",
+    "study": "书房",
+    "settings": "设置",
+    "extensionsData": "扩展与数据",
     "more": "更多功能",
     "system": "系统",
     "extension": "扩展功能"

@@ -38,7 +38,47 @@
     "computerAccessUpdateFailed": "更新 Agent 电脑访问权限失败",
     "computerAccessAllowed": "已允许 Agent 访问和使用电脑",
     "computerAccessDenied": "已禁止 Agent 访问和使用电脑",
-    "step3HelpItem3": "如需更多细化权限与能力配置，可前往 配置文件 -> AI -> 能力 -> 使用电脑能力 继续设置。"
+    "step3HelpItem3": "如需更多细化权限与能力配置，可前往 配置文件 -> AI -> 能力 -> 使用电脑能力 继续设置。",
+    "checkingStatus": "正在检查环境状态…",
+    "readyBadge": "环境就绪",
+    "expandGuide": "展开引导",
+    "collapseGuide": "收起引导"
+  },
+  "status": {
+    "overviewLabel": "系统就绪概览",
+    "providerReady": "模型已配置",
+    "providerPending": "模型待配置",
+    "platformReady": "平台已配置",
+    "platformPending": "平台待接入",
+    "pluginsCount": "插件 {count}"
+  },
+  "homeToggle": {
+    "label": "默认进入观星台",
+    "enabledToast": "已设为默认进入观星台",
+    "disabledToast": "已恢复默认进入欢迎页"
+  },
+  "portals": {
+    "ariaLabel": "主入口",
+    "observatory": {
+      "title": "观星台",
+      "desc": "书桌 · 手札 · 星图",
+      "cta": "走进房间"
+    },
+    "chat": {
+      "continueTitle": "继续对话",
+      "startTitle": "开始对话",
+      "continueDesc": "接着上次的话题聊下去",
+      "startDesc": "选择模型，试试新的人设",
+      "newChatCta": "开启新对话"
+    }
+  },
+  "utilities": {
+    "ariaLabel": "快捷工具",
+    "providers": "模型提供商",
+    "platforms": "消息平台",
+    "extensions": "扩展插件",
+    "config": "配置文件",
+    "settings": "系统设置"
   },
   "resources": {
     "title": "相关资源",

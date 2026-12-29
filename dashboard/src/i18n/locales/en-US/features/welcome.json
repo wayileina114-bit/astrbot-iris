@@ -38,7 +38,47 @@
     "computerAccessUpdateFailed": "Failed to update Agent computer access",
     "computerAccessAllowed": "Agent is now allowed to access and use the computer",
     "computerAccessDenied": "Agent is no longer allowed to access and use the computer",
-    "step3HelpItem3": "For more detailed control, configure the Computer Access options under Config -> AI -> Capabilities -> Agent Computer Use."
+    "step3HelpItem3": "For more detailed control, configure the Computer Access options under Config -> AI -> Capabilities -> Agent Computer Use.",
+    "checkingStatus": "Checking environment status…",
+    "readyBadge": "Ready",
+    "expandGuide": "Expand guide",
+    "collapseGuide": "Collapse guide"
+  },
+  "status": {
+    "overviewLabel": "System readiness overview",
+    "providerReady": "Model configured",
+    "providerPending": "Model pending",
+    "platformReady": "Platform configured",
+    "platformPending": "Platform pending",
+    "pluginsCount": "Plugins {count}"
+  },
+  "homeToggle": {
+    "label": "Default to Observatory",
+    "enabledToast": "Default home set to Observatory",
+    "disabledToast": "Default home restored to Welcome"
+  },
+  "portals": {
+    "ariaLabel": "Main portals",
+    "observatory": {
+      "title": "Observatory",
+      "desc": "Desk · Journal · Star Map",
+      "cta": "Enter room"
+    },
+    "chat": {
+      "continueTitle": "Continue Chat",
+      "startTitle": "Start Chat",
+      "continueDesc": "Pick up where you left off",
+      "startDesc": "Choose a model and try a persona",
+      "newChatCta": "New chat"
+    }
+  },
+  "utilities": {
+    "ariaLabel": "Quick tools",
+    "providers": "Providers",
+    "platforms": "Platforms",
+    "extensions": "Plugins",
+    "config": "Config",
+    "settings": "Settings"
   },
   "resources": {
     "title": "Resources",

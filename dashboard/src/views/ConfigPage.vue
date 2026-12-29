@@ -334,12 +334,16 @@
 
 
 <script>
+import { defineAsyncComponent } from 'vue';
 import { configProfileApi, systemConfigApi } from '@/api/v1';
 import AstrBotCoreConfigWrapper from '@/components/config/AstrBotCoreConfigWrapper.vue';
 import ConfigDiffBar from '@/components/config/ConfigDiffBar.vue';
 import ConfigProfileMenu from '@/components/config/ConfigProfileMenu.vue';
-import StandaloneChat from '@/components/chat/StandaloneChat.vue';
 import { LazyMonacoEditor as VueMonacoEditor } from '@/components/shared/LazyMonacoEditor';
+
+const StandaloneChat = defineAsyncComponent(
+  () => import('@/components/chat/StandaloneChat.vue'),
+);
 import { useI18n, useModuleI18n } from '@/i18n/composables';
 import { useCustomizerStore } from '@/stores/customizer';
 import {
@@ -1721,7 +1725,7 @@ export default {
 
 .test-chat-card {
   width: clamp(320px, 50vw, 720px);
-  height: calc(100vh - 32px);
+  height: calc(100dvh - 32px);
   display: flex;
   flex-direction: column;
   margin: 16px;
@@ -1744,8 +1748,8 @@ export default {
 /* JSON 代码编辑器弹窗（Obsidian / Titanium 统一风格） */
 .config-editor-dialog-content {
   margin: 20px;
-  height: calc(100vh - 40px) !important;
-  max-height: calc(100vh - 40px) !important;
+  height: calc(100dvh - 40px) !important;
+  max-height: calc(100dvh - 40px) !important;
 }
 
 .config-editor-shell {

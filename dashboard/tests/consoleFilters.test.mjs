@@ -124,11 +124,12 @@ test("console instances render only into their own log containers", () => {
 });
 
 for (const pendingMethod of ["fetchLogHistory", "fetchPluginDisplayNames"]) {
-  test(`unmounting during ${pendingMethod} does not open a log stream`, async () => {
+  test(`unmounting during ${pendingMethod} closes the log stream and does not leak connections`, async () => {
     let finishRequest;
     let requestStarted;
     const pendingRequest = new Promise((resolve) => { requestStarted = resolve; });
     let connections = 0;
+    let closedConnections = 0;
     let listeners = 0;
     const { component, state } = setup({
       addEventListener() { listeners++; },
@@ -141,13 +142,18 @@ for (const pendingMethod of ["fetchLogHistory", "fetchPluginDisplayNames"]) {
       finishRequest = resolve;
       requestStarted();
     });
-    state.connectSSE = () => { connections++; };
+    state.connectSSE = () => {
+      connections++;
+      state.eventSource = { close() { closedConnections++; } };
+    };
     const mounting = component.mounted.call(state);
     await pendingRequest;
     component.beforeUnmount.call(state);
     finishRequest();
     await mounting;
-    assert.equal(connections, 0);
+    assert.equal(connections, 1);
+    assert.equal(closedConnections, 1);
+    assert.equal(state.eventSource, null);
     assert.equal(listeners, 0);
   });
 }
@@ -198,21 +204,23 @@ test("closing the drawer cancels stale history, events and retries but retains f
   await state.syncStream();
   pending.shift()({ data: { data: { logs: ["old"] } } });
   await pendingOpen;
-  assert.equal(sources.length, 0);
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].closed, true);
+  assert.equal(state.eventSource, null);
   state.active = true;
   const reopen = state.syncStream();
   pending.shift()({ data: { data: { logs: ["fresh"] } } });
   await reopen;
-  sources[0].onerror({});
+  sources[1].onerror({});
   state.active = false;
   await state.syncStream();
   await timers.pop()();
-  sources[0].onmessage({data: "{}", lastEventId: "obsolete"});
+  sources[1].onmessage({data: "{}", lastEventId: "obsolete"});
   assert.deepEqual(rendered, ["fresh"]);
-  assert.equal(sources[0].closed, true);
+  assert.equal(sources[1].closed, true);
   assert.equal(state.lastEventId, null);
   assert.equal(state.searchInput, "filter");
-  assert.equal(sources.length, 1);
+  assert.equal(sources.length, 2);
   document.hidden = true;
   state.active = true;
   await state.syncStream();

@@ -60,6 +60,7 @@ class EventBus:
                 completion = event.get_extra("_host_execution_completion")
                 if isinstance(completion, asyncio.Future) and not completion.done():
                     completion.set_result({"state": "cancelled"})
+                del completion, event
                 continue
             conf_info = self.astrbot_config_mgr.get_conf_info(event.unified_msg_origin)
             conf_id = conf_info["id"]
@@ -74,11 +75,15 @@ class EventBus:
                 completion = event.get_extra("_host_execution_completion")
                 if isinstance(completion, asyncio.Future) and not completion.done():
                     completion.set_result({"state": "unavailable"})
+                del completion, event
                 continue
             self._apply_session_isolation(event, scheduler.ctx.astrbot_config)
             task = asyncio.create_task(scheduler.execute(event))
             self._pending_tasks[task] = event
             task.add_done_callback(self._on_task_done)
+            # The pending map owns active turns. Do not pin the last request or
+            # a failed task's traceback while waiting for a new queue item.
+            del task, event
 
     async def stop_platform(self, platform_id: str) -> None:
         """Block queued messages and drain an adapter's active executions.

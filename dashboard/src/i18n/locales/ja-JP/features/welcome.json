@@ -38,7 +38,47 @@
     "computerAccessUpdateFailed": "エージェントのコンピューターアクセス権限を更新できませんでした",
     "computerAccessAllowed": "エージェントにコンピューターへのアクセスと使用を許可しました",
     "computerAccessDenied": "エージェントによるコンピューターへのアクセスと使用を許可しませんでした",
-    "step3HelpItem3": "権限と機能をさらに細かく設定するには、「設定ファイル -> AI -> 機能 -> コンピューター操作機能」で設定してください。"
+    "step3HelpItem3": "権限と機能をさらに細かく設定するには、「設定ファイル -> AI -> 機能 -> コンピューター操作機能」で設定してください。",
+    "checkingStatus": "環境状態を確認中…",
+    "readyBadge": "準備完了",
+    "expandGuide": "ガイドを展開",
+    "collapseGuide": "ガイドを折りたたむ"
+  },
+  "status": {
+    "overviewLabel": "システム準備状況の概要",
+    "providerReady": "モデル設定済み",
+    "providerPending": "モデル未設定",
+    "platformReady": "プラットフォーム接続済み",
+    "platformPending": "プラットフォーム未接続",
+    "pluginsCount": "プラグイン {count}"
+  },
+  "homeToggle": {
+    "label": "起動時に天文台を開く",
+    "enabledToast": "デフォルトのホームを天文台に設定しました",
+    "disabledToast": "デフォルトのホームをウェルカムページに戻しました"
+  },
+  "portals": {
+    "ariaLabel": "メイン入口",
+    "observatory": {
+      "title": "天文台",
+      "desc": "書斎デスク · 手記 · 星図",
+      "cta": "部屋に入る"
+    },
+    "chat": {
+      "continueTitle": "会話を続ける",
+      "startTitle": "会話を始める",
+      "continueDesc": "前回の話題の続きから話す",
+      "startDesc": "モデルを選び、新しいペルソナを試す",
+      "newChatCta": "新しい会話"
+    }
+  },
+  "utilities": {
+    "ariaLabel": "クイックツール",
+    "providers": "モデルプロバイダー",
+    "platforms": "メッセージプラットフォーム",
+    "extensions": "拡張プラグイン",
+    "config": "設定ファイル",
+    "settings": "システム設定"
   },
   "resources": {
     "title": "関連リソース",

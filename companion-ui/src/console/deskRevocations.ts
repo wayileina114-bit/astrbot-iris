@@ -78,8 +78,10 @@ export function watchDeskRevocations(
   }
 
   // A queued visibility packet is not proof that the current scope still
-  // matches. Keep the stream open while validating a native-only wake.
-  async function verifyWake() {
+  // matches. Keep the stream open while validating a native-only wake, with
+  // a bounded retry cap so rapid revocation rotation cannot recurse forever.
+  const MAX_VERIFY_WAKE_RETRIES = 4;
+  async function verifyWake(retriesLeft = MAX_VERIFY_WAKE_RETRIES) {
     const attempt = ++verifying;
     const version = markerVersion;
     const stream = channel;
@@ -87,7 +89,11 @@ export function watchDeskRevocations(
       const result = await api.apiGet('page/live-revision', params);
       if (stopped || attempt !== verifying || stream !== channel) return;
       if (version !== markerVersion) {
-        void verifyWake();
+        if (retriesLeft > 0) {
+          void verifyWake(retriesLeft - 1);
+        } else {
+          void connect();
+        }
         return;
       }
       if (!observe(result?.revocation)) {

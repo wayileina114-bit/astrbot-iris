@@ -67,6 +67,25 @@
     "stillExporting": "Экспорт продолжается.",
     "largeExport": "Журналов много. Экспорт продолжается, пожалуйста, подождите."
   },
+  "pulseBar": {
+    "coreOnline": "Ядро онлайн",
+    "coreError": "Ошибка соединения",
+    "pending": "Проверка",
+    "cacheHit": "Кэш {pct}%",
+    "companionOnline": "Компаньон активен",
+    "companionIdle": "В ожидании",
+    "drawerAriaLabel": "Панель консоли в реальном времени",
+    "drawerTitle": "Живая консоль",
+    "fullConsole": "Полная консоль",
+    "traceDiagnostics": "Диагностика Trace",
+    "closeDrawer": "Закрыть панель консоли",
+    "closeDrawerTitle": "Закрыть панель консоли (Esc)",
+    "barAriaLabel": "Строка состояния AstrBot",
+    "warnCount": "Предупреждений: {count}",
+    "toggleDrawer": "Переключить панель консоли",
+    "toggleDrawerTitle": "Переключить панель консоли (Ctrl+`)",
+    "consoleButton": "Консоль"
+  },
   "debugHint": {
     "text": "Для отображения Debug-логов необходимо установить соответствующий уровень в «Конфигурация → Система → Уровень логирования»"
   }

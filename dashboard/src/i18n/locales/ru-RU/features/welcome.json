@@ -38,7 +38,47 @@
     "computerAccessUpdateFailed": "Не удалось обновить доступ Agent к компьютеру",
     "computerAccessAllowed": "Agent теперь может получать доступ к компьютеру и использовать его",
     "computerAccessDenied": "Agent больше не может получать доступ к компьютеру и использовать его",
-    "step3HelpItem3": "Для более тонкой настройки перейдите в «Конфигурация → ИИ → Возможности → Использование компьютера (Agent Computer Use)»."
+    "step3HelpItem3": "Для более тонкой настройки перейдите в «Конфигурация → ИИ → Возможности → Использование компьютера (Agent Computer Use)».",
+    "checkingStatus": "Проверка состояния среды…",
+    "readyBadge": "Готово",
+    "expandGuide": "Развернуть руководство",
+    "collapseGuide": "Свернуть руководство"
+  },
+  "status": {
+    "overviewLabel": "Обзор готовности системы",
+    "providerReady": "Модель настроена",
+    "providerPending": "Модель не настроена",
+    "platformReady": "Платформа настроена",
+    "platformPending": "Платформа не подключена",
+    "pluginsCount": "Плагины: {count}"
+  },
+  "homeToggle": {
+    "label": "Открывать Обсерваторию по умолчанию",
+    "enabledToast": "Обсерватория установлена стартовой страницей",
+    "disabledToast": "Стартовой страницей снова выбрано приветствие"
+  },
+  "portals": {
+    "ariaLabel": "Основные разделы",
+    "observatory": {
+      "title": "Обсерватория",
+      "desc": "Стол · Дневник · Карта звёзд",
+      "cta": "Войти в комнату"
+    },
+    "chat": {
+      "continueTitle": "Продолжить чат",
+      "startTitle": "Начать чат",
+      "continueDesc": "Вернуться к последнему разговору",
+      "startDesc": "Выберите модель и попробуйте персону",
+      "newChatCta": "Новый чат"
+    }
+  },
+  "utilities": {
+    "ariaLabel": "Быстрые инструменты",
+    "providers": "Провайдеры",
+    "platforms": "Платформы",
+    "extensions": "Плагины",
+    "config": "Конфигурация",
+    "settings": "Настройки"
   },
   "resources": {
     "title": "Ресурсы",

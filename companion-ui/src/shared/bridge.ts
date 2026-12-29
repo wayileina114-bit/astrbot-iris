@@ -78,7 +78,15 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
     Promise.resolve(promise),
     new Promise<T>((_, reject) => {
       timer = setTimeout(() => {
-        reject(new Error('请求超时，结果待核对，请稍后手动刷新确认'));
+        const err = new Error('请求超时，结果待核对，请稍后手动刷新确认') as Error & {
+          code?: string;
+          isTimeout?: boolean;
+          status?: number;
+        };
+        err.code = 'timeout';
+        err.isTimeout = true;
+        err.status = 504;
+        reject(err);
       }, ms);
     }),
   ]).finally(() => {
@@ -286,11 +294,12 @@ export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
 export function matchHostShellShortcut(
   event: KeyboardEvent,
 ): 'commandPalette' | 'consoleDrawer' | null {
+  if (event.repeat || event.isComposing) return null;
   if (
     (event.ctrlKey || event.metaKey) &&
     !event.altKey &&
     !event.shiftKey &&
-    event.key.toLowerCase() === 'k'
+    (event.key.toLowerCase() === 'k' || event.code === 'KeyK')
   ) {
     return 'commandPalette';
   }

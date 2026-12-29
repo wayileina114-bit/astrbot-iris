@@ -112,7 +112,7 @@ async def list_backups(
     service: BackupService = Depends(get_service),
 ):
     return await _run(
-        lambda: service.list_backups(page=page, page_size=page_size),
+        lambda: service.list_backups_async(page=page, page_size=page_size),
         prefix="获取备份列表失败",
     )
 
@@ -125,7 +125,7 @@ async def list_dashboard_backups(
     service: BackupService = Depends(get_service),
 ):
     return await _run(
-        lambda: service.list_backups(page=page, page_size=page_size),
+        lambda: service.list_backups_async(page=page, page_size=page_size),
         prefix="获取备份列表失败",
     )
 

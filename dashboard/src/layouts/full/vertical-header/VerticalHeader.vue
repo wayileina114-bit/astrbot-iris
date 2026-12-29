@@ -19,7 +19,6 @@ import { Minus, Square, X } from "@lucide/vue";
 import DesktopUpdateProgress from "@/components/shared/DesktopUpdateProgress.vue";
 import { useLanguageSwitcher } from "@/i18n/composables";
 import type { Locale } from "@/i18n/types";
-import AboutPage from "@/views/AboutPage.vue";
 import { authApi, isLegacyFallbackError, statsApi, updatesApi } from "@/api/v1";
 import { getDesktopRuntimeInfo } from "@/utils/desktopRuntime";
 
@@ -49,9 +48,38 @@ let dialog = ref(false);
 let accountWarning = ref(false);
 let accountWarningMd5 = ref(false);
 let accountWarningUpgrade = ref(false);
+function safeStorageGet(store: "local" | "session", key: string): string | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const target = store === "local" ? window.localStorage : window.sessionStorage;
+    return target ? target.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(store: "local" | "session", key: string, value: string): void {
+  try {
+    if (typeof window === "undefined") return;
+    const target = store === "local" ? window.localStorage : window.sessionStorage;
+    target?.setItem(key, value);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+function safeStorageRemove(store: "local" | "session", key: string): void {
+  try {
+    if (typeof window === "undefined") return;
+    const target = store === "local" ? window.localStorage : window.sessionStorage;
+    target?.removeItem(key);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
 let updateStatusDialog = ref(false);
-let aboutDialog = ref(false);
-const username = localStorage.getItem("user");
+const username = safeStorageGet("local", "user");
 let password = ref("");
 let newPassword = ref("");
 let confirmPassword = ref("");
@@ -66,9 +94,7 @@ let dashboardCurrentVersion = ref("");
 let releases = ref<any[]>([]);
 let releasesLoading = ref(false);
 const showPreReleases = ref(
-  typeof window === "undefined"
-    ? false
-    : localStorage.getItem(SHOW_PRE_RELEASES_KEY) === "true",
+  safeStorageGet("local", SHOW_PRE_RELEASES_KEY) === "true",
 );
 let updatingDashboardLoading = ref(false);
 let installLoading = ref(false);
@@ -189,9 +215,8 @@ const getAppUpdaterBridge = (): AstrBotAppUpdaterBridge | null => {
 };
 
 const getSelectedGitHubProxy = () => {
-  if (typeof window === "undefined" || !window.localStorage) return "";
-  return localStorage.getItem("githubProxyRadioValue") === "1"
-    ? localStorage.getItem("selectedGitHubProxy") || ""
+  return safeStorageGet("local", "githubProxyRadioValue") === "1"
+    ? safeStorageGet("local", "selectedGitHubProxy") || ""
     : "";
 };
 
@@ -489,19 +514,14 @@ function accountEdit() {
 }
 
 function getVersion() {
-  statsApi
-    .version()
-    .then((res) => {
-      botCurrVersion.value = "v" + (res.data.data.version || "");
-      dashboardCurrentVersion.value = res.data.data?.dashboard_version || "";
-      commonStore.setAstrBotVersion(
-        res.data.data.version || "",
-        res.data.data?.dashboard_version || undefined,
-      );
-      const change_pwd_hint = res.data.data?.change_pwd_hint;
-      const md5_pwd_hint = res.data.data?.md5_pwd_hint;
-      const password_upgrade_required =
-        res.data.data?.password_upgrade_required;
+  commonStore
+    .fetchVersionInfo()
+    .then((data: any) => {
+      botCurrVersion.value = "v" + (data?.version || "");
+      dashboardCurrentVersion.value = data?.dashboard_version || "";
+      const change_pwd_hint = data?.change_pwd_hint;
+      const md5_pwd_hint = data?.md5_pwd_hint;
+      const password_upgrade_required = data?.password_upgrade_required;
       if (change_pwd_hint || md5_pwd_hint || password_upgrade_required) {
         dialog.value = true;
         accountWarning.value = true;
@@ -512,26 +532,26 @@ function getVersion() {
           change_pwd_hint ||
           (md5_pwd_hint && !password_upgrade_required)
         ) {
-          localStorage.setItem("change_pwd_hint", "true");
+          safeStorageSet("local", "change_pwd_hint", "true");
         } else {
-          localStorage.removeItem("change_pwd_hint");
+          safeStorageRemove("local", "change_pwd_hint");
         }
         if (md5_pwd_hint && !password_upgrade_required) {
-          localStorage.setItem("md5_pwd_hint", "true");
+          safeStorageSet("local", "md5_pwd_hint", "true");
         } else {
-          localStorage.removeItem("md5_pwd_hint");
+          safeStorageRemove("local", "md5_pwd_hint");
         }
         if (password_upgrade_required) {
-          localStorage.setItem("password_upgrade_required", "true");
+          safeStorageSet("local", "password_upgrade_required", "true");
         } else {
-          localStorage.removeItem("password_upgrade_required");
+          safeStorageRemove("local", "password_upgrade_required");
         }
       } else {
         accountWarningMd5.value = false;
         accountWarningUpgrade.value = false;
-        localStorage.removeItem("change_pwd_hint");
-        localStorage.removeItem("md5_pwd_hint");
-        localStorage.removeItem("password_upgrade_required");
+        safeStorageRemove("local", "change_pwd_hint");
+        safeStorageRemove("local", "md5_pwd_hint");
+        safeStorageRemove("local", "password_upgrade_required");
       }
     })
     .catch((err) => {
@@ -540,11 +560,11 @@ function getVersion() {
 }
 
 function initPasswordWarningFromStorage() {
-  const hasChangePwdHint = localStorage.getItem("change_pwd_hint") === "true";
+  const hasChangePwdHint = safeStorageGet("local", "change_pwd_hint") === "true";
   const hasMd5PwdHint =
-    localStorage.getItem("md5_pwd_hint") === "true";
+    safeStorageGet("local", "md5_pwd_hint") === "true";
   const hasPasswordUpgradeRequired =
-    localStorage.getItem("password_upgrade_required") === "true";
+    safeStorageGet("local", "password_upgrade_required") === "true";
   if (hasChangePwdHint || hasMd5PwdHint || hasPasswordUpgradeRequired) {
     dialog.value = true;
     accountWarning.value = true;
@@ -964,12 +984,12 @@ onMounted(() => {
       const parts = route.fullPath.split("/");
       const sessionId = parts[2];
       if (sessionId) {
-        sessionStorage.setItem(LAST_CHAT_ROUTE_KEY, sessionId);
+        safeStorageSet("session", LAST_CHAT_ROUTE_KEY, sessionId);
         console.log("Initial save chat ID:", sessionId);
       }
     } else {
       // 保存 bot 路由（非 chat 頁面）
-      sessionStorage.setItem(LAST_BOT_ROUTE_KEY, route.fullPath);
+      safeStorageSet("session", LAST_BOT_ROUTE_KEY, route.fullPath);
       console.log("Initial save bot route:", route.fullPath);
     }
   }
@@ -979,8 +999,7 @@ onMounted(() => {
 // 保存 bot 模式的最後路由
 // 監聽 route 變化，保存最後一次 bot 路由
 watch(showPreReleases, (value) => {
-  if (typeof window === "undefined") return;
-  localStorage.setItem(SHOW_PRE_RELEASES_KEY, value ? "true" : "false");
+  safeStorageSet("local", SHOW_PRE_RELEASES_KEY, value ? "true" : "false");
 });
 
 watch(
@@ -2021,15 +2040,6 @@ onMounted(async () => {
             {{ t("core.header.accountDialog.actions.save") }}
           </v-btn>
         </v-card-actions>
-      </v-card>
-    </v-dialog>
-
-    <!-- About 对话框 - 仅在 chat mode 下使用 -->
-    <v-dialog v-model="aboutDialog" width="600">
-      <v-card>
-        <v-card-text style="overflow-y: auto">
-          <AboutPage />
-        </v-card-text>
       </v-card>
     </v-dialog>
   </v-app-bar>

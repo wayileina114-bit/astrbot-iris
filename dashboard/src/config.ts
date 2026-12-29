@@ -10,37 +10,61 @@ export type ConfigProps = {
   inputBg: boolean;
 };
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage restrictions (e.g., private browsing / disabled storage).
+  }
+}
+
 function checkThemeMode(): ThemeMode {
-  const mode = localStorage.getItem('themeMode') as ThemeMode | null;
+  const mode = safeStorageGet('themeMode') as ThemeMode | null;
   if (mode === 'light' || mode === 'dark' || mode === 'system') return mode;
 
-  const legacyTheme = localStorage.getItem('uiTheme');
+  const legacyTheme = safeStorageGet('uiTheme');
   if (legacyTheme === 'PurpleThemeDark') {
-    localStorage.setItem('themeMode', 'dark');
+    safeStorageSet('themeMode', 'dark');
     return 'dark';
   }
   if (legacyTheme === 'PurpleTheme') {
-    localStorage.setItem('themeMode', 'light');
+    safeStorageSet('themeMode', 'light');
     return 'light';
   }
 
-  localStorage.setItem('themeMode', 'system');
+  safeStorageSet('themeMode', 'system');
   return 'system';
 }
 
 export function resolveUiTheme(mode: ThemeMode): string {
   if (mode === 'dark') return 'PurpleThemeDark';
   if (mode === 'light') return 'PurpleTheme';
-  const prefersDark =
-    typeof window !== 'undefined' &&
-    window.matchMedia('(prefers-color-scheme: dark)').matches;
+  let prefersDark = false;
+  try {
+    prefersDark =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches;
+  } catch {
+    prefersDark = false;
+  }
   return prefersDark ? 'PurpleThemeDark' : 'PurpleTheme';
 }
 
 const themeMode = checkThemeMode();
 const uiTheme = resolveUiTheme(themeMode);
 
-localStorage.setItem('uiTheme', uiTheme);
+safeStorageSet('uiTheme', uiTheme);
 
 const config: ConfigProps = {
   Sidebar_drawer: true,

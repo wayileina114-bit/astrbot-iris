@@ -622,8 +622,8 @@ class HostQzoneSelfReview:
         media_provenance: tuple[dict[str, Any], ...] = ()
         if request.review_mode != "literal":
             try:
-                image_urls, media_provenance, image_issues = (
-                    prepare_review_images_with_provenance(request.media_bytes)
+                image_urls, media_provenance, image_issues = await asyncio.to_thread(
+                    prepare_review_images_with_provenance, request.media_bytes
                 )
             except Exception as error:
                 logger.warning(

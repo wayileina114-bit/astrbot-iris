@@ -47,6 +47,10 @@
   "github": "GitHub",
   "drag": "Drag",
   "groups": {
+    "chat": "Chat",
+    "study": "Study",
+    "settings": "Settings",
+    "extensionsData": "Extensions & Data",
     "more": "More Features",
     "system": "System",
     "extension": "Extensions"

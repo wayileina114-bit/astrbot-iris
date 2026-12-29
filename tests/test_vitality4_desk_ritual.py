@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import subprocess
 from contextlib import closing
@@ -274,10 +275,24 @@ async def test_presence_projects_real_mood_activity_sky_and_limits(desk, monkeyp
 
 
 def test_shared_desk_passes_node_check_and_uses_no_html_sinks():
-    script = (
-        Path(__file__).resolve().parents[1]
-        / "data/plugins/astrbot_plugin_cat_companion/views/companion/shared-desk.js"
+    core = Path(__file__).resolve().parents[1]
+    stage_env = os.environ.get("COMPANION_UI_STAGE_DIR", "").strip()
+    assets = (
+        (core / stage_env / "companion/assets").resolve()
+        if stage_env
+        else core / "data/plugins/astrbot_plugin_cat_companion/views/companion/assets"
     )
-    assert not re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", script.read_text(encoding="utf-8"))
-    result = subprocess.run(["node", "--check", str(script)], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
+    chunks = list(assets.glob("SharedDeskView-*.js"))
+    assert chunks
+    for script in chunks:
+        assert not re.search(
+            r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|setHTMLUnsafe|parseHTMLUnsafe",
+            script.read_text(encoding="utf-8"),
+        )
+        result = subprocess.run(
+            ["node", "--check", str(script)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr

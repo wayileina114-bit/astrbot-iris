@@ -300,8 +300,8 @@
         </v-card-text>
         <v-card-actions class="pa-4">
           <v-spacer></v-spacer>
-          <v-btn variant="text" @click="showManualModelDialog = false">取消</v-btn>
-          <v-btn color="primary" variant="tonal" @click="confirmManualModel">添加</v-btn>
+          <v-btn variant="text" @click="showManualModelDialog = false">{{ t('core.common.cancel') }}</v-btn>
+          <v-btn color="primary" variant="tonal" @click="confirmManualModel">{{ t('core.common.add') }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -352,7 +352,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { providerApi } from '@/api/v1'
-import { useModuleI18n } from '@/i18n/composables'
+import { useI18n, useModuleI18n } from '@/i18n/composables'
 import AstrBotConfig from '@/components/shared/AstrBotConfig.vue'
 import ProviderModelsPanel from '@/components/provider/ProviderModelsPanel.vue'
 import ProviderSourceSubtitle from '@/components/provider/ProviderSourceSubtitle.vue'
@@ -368,6 +368,7 @@ const props = defineProps({
   }
 })
 
+const { t } = useI18n()
 const { tm } = useModuleI18n('features/provider')
 const route = useRoute()
 const highlightedProviderId = ref('')
@@ -701,15 +702,15 @@ async function saveLegacyProvider() {
         newSelectedProviderConfig.value
       )
       if (res.data.status === 'error') {
-        throw new Error(res.data.message || '更新失败!')
+        throw new Error(res.data.message || tm('messages.error.update'))
       }
-      showMessage(res.data.message || '更新成功!')
+      showMessage(res.data.message || tm('messages.success.update'))
     } else {
       const res = await providerApi.create(newSelectedProviderConfig.value)
       if (res.data.status === 'error') {
-        throw new Error(res.data.message || '添加失败!')
+        throw new Error(res.data.message || tm('messages.error.add'))
       }
-      showMessage(res.data.message || '添加成功!')
+      showMessage(res.data.message || tm('messages.success.add'))
       legacyProviderDrafts.value = legacyProviderDrafts.value.filter(
         (provider) => provider !== selectedDraft
       )
@@ -760,7 +761,7 @@ function isProviderTesting(providerId) {
 async function testSingleProvider(provider) {
   if (isProviderTesting(provider.id)) return
   if (provider.enable === false) {
-    showMessage('该提供商未被用户启用', 'error')
+    showMessage(tm('messages.error.providerNotEnabled'), 'error')
     return
   }
   await testProvider(provider)

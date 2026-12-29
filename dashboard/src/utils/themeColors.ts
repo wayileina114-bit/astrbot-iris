@@ -20,13 +20,13 @@ export const DEFAULT_THEME_COLORS: Record<
   PolarityAccentColors & { darkprimary: string; darksecondary: string }
 > = {
   light: {
-    primary: PurpleTheme.colors.primary ?? '#3F4BD8',
-    secondary: PurpleTheme.colors.secondary ?? '#0A8AA3',
+    primary: PurpleTheme.colors.primary ?? '#4856C8',
+    secondary: PurpleTheme.colors.secondary ?? '#086E82',
     darkprimary: PurpleTheme.colors.darkprimary ?? '#3B48C9',
     darksecondary: PurpleTheme.colors.darksecondary ?? '#0B7489',
   },
   dark: {
-    primary: PurpleThemeDark.colors.primary ?? '#8B96FF',
+    primary: PurpleThemeDark.colors.primary ?? '#94A4FF',
     secondary: PurpleThemeDark.colors.secondary ?? '#63E6F0',
     darkprimary: PurpleThemeDark.colors.darkprimary ?? '#5F71F0',
     darksecondary: PurpleThemeDark.colors.darksecondary ?? '#3EB8CC',
@@ -37,8 +37,8 @@ export const ACCENT_PRESETS: readonly AccentPreset[] = [
   {
     id: 'obsidian-indigo',
     label: '曜石靛蓝',
-    light: { primary: '#3F4BD8', secondary: '#0A8AA3' },
-    dark: { primary: '#8B96FF', secondary: '#63E6F0' },
+    light: { primary: '#4856C8', secondary: '#086E82' },
+    dark: { primary: '#94A4FF', secondary: '#63E6F0' },
   },
   {
     id: 'hearth-amber',
@@ -82,30 +82,54 @@ function normalizeHex(raw: string | null | undefined): string | null {
   return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed.toUpperCase() : null;
 }
 
+function safeGetItem(key: string): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSetItem(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+function safeRemoveItem(key: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
 function migrateLegacyThemeColors(): void {
   if (typeof window === 'undefined') return;
-  const legacyPrimary = normalizeHex(localStorage.getItem(LEGACY_KEYS.primary));
-  const legacySecondary = normalizeHex(localStorage.getItem(LEGACY_KEYS.secondary));
+  const legacyPrimary = normalizeHex(safeGetItem(LEGACY_KEYS.primary));
+  const legacySecondary = normalizeHex(safeGetItem(LEGACY_KEYS.secondary));
   if (!legacyPrimary && !legacySecondary) return;
 
   const lightDefaults = DEFAULT_THEME_COLORS.light;
   if (
     legacyPrimary &&
-    !normalizeHex(localStorage.getItem(STORAGE_KEYS.light.primary)) &&
+    !normalizeHex(safeGetItem(STORAGE_KEYS.light.primary)) &&
     legacyPrimary !== lightDefaults.primary.toUpperCase()
   ) {
-    localStorage.setItem(STORAGE_KEYS.light.primary, legacyPrimary);
+    safeSetItem(STORAGE_KEYS.light.primary, legacyPrimary);
   }
   if (
     legacySecondary &&
-    !normalizeHex(localStorage.getItem(STORAGE_KEYS.light.secondary)) &&
+    !normalizeHex(safeGetItem(STORAGE_KEYS.light.secondary)) &&
     legacySecondary !== lightDefaults.secondary.toUpperCase()
   ) {
-    localStorage.setItem(STORAGE_KEYS.light.secondary, legacySecondary);
+    safeSetItem(STORAGE_KEYS.light.secondary, legacySecondary);
   }
 
-  localStorage.removeItem(LEGACY_KEYS.primary);
-  localStorage.removeItem(LEGACY_KEYS.secondary);
+  safeRemoveItem(LEGACY_KEYS.primary);
+  safeRemoveItem(LEGACY_KEYS.secondary);
 }
 
 export function getStoredPolarityColors(polarity: ThemePolarity): PolarityAccentColors {
@@ -116,8 +140,8 @@ export function getStoredPolarityColors(polarity: ThemePolarity): PolarityAccent
   // Migrate legacy single-polarity storage atomically without polluting dark mode.
   migrateLegacyThemeColors();
   const keys = STORAGE_KEYS[polarity];
-  const primary = normalizeHex(localStorage.getItem(keys.primary));
-  const secondary = normalizeHex(localStorage.getItem(keys.secondary));
+  const primary = normalizeHex(safeGetItem(keys.primary));
+  const secondary = normalizeHex(safeGetItem(keys.secondary));
 
   return {
     primary: primary || defaults.primary,
@@ -137,29 +161,29 @@ export function savePolarityColors(
   if (colors.primary !== undefined) {
     const normalized = normalizeHex(colors.primary);
     if (!normalized || normalized === defaults.primary.toUpperCase()) {
-      localStorage.removeItem(keys.primary);
+      safeRemoveItem(keys.primary);
     } else {
-      localStorage.setItem(keys.primary, normalized);
+      safeSetItem(keys.primary, normalized);
     }
   }
   if (colors.secondary !== undefined) {
     const normalized = normalizeHex(colors.secondary);
     if (!normalized || normalized === defaults.secondary.toUpperCase()) {
-      localStorage.removeItem(keys.secondary);
+      safeRemoveItem(keys.secondary);
     } else {
-      localStorage.setItem(keys.secondary, normalized);
+      safeSetItem(keys.secondary, normalized);
     }
   }
 }
 
 export function clearAllCustomThemeColors(): void {
   if (typeof window === 'undefined') return;
-  localStorage.removeItem(STORAGE_KEYS.light.primary);
-  localStorage.removeItem(STORAGE_KEYS.light.secondary);
-  localStorage.removeItem(STORAGE_KEYS.dark.primary);
-  localStorage.removeItem(STORAGE_KEYS.dark.secondary);
-  localStorage.removeItem(LEGACY_KEYS.primary);
-  localStorage.removeItem(LEGACY_KEYS.secondary);
+  safeRemoveItem(STORAGE_KEYS.light.primary);
+  safeRemoveItem(STORAGE_KEYS.light.secondary);
+  safeRemoveItem(STORAGE_KEYS.dark.primary);
+  safeRemoveItem(STORAGE_KEYS.dark.secondary);
+  safeRemoveItem(LEGACY_KEYS.primary);
+  safeRemoveItem(LEGACY_KEYS.secondary);
 }
 
 export function syncCustomThemeColors(themes: Record<string, any> | null | undefined): void {

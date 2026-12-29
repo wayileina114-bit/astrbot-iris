@@ -1,6 +1,7 @@
 """Privacy and read-only contracts for the Living Vitality pulse."""
 
 import json
+import os
 import re
 import subprocess
 from contextlib import closing
@@ -272,10 +273,24 @@ async def test_pulse_uses_readonly_sqlite_and_makes_zero_db_writes(seeded_pulse,
 
 
 def test_subconscious_mri_has_no_html_sinks_and_passes_node_check():
-    script = (
-        Path(__file__).resolve().parents[1]
-        / "data/plugins/astrbot_plugin_cat_companion/views/companion/subconscious-mri.js"
+    core = Path(__file__).resolve().parents[1]
+    stage_env = os.environ.get("COMPANION_UI_STAGE_DIR", "").strip()
+    assets = (
+        (core / stage_env / "companion/assets").resolve()
+        if stage_env
+        else core / "data/plugins/astrbot_plugin_cat_companion/views/companion/assets"
     )
-    assert not re.search(r"\b(?:innerHTML|insertAdjacentHTML)\b", script.read_text(encoding="utf-8"))
-    result = subprocess.run(["node", "--check", str(script)], capture_output=True, text=True, check=False)
-    assert result.returncode == 0, result.stderr
+    chunks = list(assets.glob("MriView-*.js"))
+    assert chunks
+    for script in chunks:
+        assert not re.search(
+            r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|setHTMLUnsafe|parseHTMLUnsafe",
+            script.read_text(encoding="utf-8"),
+        )
+        result = subprocess.run(
+            ["node", "--check", str(script)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr

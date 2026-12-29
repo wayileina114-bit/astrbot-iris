@@ -33,6 +33,37 @@ from .read_cache import CompanionReadCache, ScopeKey
 from .soul.service import get_companion_turn_context
 
 MAX_TRACKED_CONVERSATIONS = 256
+_MAX_VERIFIED_REF_MEMOS = 64
+_MAX_VERIFIED_REFS_PER_MEMO = 8_192
+_REQUIRED_GLOBAL_CAS_TRIGGERS = frozenset(
+    f"tr_cas_{tbl}_{op}"
+    for tbl in (
+        "preferences",
+        "source_heads",
+        "source_revisions",
+        "companion_heads",
+        "companion_revisions",
+        "personas",
+        "external_source_heads",
+        "external_source_revisions",
+        "external_source_observations",
+        "external_source_fetches",
+        "external_source_grants",
+        "external_source_media",
+        "companion_vector_jobs",
+        "history_summary_parts",
+        "history_summary_chunks",
+    )
+    for op in ("insert", "update", "delete")
+)
+_REQUIRED_NATIVE_CAS_TRIGGERS = frozenset(
+    f"tr_cas_{tbl}_{op}"
+    for tbl in ("preferences", "source_heads", "source_revisions", "personas")
+    for op in ("insert", "update", "delete")
+)
+_REQUIRED_REPLAY_CAS_TRIGGERS = _REQUIRED_GLOBAL_CAS_TRIGGERS - frozenset(
+    f"tr_cas_companion_vector_jobs_{op}" for op in ("insert", "update", "delete")
+)
 _SQLITE_IN_CHUNK = 300
 _PRIVACY_SCRUB_ACTIONS = frozenset(
     {
@@ -88,6 +119,20 @@ class _PreflightHistorySnapshot:
     native_authorized: bool
     timeline_verified: object
     binding_permissions: dict = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _VerifiedRefMemo:
+    """Authority-version-gated positive verdicts for immutable historical refs."""
+
+    native_authority_version: int
+    replay_authority_version: int
+    native_ok: set[tuple[str, str]] = field(default_factory=set)
+    ext_ok: set[SourceReference] = field(default_factory=set)
+    timeline_entries: dict[
+        tuple[str, str],
+        tuple[str, str, str | None, str, float | int, str | None] | None,
+    ] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -384,6 +429,264 @@ class HistorySources:
         self._boot_nonce = secrets.token_hex(3)
         self._authority_epochs: OrderedDict[str, _AuthorityEpochEntry] = OrderedDict()
         self._read_cache = CompanionReadCache(projection_ttl_s=3.0)
+        self._verified_ref_memos: OrderedDict[tuple, _VerifiedRefMemo] = OrderedDict()
+        self._verified_memo_schemas: OrderedDict[tuple, int] = OrderedDict()
+        self._verified_trigger_schema: int | None = None
+        self._verified_native_stamp_ok: bool = False
+        self._verified_replay_stamp_ok: bool = False
+
+    async def _verified_authority_version(
+        self, session
+    ) -> tuple[int, int, int, int] | None:
+        """Read authority and schema versions from the same SQLite snapshot.
+
+        Args:
+            session: Pinned source-validation session.
+
+        Returns:
+            ``(global_ver, native_ver, replay_ver, schema_ver)``, or ``None`` if
+            reuse cannot be proven. Unmigrated databases without the split stamp
+            tables or trigger bodies fall back cleanly to ``global_ver``.
+        """
+        try:
+            row = None
+            has_split_tables = True
+            try:
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT "
+                            "(SELECT version FROM _companion_authority_stamp WHERE id = 1), "
+                            "(SELECT version FROM _companion_native_authority_stamp WHERE id = 1), "
+                            "(SELECT version FROM _companion_replay_authority_stamp WHERE id = 1), "
+                            "(SELECT schema_version FROM pragma_schema_version)"
+                        )
+                    )
+                ).one_or_none()
+            except Exception:
+                has_split_tables = False
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT version, (SELECT schema_version FROM pragma_schema_version) "
+                            "FROM _companion_authority_stamp WHERE id = 1"
+                        )
+                    )
+                ).one_or_none()
+            if row is None:
+                return None
+            if has_split_tables:
+                global_ver, raw_native_ver, raw_replay_ver, schema = row
+            else:
+                global_ver, schema = row
+                raw_native_ver = None
+                raw_replay_ver = None
+            if type(global_ver) is not int or type(schema) is not int:
+                return None
+            if self._verified_trigger_schema != schema or (
+                not has_split_tables
+                and (self._verified_native_stamp_ok or self._verified_replay_stamp_ok)
+            ):
+                trigger_rows = (
+                    await session.execute(
+                        text(
+                            "SELECT name, sql FROM sqlite_master "
+                            "WHERE type = 'trigger' AND name LIKE 'tr_cas_%'"
+                        )
+                    )
+                ).all()
+                triggers = {name: sql or "" for name, sql in trigger_rows}
+                if not _REQUIRED_GLOBAL_CAS_TRIGGERS.issubset(triggers):
+                    self._verified_trigger_schema = None
+                    self._verified_native_stamp_ok = False
+                    self._verified_replay_stamp_ok = False
+                    return None
+                self._verified_trigger_schema = schema
+                self._verified_native_stamp_ok = has_split_tables and all(
+                    "_companion_native_authority_stamp" in triggers[name]
+                    for name in _REQUIRED_NATIVE_CAS_TRIGGERS
+                )
+                self._verified_replay_stamp_ok = has_split_tables and all(
+                    "_companion_replay_authority_stamp" in triggers[name]
+                    for name in _REQUIRED_REPLAY_CAS_TRIGGERS
+                )
+            eff_native_ver = (
+                raw_native_ver
+                if (self._verified_native_stamp_ok and type(raw_native_ver) is int)
+                else global_ver
+            )
+            eff_replay_ver = (
+                raw_replay_ver
+                if (self._verified_replay_stamp_ok and type(raw_replay_ver) is int)
+                else global_ver
+            )
+            return global_ver, eff_native_ver, eff_replay_ver, schema
+        except Exception:
+            return None
+
+    def _verified_ref_cache_key(
+        self,
+        event,
+        scope: str | None,
+        persona: str | None,
+        desk_hub_ver: tuple | None,
+        ext_policies: dict,
+    ) -> tuple | None:
+        if not scope or not persona:
+            return None
+        message_type = event.get_message_type()
+        realm = (
+            "group"
+            if getattr(message_type, "value", message_type) == "GroupMessage"
+            else "private"
+        )
+        ctx = getattr(self.authority, "context", None)
+        auth_gen = int(getattr(ctx, "companion_auth_generation", 0) or 0)
+        policy_ids = tuple(sorted((ns, id(p)) for ns, p in ext_policies.items()))
+        return (
+            id(self.database),
+            realm,
+            scope,
+            persona,
+            str(event.get_sender_id() or ""),
+            str(event.get_self_id() or ""),
+            bool(event.get_extra("_companion_history_replay")),
+            bool(event.get_extra("_companion_group_replay")),
+            bool(event.get_group_id()),
+            auth_gen,
+            desk_hub_ver,
+            policy_ids,
+        )
+
+    @staticmethod
+    def _callable_accepts_kwarg(fn, name: str) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        if name in params:
+            return True
+        return any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _ext_access_supports_tainted_out(self, fn) -> bool:
+        return self._callable_accepts_kwarg(fn, "delivery_tainted_out")
+
+    @staticmethod
+    def _extract_timeline_entry(item: object):
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("source_kind")
+        if kind not in ("platform_message", "protocol_accepted"):
+            return None
+        body = item.get("text")
+        ts = item.get("occurred_at")
+        if not (
+            isinstance(body, str)
+            and body
+            and type(ts) in (float, int)
+            and 0 < ts < 253402214400
+        ):
+            return None
+        origin = item.get("origin_source")
+        origin_mid = origin.get("message_id") if isinstance(origin, dict) else None
+        return (
+            kind,
+            str(item.get("sender_id")),
+            item.get("persona_id"),
+            body.strip(),
+            ts,
+            origin_mid,
+        )
+
+    @staticmethod
+    def _apply_timeline_entry(event, ref, entry, data: dict) -> None:
+        if entry is None:
+            return
+        kind, sender_id, persona_id, body_stripped, ts, origin_mid = entry
+        role = "user" if kind == "platform_message" else "assistant"
+        expected_sender = str(
+            event.get_sender_id() if role == "user" else event.get_self_id()
+        )
+        if sender_id != expected_sender:
+            return
+        if role == "assistant" and persona_id != event.get_extra("_trace_persona_id"):
+            return
+        data[ref] = (role, body_stripped, ts, origin_mid)
+
+    def _get_verified_ref_memo(
+        self,
+        cache_key: tuple | None,
+        tx_native_ver: int | None,
+        tx_replay_ver: int | None,
+    ) -> tuple[_VerifiedRefMemo | None, str | None]:
+        if cache_key is None or tx_native_ver is None or tx_replay_ver is None:
+            return None, "cold"
+        memo = self._verified_ref_memos.get(cache_key)
+        if memo is None:
+            base_key = cache_key[:-1]
+            schema = cache_key[-1]
+            prev_schema = self._verified_memo_schemas.get(base_key)
+            if prev_schema is not None and prev_schema != schema:
+                return None, "schema_changed"
+            return None, "cold"
+        if memo.native_authority_version != tx_native_ver:
+            self._verified_ref_memos.pop(cache_key, None)
+            return None, "auth_ver"
+        miss_reason: str | None = None
+        if memo.replay_authority_version != tx_replay_ver:
+            memo.ext_ok.clear()
+            memo.replay_authority_version = tx_replay_ver
+            miss_reason = "replay_auth_ver"
+        self._verified_ref_memos.move_to_end(cache_key)
+        return memo, miss_reason
+
+    def _update_verified_ref_memo(
+        self,
+        cache_key: tuple | None,
+        tx_native_ver: int | None,
+        tx_replay_ver: int | None,
+        *,
+        native_add: list[tuple[str, str]],
+        timeline_add: dict[
+            tuple[str, str],
+            tuple[str, str, str | None, str, float | int, str | None] | None,
+        ],
+        ext_add: list[SourceReference],
+    ) -> None:
+        if cache_key is None or tx_native_ver is None or tx_replay_ver is None:
+            return
+        if not native_add and not ext_add:
+            return
+        memo = self._verified_ref_memos.get(cache_key)
+        if memo is None or memo.native_authority_version != tx_native_ver:
+            memo = _VerifiedRefMemo(
+                native_authority_version=tx_native_ver,
+                replay_authority_version=tx_replay_ver,
+            )
+            self._verified_ref_memos[cache_key] = memo
+        elif memo.replay_authority_version != tx_replay_ver:
+            memo.ext_ok.clear()
+            memo.replay_authority_version = tx_replay_ver
+        self._verified_ref_memos.move_to_end(cache_key)
+        while len(self._verified_ref_memos) > _MAX_VERIFIED_REF_MEMOS:
+            self._verified_ref_memos.popitem(last=False)
+        base_key = cache_key[:-1]
+        self._verified_memo_schemas[base_key] = cache_key[-1]
+        self._verified_memo_schemas.move_to_end(base_key)
+        while len(self._verified_memo_schemas) > _MAX_VERIFIED_REF_MEMOS:
+            self._verified_memo_schemas.popitem(last=False)
+        for ref in native_add:
+            if len(memo.native_ok) + len(memo.ext_ok) >= _MAX_VERIFIED_REFS_PER_MEMO:
+                break
+            memo.native_ok.add(ref)
+            if ref in timeline_add:
+                memo.timeline_entries[ref] = timeline_add[ref]
+        for ref in ext_add:
+            if len(memo.native_ok) + len(memo.ext_ok) >= _MAX_VERIFIED_REFS_PER_MEMO:
+                break
+            memo.ext_ok.add(ref)
 
     def _injected_refs(self, event, prepared):
         """Read exact hook/preparation-bound interpretation dependencies.
@@ -1366,7 +1669,7 @@ class HistorySources:
             and previous[:2] == (scope, persona)
             else None
         )
-        if record_exposure and scope and persona and conversation_id:
+        if scope and persona and conversation_id:
             message_type = event.get_message_type()
             realm = (
                 "group"
@@ -1525,11 +1828,6 @@ class HistorySources:
             references.update(adjacent)
             references.update(core)
             references.update(journal)
-            native_inputs, external_inputs = self._lineage_inputs(
-                event, messages, scope, persona, conversation_id, record_exposure
-            )
-            references.update(native_inputs)
-            external.update(external_inputs)
             live_external = injected | epoch_injected_external
             turn_ctx = get_companion_turn_context(event, self.authority.context)
             stamp_now = None
@@ -1574,8 +1872,10 @@ class HistorySources:
                 else None
             )
             reused_preflight = False
+            delivery_checked = False
+            tx_global_ver = None
             result = None
-            snap_authority_valid = (
+            snap_base_valid = (
                 isinstance(snap, _PreflightHistorySnapshot)
                 and stamp_now is not None
                 and _authority_stamp_matches(self.database, snap.sqlite_stamp)
@@ -1591,7 +1891,6 @@ class HistorySources:
                 and snap.adjacent == frozenset(adjacent)
                 and snap.group_word_refs == group_word_refs
                 and snap.desk_hub_version == desk_hub_ver
-                and (not (external or live_external) or builtin_ext_policies)
                 and (
                     existing_epoch is None
                     or (
@@ -1603,30 +1902,41 @@ class HistorySources:
                     )
                 )
             )
-            if snap_authority_valid and (
-                snap.msg_ids == msg_ids and snap.binding_ids == binding_ids
+            snap_bindings_match = snap_base_valid and all(
+                m._source_binding is None
+                or (
+                    (bp := snap.binding_permissions.get(id(m._source_binding)))
+                    is not None
+                    and bp[0] is m._source_binding
+                )
+                for m in messages
+            )
+            if (
+                snap_bindings_match
+                and (
+                    not (snap.external or external or live_external)
+                    or builtin_ext_policies
+                )
+                and snap.msg_ids == msg_ids
+                and snap.binding_ids == binding_ids
             ):
                 reused_preflight = True
                 result = list(snap.result)
             elif (
-                snap_authority_valid
+                snap_bindings_match
+                and (
+                    not (snap.external or external or live_external)
+                    or builtin_ext_policies
+                )
                 and references <= snap.references
                 and external <= snap.external
                 and live_external <= snap.live_external
-                and all(
-                    m._source_binding is None
-                    or (
-                        (bp := snap.binding_permissions.get(id(m._source_binding)))
-                        is not None
-                        and bp[0] is m._source_binding
-                    )
-                    for m in messages
-                )
             ):
                 # Message copies from visual.for_messages() or context_manager.process()
                 # carry the same already-verified HistorySourceBinding identities.
                 # Re-apply filtering to the incoming transformed messages so visual
-                # parts and context compaction are preserved without re-running SQL.
+                # parts and context compaction are preserved without re-running SQL
+                # or re-walking _lineage_inputs.
                 reused_preflight = True
                 reused_allowed = [
                     True
@@ -1637,6 +1947,12 @@ class HistorySources:
                 result = _refresh_contact_history(
                     filter_history_messages(messages, reused_allowed)
                 )
+            else:
+                native_inputs, external_inputs = self._lineage_inputs(
+                    event, messages, scope, persona, conversation_id, record_exposure
+                )
+                references.update(native_inputs)
+                external.update(external_inputs)
             if reused_preflight:
                 checked = snap.checked
                 live_allowed = snap.live_allowed
@@ -1705,37 +2021,180 @@ class HistorySources:
                                         else ()
                                     )
                                     native_checks = _UniqueChecksList()
-                                    records = await self.sources.read_many_in_session(
-                                        session,
-                                        event,
-                                        references,
-                                        _checks=native_checks,
-                                        states_only=True,
+                                    timeline_needed = bool(
+                                        event.get_extra("_timeline_owner")
                                     )
+                                    # Read split authority versions inside this exact
+                                    # BEGIN snapshot so any revocation/policy/persona
+                                    # mutation invalidates cross-turn verdicts with
+                                    # zero staleness window.
+                                    tx_global_ver = None
+                                    tx_native_ver = None
+                                    tx_replay_ver = None
+                                    memo_key: tuple | None = None
+                                    memo_entry: _VerifiedRefMemo | None = None
+                                    memo_miss_reason: str | None = None
+                                    if not builtin_ext_policies:
+                                        memo_miss_reason = "custom_policy"
+                                    elif stale_words:
+                                        memo_miss_reason = "stale_words"
+                                    else:
+                                        versions = (
+                                            await self._verified_authority_version(
+                                                session
+                                            )
+                                        )
+                                        if versions is None:
+                                            memo_miss_reason = "no_triggers"
+                                        else:
+                                            (
+                                                tx_global_ver,
+                                                tx_native_ver,
+                                                tx_replay_ver,
+                                                schema,
+                                            ) = versions
+                                            memo_key = self._verified_ref_cache_key(
+                                                event,
+                                                scope,
+                                                persona,
+                                                desk_hub_ver,
+                                                ext_policies,
+                                            )
+                                            if memo_key is not None:
+                                                memo_key = (*memo_key, schema)
+                                                (
+                                                    memo_entry,
+                                                    memo_miss_reason,
+                                                ) = self._get_verified_ref_memo(
+                                                    memo_key,
+                                                    tx_native_ver,
+                                                    tx_replay_ver,
+                                                )
+                                            else:
+                                                memo_miss_reason = "cold"
+                                    # Current-turn injected/core/journal/adjacent refs
+                                    # are ALWAYS checked fresh against live DB state.
+                                    always_live_native = set(core) | set(journal) | set(adjacent)
+                                    if prepared is not None:
+                                        always_live_native.update(
+                                            (s.message_id, s.revision)
+                                            for s in prepared.sources
+                                        )
+                                    cached_native_ok: set[tuple[str, str]] = set()
+                                    if memo_entry is not None:
+                                        for ref in references:
+                                            if (
+                                                ref not in always_live_native
+                                                and ref in memo_entry.native_ok
+                                                and (
+                                                    not timeline_needed
+                                                    or ref in memo_entry.timeline_entries
+                                                )
+                                            ):
+                                                cached_native_ok.add(ref)
+                                    refs_to_read = (
+                                        references - cached_native_ok
+                                        if cached_native_ok
+                                        else references
+                                    )
+                                    records = (
+                                        await self.sources.read_many_in_session(
+                                            session,
+                                            event,
+                                            refs_to_read,
+                                            _checks=native_checks,
+                                            states_only=True,
+                                        )
+                                        if refs_to_read
+                                        else {}
+                                    )
+                                    history_external = external - injected
+                                    cached_ext_ok: set[SourceReference] = set()
+                                    ext_access_fn = self.sources.external_revision_access_in_session
+                                    supports_tainted_out = self._ext_access_supports_tainted_out(
+                                        ext_access_fn
+                                    )
+                                    if memo_entry is not None and supports_tainted_out:
+                                        cached_ext_ok = {
+                                            ref
+                                            for ref in history_external
+                                            if ref in memo_entry.ext_ok
+                                        }
+                                    hist_ext_to_check = (
+                                        history_external - cached_ext_ok
+                                        if cached_ext_ok
+                                        else history_external
+                                    )
+                                    # Merge external row prefetch across live_external
+                                    # and history_external so BFS runs once per tx.
+                                    prefetch_fn = getattr(
+                                        self.sources, "_prefetch_external_rows", None
+                                    )
+                                    if (
+                                        live_external
+                                        and hist_ext_to_check
+                                        and callable(prefetch_fn)
+                                    ):
+                                        combined_ext = [
+                                            (ref.namespace, ref.source_id, ref.revision)
+                                            for ref in (live_external | hist_ext_to_check)
+                                            if ref.scope == scope
+                                            and ref.persona_id == persona
+                                        ]
+                                        if combined_ext:
+                                            if self._callable_accepts_kwarg(
+                                                prefetch_fn, "event"
+                                            ):
+                                                await prefetch_fn(
+                                                    session,
+                                                    scope,
+                                                    persona,
+                                                    combined_ext,
+                                                    event=event,
+                                                )
+                                            else:
+                                                await prefetch_fn(
+                                                    session,
+                                                    scope,
+                                                    persona,
+                                                    combined_ext,
+                                                )
                                     live_allowed = (
-                                        await self.sources.external_revision_access_in_session(
+                                        await ext_access_fn(
                                             session, event, live_external
                                         )
                                         if live_external
                                         else {}
                                     )
-                                    history_external = external - injected
                                     replay_allowed = {
                                         ref: live_allowed[ref]
                                         for ref in injected
                                         if ref in live_allowed
                                     }
+                                    for ref in cached_ext_ok:
+                                        replay_allowed[ref] = True
                                     # The copied replay event carries the stricter replay
                                     # mode into every source policy for private and group
                                     # chats alike. Its policy is evaluated separately from
                                     # the strict current-event injection check above.
-                                    if history_external:
+                                    ext_tainted_out: set = set()
+                                    checked_hist_ext: dict = {}
+                                    if hist_ext_to_check:
                                         replay_event = self._history_replay_event(event)
-                                        replay_allowed.update(
-                                            await self.sources.external_revision_access_in_session(
-                                                session, replay_event, history_external
+                                        if supports_tainted_out:
+                                            checked_hist_ext = await ext_access_fn(
+                                                session,
+                                                replay_event,
+                                                hist_ext_to_check,
+                                                delivery_tainted_out=ext_tainted_out,
                                             )
-                                        )
+                                        else:
+                                            checked_hist_ext = await ext_access_fn(
+                                                session,
+                                                replay_event,
+                                                hist_ext_to_check,
+                                            )
+                                        replay_allowed.update(checked_hist_ext)
                                 finally:
                                     if (
                                         own_memo
@@ -1751,6 +2210,11 @@ class HistorySources:
                                             or cstats["policy_calls"]
                                         ):
                                             record_timing(event, cstats)
+                            delivery_checked = bool(
+                                session.info.get("_delivery_check_epoch")
+                                or ext_tainted_out
+                                or (call_memo or {}).get("native_delivery")
+                            )
                             native_replay = {}
 
                             async def replay_native(refs):
@@ -1805,6 +2269,9 @@ class HistorySources:
                                 and record.get("state") == "available"
                                 for ref, record in records.items()
                             }
+                            if cached_native_ok:
+                                for ref in cached_native_ok:
+                                    checked[ref] = native_authorized
                             if any(
                                 not checked.get(ref, False)
                                 for ref in self._native_injected_refs(
@@ -1881,9 +2348,95 @@ class HistorySources:
                                 from .turn_timeline import capture
 
                                 capture(event, session, self.sources, scope, records)
+                                if cached_native_ok and memo_entry is not None:
+                                    captured_tl = event.get_extra("_timeline_verified")
+                                    if (
+                                        isinstance(captured_tl, tuple)
+                                        and len(captured_tl) == 3
+                                    ):
+                                        tl_data = dict(captured_tl[2])
+                                    else:
+                                        tl_data = {}
+                                    for ref in cached_native_ok:
+                                        self._apply_timeline_entry(
+                                            event,
+                                            ref,
+                                            memo_entry.timeline_entries.get(ref),
+                                            tl_data,
+                                        )
+                                    event.set_extra(
+                                        "_timeline_verified",
+                                        (
+                                            scope,
+                                            event.get_extra("_trace_persona_id"),
+                                            tl_data,
+                                        ),
+                                    )
                                 timeline_snapshot = event.get_extra("_timeline_verified")
                                 if not record_exposure:
                                     event.set_extra("_timeline_verified", None)
+                            if (
+                                memo_key is not None
+                                and tx_native_ver is not None
+                                and tx_replay_ver is not None
+                                and native_authorized
+                                and builtin_ext_policies
+                                and not stale_words
+                            ):
+                                # A native ancestor can depend on live delivery
+                                # visibility or external sources even when the
+                                # history binding has no explicit external refs.
+                                delivery_refs = (call_memo or {}).get(
+                                    "native_delivery", ()
+                                )
+                                ext_dep_refs = (call_memo or {}).get(
+                                    "native_ext_deps", ()
+                                )
+                                native_add = [
+                                    ref
+                                    for ref, record in records.items()
+                                    if ref not in always_live_native
+                                    and ref not in delivery_refs
+                                    and ref not in ext_dep_refs
+                                    and record.get("state") == "available"
+                                ]
+                                timeline_add: dict = {}
+                                if native_add and callable(
+                                    getattr(
+                                        self.sources, "source_validation_rows", None
+                                    )
+                                ):
+                                    decoded_snap = (
+                                        self.sources.source_validation_rows(
+                                            session, "native_decoded"
+                                        )
+                                        or {}
+                                    )
+                                    for ref in native_add:
+                                        parsed = decoded_snap.get((scope, *ref))
+                                        if parsed:
+                                            timeline_add[ref] = (
+                                                self._extract_timeline_entry(parsed[0])
+                                            )
+                                ext_add = (
+                                    [
+                                        ref
+                                        for ref, ok in checked_hist_ext.items()
+                                        if ok
+                                        and ref not in ext_tainted_out
+                                        and ref not in live_external
+                                    ]
+                                    if supports_tainted_out and checked_hist_ext
+                                    else []
+                                )
+                                self._update_verified_ref_memo(
+                                    memo_key,
+                                    tx_native_ver,
+                                    tx_replay_ver,
+                                    native_add=native_add,
+                                    timeline_add=timeline_add,
+                                    ext_add=ext_add,
+                                )
                             from astrbot.core.utils.turn_timing import get_turn_timing
 
                             _t = get_turn_timing(event)
@@ -1905,6 +2458,26 @@ class HistorySources:
                                     "history_ext_refs_unique",
                                     len(external | live_external),
                                 )
+                                if cached_native_ok:
+                                    _t.record_counter(
+                                        "history_verified_native_hits",
+                                        len(cached_native_ok),
+                                    )
+                                if cached_ext_ok:
+                                    _t.record_counter(
+                                        "history_verified_ext_hits",
+                                        len(cached_ext_ok),
+                                    )
+                                if memo_miss_reason is not None:
+                                    _t.record_counter(
+                                        f"history_verified_memo_miss_{memo_miss_reason}",
+                                        1,
+                                    )
+                                if ext_tainted_out:
+                                    _t.record_counter(
+                                        "history_verified_memo_miss_delivery_tainted",
+                                        len(ext_tainted_out),
+                                    )
                     except SourceSnapshotChanged:
                         if not optimistic:
                             raise
@@ -1927,7 +2500,9 @@ class HistorySources:
                 and stamp_now is not None
                 and _authority_stamp_matches(self.database, stamp_now)
                 and not stale_words
-                and (not (external or live_external) or builtin_ext_policies)
+                and not delivery_checked
+                and tx_global_ver is not None
+                and builtin_ext_policies
             ):
                 turn_ctx.preflight_history = _PreflightHistorySnapshot(
                     sqlite_stamp=stamp_now,

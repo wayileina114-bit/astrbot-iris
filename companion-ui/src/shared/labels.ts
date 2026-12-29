@@ -86,15 +86,19 @@ export const INDEX_STATE_LABELS: Record<string, string> = {
 export const SAVE_STATE_LABELS: Record<string, string> = {
   saved: '已保存',
   saved_reload_failed: '已保存，但重载失败',
+  save_failed: '保存失败',
   available: '已同步',
   committed: '已提交',
   stale: '版本过期',
   conflict: '存在冲突',
   invalid: '校验未通过',
+  invalid_request: '请求参数无效',
+  invalid_value: '配置值无效',
+  unauthenticated: '登录状态已失效',
   unauthorized: '无权限',
   unavailable: '暂不可用',
   error: '异常',
-  unknown: '未知状态',
+  unknown: '结果待核对',
 };
 
 export const ERROR_CODE_LABELS: Record<string, string> = {

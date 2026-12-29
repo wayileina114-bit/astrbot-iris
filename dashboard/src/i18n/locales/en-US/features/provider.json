@@ -87,6 +87,9 @@
       "sessionSeparation": "Session isolation settings updated"
     },
     "error": {
+      "update": "Failed to update!",
+      "add": "Failed to add!",
+      "providerNotEnabled": "This provider is not enabled",
       "sessionSeparation": "Failed to get session isolation configuration",
       "fetchStatus": "Failed to get service provider status",
       "testError": "Test failed for {id}: {error}"

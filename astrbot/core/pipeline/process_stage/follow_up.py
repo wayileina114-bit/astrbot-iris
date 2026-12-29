@@ -47,6 +47,21 @@ def register_active_runner(umo: str, runner: AgentRunner) -> None:
         )
 
 
+def _has_explicit_callable(obj: object, name: str) -> bool:
+    """Return True only if ``name`` is explicitly defined as callable on ``obj``.
+
+    Avoids false positives on generic ``MagicMock`` instances where dynamic
+    ``getattr`` synthesizes attributes and would skip legacy fallback hooks.
+    """
+    inst_dict = getattr(obj, "__dict__", None)
+    if isinstance(inst_dict, dict) and name in inst_dict:
+        return callable(inst_dict[name])
+    for cls in type(obj).__mro__:
+        if name in cls.__dict__:
+            return callable(getattr(obj, name, None))
+    return False
+
+
 def unregister_active_runner(umo: str, runner: AgentRunner) -> None:
     if _ACTIVE_AGENT_RUNNERS.get(umo) is runner:
         _ACTIVE_AGENT_RUNNERS.pop(umo, None)
@@ -57,6 +72,9 @@ def unregister_active_runner(umo: str, runner: AgentRunner) -> None:
         )
         if runner_event is not None:
             active_event_registry.unregister_agent_stop_callback(runner_event)
+    if _has_explicit_callable(runner, "_close_follow_up_intake"):
+        runner._close_follow_up_intake()
+        return
     resolve = getattr(runner, "_resolve_unconsumed_follow_ups", None)
     if callable(resolve):
         resolve()
@@ -304,3 +322,25 @@ async def finalize_follow_up_capture(
         await _finish_follow_up_turn(capture.umo, capture.order_seq)
     elif not consumed_marked:
         await _mark_follow_up_consumed(capture.umo, capture.order_seq)
+
+
+async def wait_for_pending_follow_up_order(umo: str) -> None:
+    """Wait behind already-captured follow-up slots before acquiring session_lock.
+
+    Fast-paths in O(1) when ``umo`` has no active order slots. When earlier
+    captured follow-up tickets were just released (for example after intake
+    closed), an uncaptured message reserves the next FIFO slot so it cannot
+    overtake those tickets into ``session_lock``.
+    """
+    state = _FOLLOW_UP_ORDER_STATE.get(umo)
+    if not state:
+        return
+    statuses = state["statuses"]
+    assert isinstance(statuses, dict)
+    if not statuses:
+        return
+    order_seq = _allocate_follow_up_order(umo)
+    try:
+        await _activate_and_wait_follow_up_turn(umo, order_seq)
+    finally:
+        await asyncio.shield(_finish_follow_up_turn(umo, order_seq))

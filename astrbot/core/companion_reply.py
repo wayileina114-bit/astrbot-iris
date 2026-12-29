@@ -71,6 +71,7 @@ _FENCE_OPEN_RE = re.compile(
 _LITERAL_NL_TOKEN_RE = re.compile(
     r"(?:\\r)?\\n(?![a-z_]|(?:Leftarrow|Rightarrow|Leftrightarrow|VDash|Vdash)(?![a-zA-Z]))"
 )
+_LITERAL_NL_SUB_RE = re.compile(r"(?:\\r)?\\n")
 _DOUBLE_LITERAL_NL_ABORT_RE = re.compile(
     r"(?:\\r)?\\n[ \t]*(?:\\r)?\\n(?![a-zA-Z])"
 )
@@ -141,16 +142,62 @@ def _is_ambiguous_nl_tail(rem: str) -> bool:
     return False
 
 
-def _scan_public_prose(text: str, *, final: bool) -> str:
-    """Unescape double-escaped prose newlines while preserving code, math and paths."""
-    if not text:
-        return ""
-    out: list[str] = []
-    index = 0
+def _scan_public_prose_from(
+    text: str,
+    *,
+    start: int,
+    final: bool,
+    out_ends_nl: bool,
+    open_fence_close_re: re.Pattern[str] | None,
+) -> tuple[str, int, bool, re.Pattern[str] | None]:
+    """Incrementally scan public prose from a cursor without rescanning committed prefixes.
+
+    Args:
+        text: Accumulated raw public prose buffer.
+        start: Character offset where uncommitted scanning resumes.
+        final: Whether no further deltas will arrive.
+        out_ends_nl: Whether the previously committed output ended with a newline.
+        open_fence_close_re: Closing fence pattern when resuming inside an open code fence.
+
+    Returns:
+        Tuple of ``(emitted_piece, next_cursor, next_out_ends_nl, next_open_fence_close_re)``.
+    """
     length = len(text)
+    if start >= length:
+        return "", start, out_ends_nl, open_fence_close_re
+    out: list[str] = []
+    index = start
+    active_fence = open_fence_close_re
+
+    if active_fence is not None:
+        pos = index
+        closed_fence = False
+        while pos < length:
+            line_nl = text.find("\n", pos)
+            if line_nl == -1:
+                if final:
+                    out.append(text[pos:])
+                    pos = length
+                    closed_fence = True
+                break
+            is_close = active_fence.match(text, pos) is not None
+            out.append(text[pos : line_nl + 1])
+            pos = line_nl + 1
+            if is_close:
+                closed_fence = True
+                break
+        index = pos
+        if closed_fence:
+            active_fence = None
+        elif not final:
+            next_ends_nl = out[-1].endswith("\n") if out else out_ends_nl
+            return "".join(out), index, next_ends_nl, active_fence
+
     while index < length:
-        at_line_start = index == 0 or text[index - 1] == "\n" or (
-            bool(out) and out[-1].endswith("\n")
+        at_line_start = (
+            index == 0
+            or text[index - 1] == "\n"
+            or (out[-1].endswith("\n") if out else out_ends_nl)
         )
         if at_line_start and text[index] in (" ", "`", "~"):
             nl_pos = text.find("\n", index)
@@ -186,6 +233,7 @@ def _scan_public_prose(text: str, *, final: bool) -> str:
                             break
                     index = pos
                     if not closed_fence and not final:
+                        active_fence = close_re
                         break
                     continue
 
@@ -375,13 +423,28 @@ def _scan_public_prose(text: str, *, final: bool) -> str:
                 out.append(text[index:end])
                 index = end
                 continue
-            out.append(re.sub(r"(?:\\r)?\\n", "\n", text[index:end]))
+            out.append(_LITERAL_NL_SUB_RE.sub("\n", text[index:end]))
             index = end
             continue
 
         out.append(char)
         index += 1
-    return "".join(out)
+    next_ends_nl = out[-1].endswith("\n") if out else out_ends_nl
+    return "".join(out), index, next_ends_nl, active_fence
+
+
+def _scan_public_prose(text: str, *, final: bool) -> str:
+    """Unescape double-escaped prose newlines while preserving code, math and paths."""
+    if not text:
+        return ""
+    emitted, _, _, _ = _scan_public_prose_from(
+        text,
+        start=0,
+        final=final,
+        out_ends_nl=False,
+        open_fence_close_re=None,
+    )
+    return emitted
 
 
 def unescape_public_prose(text: str) -> str:
@@ -394,21 +457,35 @@ class PublicProseUnescaper:
 
     def __init__(self) -> None:
         self._raw = ""
-        self._emitted = ""
+        self._cursor = 0
+        self._out_ends_nl = False
+        self._open_fence_close_re: re.Pattern[str] | None = None
 
     def feed(self, delta: str) -> str:
         if not delta:
             return ""
         self._raw += delta
-        current = _scan_public_prose(self._raw, final=False)
-        piece = current[len(self._emitted) :]
-        self._emitted = current
+        piece, self._cursor, self._out_ends_nl, self._open_fence_close_re = (
+            _scan_public_prose_from(
+                self._raw,
+                start=self._cursor,
+                final=False,
+                out_ends_nl=self._out_ends_nl,
+                open_fence_close_re=self._open_fence_close_re,
+            )
+        )
         return piece
 
     def finish(self) -> str:
-        current = _scan_public_prose(self._raw, final=True)
-        piece = current[len(self._emitted) :]
-        self._emitted = current
+        piece, self._cursor, self._out_ends_nl, self._open_fence_close_re = (
+            _scan_public_prose_from(
+                self._raw,
+                start=self._cursor,
+                final=True,
+                out_ends_nl=self._out_ends_nl,
+                open_fence_close_re=self._open_fence_close_re,
+            )
+        )
         return piece
 
 

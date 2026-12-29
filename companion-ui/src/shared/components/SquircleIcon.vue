@@ -52,13 +52,13 @@ withDefaults(
 .tone-slate { background: linear-gradient(155deg, var(--bg-elevated), var(--bg-surface)); color: var(--text-secondary); border-color: var(--border-subtle); }
 
 .is-solid { color: #ffffff; border-color: rgba(255, 255, 255, 0.18); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28); }
-.is-solid.tone-cobalt { background: linear-gradient(145deg, #60a5fa, #2563eb); }
-.is-solid.tone-cyan { background: linear-gradient(145deg, #22d3ee, #0891b2); }
-.is-solid.tone-emerald { background: linear-gradient(145deg, #34d399, #059669); }
-.is-solid.tone-amber { background: linear-gradient(145deg, #fbbf24, #d97706); }
-.is-solid.tone-rose { background: linear-gradient(145deg, #fb7185, #e11d48); }
-.is-solid.tone-violet { background: linear-gradient(145deg, #a78bfa, #7c3aed); }
-.is-solid.tone-indigo { background: linear-gradient(145deg, #818cf8, #4f46e5); }
-.is-solid.tone-pink { background: linear-gradient(145deg, #f472b6, #db2777); }
-.is-solid.tone-slate { background: linear-gradient(145deg, #64748b, #334155); }
+.is-solid.tone-cobalt { background: linear-gradient(145deg, #2563eb, #1d4ed8); }
+.is-solid.tone-cyan { background: linear-gradient(145deg, #0e7490, #155e75); }
+.is-solid.tone-emerald { background: linear-gradient(145deg, #047857, #065f46); }
+.is-solid.tone-amber { background: linear-gradient(145deg, #b45309, #92400e); }
+.is-solid.tone-rose { background: linear-gradient(145deg, #be123c, #9f1239); }
+.is-solid.tone-violet { background: linear-gradient(145deg, #6d28d9, #5b21b6); }
+.is-solid.tone-indigo { background: linear-gradient(145deg, #4338ca, #3730a3); }
+.is-solid.tone-pink { background: linear-gradient(145deg, #be185d, #9d174d); }
+.is-solid.tone-slate { background: linear-gradient(145deg, #475569, #334155); }
 </style>

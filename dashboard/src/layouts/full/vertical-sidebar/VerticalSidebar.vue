@@ -4,7 +4,12 @@ import { useRoute } from 'vue-router';
 import { useCustomizerStore } from '../../../stores/customizer';
 import { useMobileDrawerStore } from '@/stores/mobileDrawer';
 import { useI18n } from '@/i18n/composables';
-import sidebarItems, { ENGINE_GROUP_KEY, EXTENSION_GROUP_KEY } from './sidebarItem';
+import sidebarItems, {
+  CHAT_GROUP_KEY,
+  STUDY_GROUP_KEY,
+  SETTINGS_GROUP_KEY,
+  EXTENSION_GROUP_KEY,
+} from './sidebarItem';
 import NavItem from './NavItem.vue';
 import { usePluginSidebarItems } from '@/composables/usePluginSidebarItems';
 import { useDisplay } from 'vuetify';
@@ -16,22 +21,26 @@ const { t, locale } = useI18n();
 const route = useRoute();
 
 const DOMAIN_FALLBACK_EN = {
-  'core.navigation.groups.companion': 'Companion & Chat',
-  'core.navigation.groups.soul': 'Soul & Skills',
-  'core.navigation.groups.engine': 'Engine & Ops',
+  [CHAT_GROUP_KEY]: 'Chat',
+  [STUDY_GROUP_KEY]: 'Study',
+  [SETTINGS_GROUP_KEY]: 'Settings',
+  [EXTENSION_GROUP_KEY]: 'Extensions & Data',
 };
 
 function sectionHeaderLabel(header) {
   if (!header?.header) return '';
   if (header.isRawHeader) return header.header;
+  const translated = t(header.header);
+  if (translated && !translated.startsWith('[MISSING:') && translated !== header.header) {
+    return translated;
+  }
   if (header.headerFallback) {
     if (String(locale.value || '').startsWith('zh')) {
       return header.headerFallback;
     }
     return DOMAIN_FALLBACK_EN[header.header] || header.headerFallback;
   }
-  const translated = t(header.header);
-  return translated.startsWith('[MISSING:') ? header.header : translated;
+  return header.header;
 }
 
 const customizer = useCustomizerStore();
@@ -39,27 +48,63 @@ const mobileDrawer = useMobileDrawerStore();
 const commonStore = useCommonStore();
 const { pluginItems, pluginGroups } = usePluginSidebarItems();
 
+function isStudyPluginItem(item) {
+  const id = item?.pluginInfo?.id || (typeof item?.value === 'string' ? item.value.replace(/^plugin:/, '') : '');
+  return id === 'astrbot_plugin_cat_companion';
+}
+
 function buildSidebarMenu() {
-  // Insert plugin pages cleanly inside the "灵魂与能力" (extensions) domain
-  // before the "引擎与运维" group so domain grouping stays accurate.
-  const tail = groupByPlugin.value
+  // Place companion study plugin pages inside "书房" (Study) and all other plugin
+  // pages inside "扩展与数据" (Extensions & Data) to keep the 4-group IA cohesive.
+  const pluginEntries = groupByPlugin.value
     ? pluginGroups.value
     : (pluginItems.value?.children ?? []);
-  const engineIdx = sidebarItems.findIndex((item) => item.header === ENGINE_GROUP_KEY);
-  if (engineIdx >= 0 && tail.length) {
-    return [
-      ...sidebarItems.slice(0, engineIdx),
-      ...tail,
-      ...sidebarItems.slice(engineIdx),
-    ];
+  const studyPlugins = pluginEntries.filter(isStudyPluginItem);
+  const otherPlugins = pluginEntries.filter((item) => !isStudyPluginItem(item));
+
+  const settingsIdx = sidebarItems.findIndex((item) => item.header === SETTINGS_GROUP_KEY);
+  const result = settingsIdx >= 0 && studyPlugins.length
+    ? [
+        ...sidebarItems.slice(0, settingsIdx),
+        ...studyPlugins,
+        ...sidebarItems.slice(settingsIdx),
+      ]
+    : [...sidebarItems, ...studyPlugins];
+
+  return otherPlugins.length ? [...result, ...otherPlugins] : result;
+}
+
+function safeReadLocalStorage(key, fallback = null) {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : fallback;
+  } catch {
+    return fallback;
   }
-  return [...sidebarItems, ...tail];
+}
+
+function safeWriteLocalStorage(key, value) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage restrictions.
+  }
+}
+
+function safeReadLocalJsonArray(key) {
+  try {
+    const parsed = JSON.parse(safeReadLocalStorage(key, '[]') || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 // Group plugin views by plugin under the extensions group; off by default.
-const groupByPlugin = ref(localStorage.getItem('sidebar_group_by_plugin') === '1');
+const groupByPlugin = ref(safeReadLocalStorage('sidebar_group_by_plugin') === '1');
 watch(groupByPlugin, (val) => {
-  localStorage.setItem('sidebar_group_by_plugin', val ? '1' : '0');
+  safeWriteLocalStorage('sidebar_group_by_plugin', val ? '1' : '0');
   sidebarMenu.value = buildSidebarMenu();
   openedItems.value = sanitizeOpenedItems(openedItems.value, sidebarMenu.value);
 });
@@ -99,9 +144,9 @@ function getInitialOpenedItems(menuItems) {
 const sidebarMenu = shallowRef(buildSidebarMenu());
 
 // Collapsed group headers, persisted across sessions.
-const collapsedGroups = ref(JSON.parse(localStorage.getItem('sidebar_collapsed_groups') || '[]'));
+const collapsedGroups = ref(safeReadLocalJsonArray('sidebar_collapsed_groups'));
 watch(collapsedGroups, (val) => {
-  localStorage.setItem('sidebar_collapsed_groups', JSON.stringify(val));
+  safeWriteLocalStorage('sidebar_collapsed_groups', JSON.stringify(val));
 }, { deep: true });
 
 function toggleGroup(header) {
@@ -114,9 +159,9 @@ function toggleGroup(header) {
 }
 
 // Pinned items (by `to`), lifted to the top of the sidebar; persisted locally.
-const pinnedItems = ref(JSON.parse(localStorage.getItem('sidebar_pinned_items') || '[]'));
+const pinnedItems = ref(safeReadLocalJsonArray('sidebar_pinned_items'));
 watch(pinnedItems, (val) => {
-  localStorage.setItem('sidebar_pinned_items', JSON.stringify(val));
+  safeWriteLocalStorage('sidebar_pinned_items', JSON.stringify(val));
 }, { deep: true });
 
 function togglePin(item) {
@@ -149,7 +194,7 @@ const extensionTos = computed(() => {
 // 侧边栏分组展开状态持久化
 const openedItems = ref(getInitialOpenedItems(sidebarMenu.value));
 watch(openedItems, (val) => {
-  localStorage.setItem('sidebar_openedItems', JSON.stringify(sanitizeOpenedItems(val, sidebarMenu.value)));
+  safeWriteLocalStorage('sidebar_openedItems', JSON.stringify(sanitizeOpenedItems(val, sidebarMenu.value)));
 }, { deep: true });
 
 // 当插件项变化时（如插件启用/停用），刷新菜单

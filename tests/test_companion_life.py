@@ -2,23 +2,96 @@
 
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
+import pytest_asyncio
 
-pytest.importorskip(
-    "tests.test_companion_plugin_adapter",
-    reason="External upstream test harness module not bundled in core snapshot",
-)
-from tests.test_companion_plugin_adapter import (
-    isolated_registration as isolated_registration,
-)
-from tests.test_companion_proactive_schedule import planner as planner
-from tests.test_source_authority import event_factory as event_factory
-from tests.test_source_authority import sources as sources
+from tests.iris_stage2.test_live_autonomy_recovery import owner_runtime, seed_owner
+from tests.iris_stage2.test_qq_turn import _make_qq_event
 
 NOW = datetime(2026, 11, 26, 11, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+
+@pytest_asyncio.fixture
+async def sources(tmp_path, monkeypatch):
+    async with owner_runtime(tmp_path, monkeypatch) as (schedule, wire, clock, _):
+        ctx = schedule.context
+        platform = ctx.platform_manager.platform_insts[0]
+        ctx.get_platform_inst = lambda pid: platform if pid == "default" else None
+        ctx.persona_manager.resolve_selected_persona = AsyncMock(
+            return_value=("Gemini", {}, False, False)
+        )
+        original = wire.call_action
+
+        async def offline_action(action, **params):
+            if action == "get_login_info":
+                return {"user_id": 100}
+            return await original(action, **params)
+
+        wire.call_action = offline_action
+        yield SimpleNamespace(
+            manager=ctx.sources,
+            database=ctx.companion.database,
+            context=ctx,
+            schedule=schedule,
+            wire=wire,
+            clock=clock,
+        )
+
+
+@pytest_asyncio.fixture
+async def media_host(sources, tmp_path):
+    from astrbot.core.companion.actions import HostActions
+    from astrbot.core.source_images import SourceImages
+    from astrbot.core.source_visuals import SourceVisuals
+
+    ctx = sources.context
+    ctx.companion_actions = HostActions(ctx.companion)
+    ctx.companion_images = SourceImages(ctx.sources, root=tmp_path / "images")
+    ctx.companion_visual = SourceVisuals(ctx, ctx.companion_images)
+    try:
+        yield ctx
+    finally:
+        await ctx.companion_visual.close()
+        await ctx.companion_images.close()
+        await ctx.companion_actions.close()
+
+
+@pytest.fixture
+def event_factory(sources):
+    import json
+
+    def make_event(
+        *, sender="200", group=None, identity="1", body="Hello", timestamp=None
+    ):
+        kind = "GroupMessage" if group else "FriendMessage"
+        domain = json.dumps(
+            ["aiocqhttp", "default", "500", "cat", kind, group or sender],
+            separators=(",", ":"),
+        )
+        event = _make_qq_event(
+            sources.context, domain, message_id=identity, sender_id=sender, text=body
+        )
+        event.get_self_id = lambda: "500"
+        event.message_obj.raw_message["self_id"] = "500"
+        event.set_extra("_trace_persona_id", "cat")
+        if timestamp is not None:
+            event.message_obj.timestamp = timestamp
+        return event
+
+    return make_event
+
+
+@pytest_asyncio.fixture
+async def planner(sources):
+    ctx, schedule, clock = sources.context, sources.schedule, sources.clock
+    await seed_owner(schedule, clock[0])
+    ctx.companion_scheduler = SimpleNamespace(arm=AsyncMock(return_value="offline-job"))
+    await schedule.initialize()
+    schedule._llm_call = AsyncMock()
+    return SimpleNamespace(context=ctx, schedule=schedule, model=schedule._llm_call)
 
 
 @pytest.mark.asyncio
@@ -31,7 +104,7 @@ async def test_durable_life_across_days(sources):
         update_life_interests,
     )
 
-    database = sources[1]
+    database = sources.database
     first = await update_life_interests(database, add="Baking")
     assert first["active_interests"][0]["topic"] == "Baking"
     await save_life_state(
@@ -94,8 +167,10 @@ async def test_completed_digital_artifacts(
 ):
     from astrbot.core.companion.life import append_life_entry, execute_life_action
 
-    database = sources[1]
-    await append_life_entry(database, {"entry_id": "actual", "kind": "create_art"})
+    database = sources.database
+    await append_life_entry(
+        database, {"entry_id": "actual", "kind": "live_activity", "title": "A sketch"}
+    )
     call = AsyncMock(return_value=receipt)
     context = SimpleNamespace(
         companion=SimpleNamespace(database=database),
@@ -118,7 +193,7 @@ async def test_open_ended_rhythm_does_not_claim_delivery(sources):
     from astrbot.core.companion.life import execute_life_action, list_life_entries
 
     context = SimpleNamespace(
-        companion=SimpleNamespace(database=sources[1]),
+        companion=SimpleNamespace(database=sources.database),
         companion_configuration={"proactive": {}},
     )
     moment = await execute_life_action(
@@ -164,7 +239,7 @@ async def test_open_ended_rhythm_does_not_claim_delivery(sources):
     assert speak["entry"]["kind"] == "proactive_reachout"
     assert speak["entry"]["outcome"] == "dispatched"
     assert speak["entry"]["grounding"] == "personal_rhythm"
-    assert len(await list_life_entries(sources[1])) == 5
+    assert len(await list_life_entries(sources.database)) == 5
 
 
 @pytest.mark.asyncio
@@ -190,31 +265,36 @@ async def test_proactive_life_runs_during_speech_cooldown_and_loads_persona(
         }
     )
     assert await planner.schedule.run_once(force=True) == "live_activity"
+    planner.context.companion_scheduler.arm.assert_awaited_once()
     request = planner.model.await_args.kwargs
     assert "curious about unusual recipes" in request["system_prompt"]
     payload = json.loads(request["prompt"])
     assert "speak" not in payload["available_life_actions"]
     assert payload["life_entries"][0]["kind"] == "proactive_reachout"
-    entries = await list_life_entries(sources[1], kinds="live_activity")
+    assert not await list_life_entries(sources.database, kinds="live_activity")
+    entries = await list_life_entries(
+        sources.database, kinds="live_activity", include_owner_scene=True
+    )
     assert entries[0]["location"] == "Kitchen"
 
 
 @pytest.mark.asyncio
 async def test_life_context_reaches_chat_and_the_memory_tool(sources, event_factory):
-    from tests.test_companion_hooks import hooks_for
 
     from astrbot.core.companion.life import append_life_entry, save_life_state
     from astrbot.core.companion.memory_tools import CompanionMemoryTools
     from astrbot.core.provider.entities import ProviderRequest
 
-    event = event_factory()
+    event = event_factory(sender="201")
     event.set_extra("_trace_persona_id", "cat")
-    await sources[0].record(sources[0].freeze(event))
-    hooks = hooks_for(sources)
-    await save_life_state(sources[1], {"location": "Kitchen"})
-    await append_life_entry(sources[1], {"title": "A loaf", "kind": "live_activity"})
+    await sources.manager.record(sources.manager.freeze(event))
+    hooks = sources.context.companion_hooks
+    await save_life_state(sources.database, {"location": "Kitchen"})
     await append_life_entry(
-        sources[1], {"thought": "Confidential journal", "kind": "journal"}
+        sources.database, {"title": "A loaf", "kind": "live_activity"}
+    )
+    await append_life_entry(
+        sources.database, {"thought": "Confidential journal", "kind": "journal"}
     )
     request = ProviderRequest(prompt="What happened today?")
     try:
@@ -236,19 +316,22 @@ async def test_life_context_reaches_chat_and_the_memory_tool(sources, event_fact
 
 @pytest.mark.asyncio
 async def test_qzone_publication_reads_public_life_entries(sources, event_factory):
-    from tests.test_companion_hooks import hooks_for
 
     from astrbot.core.companion.life import append_life_entry
     from astrbot.core.external_qzone.generation import publication_context
 
     event = event_factory()
     event.set_extra("_trace_persona_id", "cat")
-    hooks = hooks_for(sources)
-    hooks.context.sources = sources[0]
-    await append_life_entry(sources[1], {"title": "A loaf", "kind": "live_activity"})
-    await append_life_entry(sources[1], {"thought": "Private note", "kind": "journal"})
+    hooks = sources.context.companion_hooks
+    hooks.context.sources = sources.manager
     await append_life_entry(
-        sources[1],
+        sources.database, {"title": "A loaf", "kind": "live_activity"}
+    )
+    await append_life_entry(
+        sources.database, {"thought": "Private note", "kind": "journal"}
+    )
+    await append_life_entry(
+        sources.database,
         {"title": "Unconfirmed upload", "kind": "create_art", "outcome": "failed"},
     )
     try:
@@ -265,8 +348,6 @@ async def test_diary_backfill_supports_lived_day_with_one_unreflected_owner_mess
     import json
     from datetime import timedelta
 
-    from tests.test_companion_hooks import hooks_for
-
     from astrbot.core.companion.life import append_life_entry
     from astrbot.core.provider.entities import ProviderRequest
 
@@ -279,12 +360,12 @@ async def test_diary_backfill_supports_lived_day_with_one_unreflected_owner_mess
         timestamp=int(yesterday.timestamp()),
     )
     event.set_extra("_trace_persona_id", "cat")
-    await sources[0].record(sources[0].freeze(event))
-    hooks = hooks_for(sources)
+    await sources.manager.record(sources.manager.freeze(event))
+    hooks = sources.context.companion_hooks
     authority = hooks.context.companion
     authority.context.companion_configuration = {"identity": {"owner_ids": [200]}}
     await append_life_entry(
-        sources[1],
+        sources.database,
         {
             "title": "Made a loaf",
             "kind": "live_activity",
@@ -321,15 +402,47 @@ async def test_diary_backfill_supports_lived_day_with_one_unreflected_owner_mess
 
 @pytest.mark.asyncio
 async def test_real_draft_store_saves_one_reviewable_life_draft_without_post(
-    sources, event_factory, isolated_registration
+    sources, media_host
 ):
-    from tests.test_host_qzone_drafts import draft_host
+    import httpx
 
     from astrbot.core.companion.life import append_life_entry, execute_life_action
+    from astrbot.core.external_qzone.actions import HostQzoneActions
+    from astrbot.core.external_qzone.automation import HostQzoneAutomation
+    from astrbot.core.external_qzone.service import HostQzoneService
+    from astrbot.core.provider.entities import ProviderRequest
+    from tests.iris_stage2.test_qq_turn import OWNER_DM, OWNER_ID
 
-    async with draft_host(sources, event_factory) as host:
+    ctx = media_host
+    ctx.companion_configuration["qzone"] = {
+        "admin_uins": [OWNER_ID],
+        "life_publish": {"mode": "draft"},
+    }
+    ctx.cron_manager = MagicMock(
+        _native_handlers={}, list_jobs=AsyncMock(return_value=[])
+    )
+    posts = []
+
+    async def endpoint(request):
+        posts.append(request)
+        raise AssertionError("Unexpected publication")
+
+    service = HostQzoneService(ctx, transport=httpx.MockTransport(endpoint))
+    await service.initialize()
+    actions = HostQzoneActions(service)
+    automation = HostQzoneAutomation(actions)
+    automation.reconcile = AsyncMock()
+    try:
+        await automation.initialize()
+        drafts = automation.publication.drafts
+        event = _make_qq_event(
+            ctx, OWNER_DM, message_id="draft", sender_id=OWNER_ID, text="Review"
+        )
+        await ctx.sources.record(ctx.sources.freeze(event))
+        await ctx.companion_hooks.prepare(event, ProviderRequest(prompt="Review"))
+        assert (await drafts.list(event))["drafts"] == []
         source = await append_life_entry(
-            sources[1], {"kind": "live_activity", "title": "Freshly baked bread"}
+            sources.database, {"kind": "live_activity", "title": "Freshly baked bread"}
         )
         decision = {
             "action": "draft_qzone",
@@ -338,50 +451,95 @@ async def test_real_draft_store_saves_one_reviewable_life_draft_without_post(
                 "source_entry_id": source["entry_id"],
             },
         }
-        first = await execute_life_action(host.context, decision)
+        first = await execute_life_action(ctx, decision)
         assert first["outcome"] == "draft_qzone"
         draft_id = first["entry"]["artifacts"][0]["draft_id"]
-        second = await execute_life_action(host.context, decision)
+        second = await execute_life_action(ctx, decision)
         assert second["entry"]["artifacts"][0]["draft_id"] == draft_id
-        stored = await host.drafts.read(host.event, draft_id)
+        stored = await drafts.read(event, draft_id)
         assert stored["draft"]["state"] == "pending"
         assert stored["draft"]["content"] == "I baked bread this afternoon."
-        assert len((await host.drafts.list(host.event))["drafts"]) == 2
-        assert host.draft_posts == []
+        assert len((await drafts.list(event))["drafts"]) == 1
+        assert not posts
+    finally:
+        await automation.close()
+        await actions.close()
+        await service.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["draw", "selfie"])
 async def test_native_drawing_prepares_real_local_pixels_without_a_chat_event(
-    sources, event_factory, tmp_path, monkeypatch, mode
+    sources, tmp_path, mode
 ):
     from pathlib import Path
 
-    from tests.test_host_drawing_business import drawing_host
+    import httpx
 
+    from astrbot.core.companion.drawing import HostDrawing
     from astrbot.core.companion.life import execute_life_action
+    from astrbot.core.source_images import SourceImages
+    from tests.iris_stage2.test_owner_artwork_choice import _PNG
 
-    context, event, _, _, requests, _ = await drawing_host(
-        sources, event_factory, tmp_path, monkeypatch
-    )
-    result = await execute_life_action(
-        context,
-        {
-            "action": "create_art",
-            "action_params": {"prompt": "Painting in the kitchen", "mode": mode},
-            "life_state": {
-                "things_to_share": [{"summary": "A painting", "target_hint": "owner"}]
-            },
+    context, wire = sources.context, sources.wire
+    requests = []
+
+    async def endpoint(request):
+        requests.append(request)
+        return httpx.Response(200, json={"data": [{"b64_json": _PNG}]})
+
+    context.companion_configuration["drawing"] = {
+        "providers": [
+            {
+                "id": "illustration",
+                "api_type": "openai_image",
+                "base_url": "https://drawing.invalid/v1",
+                "model": "offline",
+                "default_size": "1024x1024",
+                "timeout": 5,
+                "api_key": "offline",
+            }
+        ],
+        "router_config": {
+            "chain_text2img": "illustration",
+            "chain_selfie": "illustration",
         },
+        "persona_config": {"persona_selfie_prompt": "Exact configured appearance"},
+    }
+    images = context.companion_images = SourceImages(
+        sources.manager,
+        root=tmp_path / "images",
+        transport=httpx.MockTransport(endpoint),
     )
+    drawing = context.companion_drawing = HostDrawing(
+        context, actions=object(), images=images
+    )
+    drawing.initialize()
+    try:
+        result = await execute_life_action(
+            context,
+            {
+                "action": "create_art",
+                "action_params": {"prompt": "Painting in the kitchen", "mode": mode},
+                "life_state": {
+                    "things_to_share": [
+                        {"summary": "A painting", "target_hint": "owner"}
+                    ]
+                },
+            },
+        )
+    finally:
+        await drawing.close()
+        await images.close()
     assert result["outcome"] == "create_art"
     assert result["entry"]["target_hint"] == "owner"
-    assert Path(result["entry"]["artifacts"][0]["path"]).is_file()
+    image = Path(result["entry"]["artifacts"][0]["path"])
+    assert image.is_file() and image.resolve().is_relative_to(tmp_path.resolve())
     assert len(requests) == 1 and requests[0].method == "POST"
     assert b"Painting in the kitchen" in requests[0].content
     if mode == "selfie":
         assert b"Exact configured appearance" in requests[0].content
-    event.bot.send_group_msg.assert_not_awaited()
+    assert not wire.sends
 
 
 @pytest.mark.asyncio
@@ -404,24 +562,22 @@ async def test_native_search_projects_public_protocol_results(sources):
                 "result": {
                     "content": [{"type": "text", "text": "Search finished"}],
                     "structuredContent": {
-                        "web": {
-                            "results": [
-                                {
-                                    "title": "Loaves",
-                                    "description": "A useful article",
-                                    "url": "https://example.org/loaf?token=private",
-                                },
-                            ]
-                        }
+                        "webResults": [
+                            {
+                                "title": "Loaves",
+                                "description": "A useful article",
+                                "url": "https://example.org/loaf?token=private",
+                            },
+                        ]
                     },
                 },
             },
         )
 
     context = SimpleNamespace(
-        companion=SimpleNamespace(database=sources[1]),
-        sources=sources[0],
-        companion_configuration={"search": {}},
+        companion=SimpleNamespace(database=sources.database),
+        sources=sources.manager,
+        companion_configuration={"search": {"api_key": "offline"}},
     )
     search = HostSearch(context, transport=httpx.MockTransport(reply))
     search.initialize()
@@ -453,7 +609,7 @@ async def test_action_limit_serializes_concurrent_wakes_and_resets_the_next_day(
         return_value=[{"title": "A loaf", "url": "https://example.org/loaf"}]
     )
     context = SimpleNamespace(
-        companion=SimpleNamespace(database=sources[1]),
+        companion=SimpleNamespace(database=sources.database),
         companion_configuration={"proactive": {"life_daily_action_limit": 1}},
         companion_search=SimpleNamespace(search_for_life=search),
     )
@@ -462,7 +618,7 @@ async def test_action_limit_serializes_concurrent_wakes_and_resets_the_next_day(
         execute_life_action(context, decision, now=NOW),
         execute_life_action(context, decision, now=NOW),
     )
-    assert {first["outcome"], second["outcome"]} == {"explore_web", "rest"}
+    assert {first["outcome"], second["outcome"]} == {"explore_web", "daily_limit"}
     assert search.await_count == 1
     next_day = await execute_life_action(context, decision, now=NOW + timedelta(days=1))
     assert next_day["outcome"] == "explore_web"
@@ -471,15 +627,15 @@ async def test_action_limit_serializes_concurrent_wakes_and_resets_the_next_day(
 
 @pytest.mark.asyncio
 async def test_native_pixiv_enforces_general_audience_and_preserves_public_metadata(
-    sources, event_factory
+    media_host,
 ):
     import httpx
-    from tests.test_host_pixiv_service import pixiv_host
 
     from astrbot.core.companion.life import execute_life_action
+    from astrbot.core.external_pixiv.service import HostPixivService
 
-    service, context, _, _, _ = await pixiv_host(sources, event_factory)
-    await service.client.aclose()
+    context = media_host
+    context.companion_configuration["pixiv"] = {}
 
     def reply(request):
         assert request.url.host == "api.lolicon.app"
@@ -508,7 +664,8 @@ async def test_native_pixiv_enforces_general_audience_and_preserves_public_metad
             },
         )
 
-    service.client = httpx.AsyncClient(transport=httpx.MockTransport(reply))
+    service = HostPixivService(context, transport=httpx.MockTransport(reply))
+    await service.initialize()
     try:
         result = await execute_life_action(
             context, {"action": "explore_pixiv", "action_params": {"tag": "cloud"}}
@@ -545,7 +702,7 @@ async def test_chat_sync_scoped_shares_midnight_carryover_and_search(
         sync_life_from_chat,
     )
 
-    db = sources[1]
+    db = sources.database
     config = {
         "identity": {"enabled": True, "owner_ids": ["100"]},
         "proactive": {"life_enabled": True, "life_inject_into_chat": True},
@@ -654,12 +811,13 @@ async def test_owner_private_context_extracts_dossier_and_respects_isolation(
     from datetime import timedelta
 
     from astrbot.core.companion.life import (
-        build_life_wake_context,
+        _owner_private_context,
+        load_life_wake_inputs,
         sync_life_from_chat,
     )
     from astrbot.core.db.po import CompanionHead, CompanionRevision, SourceHead
 
-    db = sources[1]
+    db = sources.database
     owner_domain = '["aiocqhttp","instance","999","Gemini","FriendMessage","100"]'
     owner_scope = '["aiocqhttp","instance","999","FriendMessage","100"]'
     yesterday = (NOW - timedelta(days=1)).date().isoformat()
@@ -753,7 +911,7 @@ async def test_owner_private_context_extracts_dossier_and_respects_isolation(
             )
         await session.commit()
 
-    await sync_life_from_chat(
+    owner_state = await sync_life_from_chat(
         db,
         {"proactive": {"life_enabled": True}},
         life_update={"mood": "安稳"},
@@ -775,9 +933,16 @@ async def test_owner_private_context_extracts_dossier_and_respects_isolation(
 
     validate_source = AsyncMock(wraps=diary._sources_valid)
     monkeypatch.setattr(diary, "_sources_valid", validate_source)
-    wake = await build_life_wake_context(context, now=NOW)
+    context.persona_id = "Gemini"
+    private_ctx, domains = await _owner_private_context(
+        context, NOW.date().isoformat(), yesterday, NOW, owner_state
+    )
+    assert domains == [owner_domain]
     assert validate_source.await_count == 7
-    private_ctx = wake["owner_private_context"]
+    wake, plan = await load_life_wake_inputs(context, now=NOW)
+    assert "owner_private_context" not in wake
+    assert "owner_highlights" not in plan["owner_private_context"]
+    assert "yesterday_diary_excerpt" not in plan["owner_private_context"]
     assert len(private_ctx["recent_chat_reflections"]) == 4
     assert private_ctx["recent_chat_reflections"][0]["text"] == "刚才聊完心情特别轻松"
     assert "听了雨声" in private_ctx["yesterday_diary_excerpt"]
@@ -799,7 +964,8 @@ async def test_owner_private_context_extracts_dossier_and_respects_isolation(
         ),
         companion_configuration={"proactive": {"life_enabled": True}},
     )
-    wake_isolated = await build_life_wake_context(isolated_ctx, now=NOW)
+    wake_isolated, plan_isolated = await load_life_wake_inputs(isolated_ctx, now=NOW)
+    assert not plan_isolated["owner_private_context"]
     assert "owner_private_context" not in wake_isolated
 
     # Revoking the underlying platform source must hide derived records immediately.
@@ -807,8 +973,11 @@ async def test_owner_private_context_extracts_dossier_and_respects_isolation(
         src = await session.get(SourceHead, (owner_scope, "m-src-1"))
         src.allowed = False
         await session.commit()
-    wake_revoked = await build_life_wake_context(context, now=NOW)
-    revoked_ctx = wake_revoked.get("owner_private_context", {})
+    revoked_ctx, _ = await _owner_private_context(
+        context, NOW.date().isoformat(), yesterday, NOW, owner_state
+    )
+    _, revoked_plan = await load_life_wake_inputs(context, now=NOW)
+    assert "recent_chat_reflections" not in revoked_plan["owner_private_context"]
     assert "recent_chat_reflections" not in revoked_ctx
     assert "open_followups" not in revoked_ctx
     assert "owner_highlights" not in revoked_ctx
@@ -821,7 +990,7 @@ async def test_chat_sync_clears_stale_scene_note_and_exposes_pending_owner_inten
     import json
 
     from astrbot.core.companion.life import (
-        build_life_wake_context,
+        load_life_wake_inputs,
         save_life_state,
         sync_life_from_chat,
     )
@@ -832,7 +1001,7 @@ async def test_chat_sync_clears_stale_scene_note_and_exposes_pending_owner_inten
         SourceRevision,
     )
 
-    db = sources[1]
+    db = sources.database
     config = {"proactive": {"life_enabled": True}}
     await save_life_state(
         db,
@@ -920,8 +1089,10 @@ async def test_chat_sync_clears_stale_scene_note_and_exposes_pending_owner_inten
         ),
         companion_configuration=config,
     )
-    wake = await build_life_wake_context(context, now=NOW)
-    pending = wake["owner_private_context"]["pending_intentions"]
+    context.persona_id = "Gemini"
+    wake, plan = await load_life_wake_inputs(context, now=NOW)
+    assert "owner_private_context" not in wake
+    pending = plan["owner_private_context"]["pending_intentions"]
     assert len(pending) == 1
     assert "煎饺出锅后叫主人吃早饭" in pending[0]["reason"]
     assert pending[0]["due_at"]
@@ -941,7 +1112,7 @@ async def test_chat_life_context_keeps_create_art_activity_and_reachout_receipt(
         record_life_reachout,
     )
 
-    database = sources[1]
+    database = sources.database
     art = await append_life_entry(
         database,
         {
@@ -993,7 +1164,7 @@ async def test_life_planner_keeps_unpublished_artwork_outside_recent_activity(so
     )
     from astrbot.core.db.po import CompanionHead, CompanionRevision, ExternalActionJob
 
-    database = sources[1]
+    database = sources.database
     digest = "f" * 64
     candidate_ids = (
         "still-public",
@@ -1109,6 +1280,12 @@ async def test_life_planner_keeps_unpublished_artwork_outside_recent_activity(so
         },
         companion_qzone=SimpleNamespace(publish_for_life=AsyncMock()),
     )
+    cooling = await build_life_wake_context(context, now=NOW)
+    assert "publish_qzone" not in cooling["available_life_actions"]
+    assert cooling["qzone_cooldown_reason"]
+    context.companion_configuration["qzone"]["life_publish"][
+        "publish_cooldown_hours"
+    ] = 0
     wake = await build_life_wake_context(context, now=NOW)
     assert "publish_qzone" in wake["available_life_actions"]
     assert len(wake["life_entries"]) == 8
@@ -1124,7 +1301,7 @@ async def test_life_planner_keeps_unpublished_artwork_outside_recent_activity(so
 async def test_chat_keeps_complete_current_outfit_despite_long_scene(sources):
     from astrbot.core.companion.life import load_chat_life_inputs, save_life_state
 
-    db = sources[1]
+    db = sources.database
     outfit = "蓝色棉布衬衫搭深灰长裤，脚穿白色短袜和棕色室内拖鞋。"
     stored = await save_life_state(
         db,
@@ -1141,7 +1318,8 @@ async def test_chat_keeps_complete_current_outfit_despite_long_scene(sources):
     assert "当前装扮：" + outfit in prompt
     assert "整理桌上的手稿" in prompt
     assert len(prompt) <= 1100
-    assert snapshot == stored
+    assert stored["activity_progress"] == {}
+    assert snapshot == {k: v for k, v in stored.items() if k != "activity_progress"}
 
 
 @pytest.mark.asyncio
@@ -1156,7 +1334,7 @@ async def test_life_merges_outfit_without_a_contradictory_scene(
         sync_life_from_chat,
     )
 
-    db = sources[1]
+    db = sources.database
     config = {"proactive": {"life_enabled": True}}
     baseline = await save_life_state(
         db,
@@ -1202,7 +1380,7 @@ async def test_life_merges_outfit_without_a_contradictory_scene(
 
 
 @pytest.mark.asyncio
-async def test_owner_private_outfit_syncs_into_proactive_life_and_group_window(
+async def test_owner_private_outfit_stays_out_of_group_and_public_planner(
     sources, event_factory
 ):
     from datetime import timedelta
@@ -1216,7 +1394,7 @@ async def test_owner_private_outfit_syncs_into_proactive_life_and_group_window(
         sync_life_from_chat,
     )
 
-    db = sources[1]
+    db = sources.database
     config = {
         "identity": {"enabled": True, "owner_ids": ["100"]},
         "proactive": {"life_enabled": True, "life_inject_into_chat": True},
@@ -1250,7 +1428,7 @@ async def test_owner_private_outfit_syncs_into_proactive_life_and_group_window(
     owner_evt = event_factory(sender="100", group=None)
     group_evt.set_extra("_trace_persona_id", "Gemini")
     owner_evt.set_extra("_trace_persona_id", "Gemini")
-    # Older group overlay must not clobber a newer owner-private outfit.
+    # Each audience retains its own scene until a public update.
     await sync_life_from_chat(
         db,
         config,
@@ -1273,10 +1451,14 @@ async def test_owner_private_outfit_syncs_into_proactive_life_and_group_window(
     prompt, group_snapshot = await load_chat_life_inputs(
         db, config, now=t3, event=group_evt
     )
-    assert "淡紫色吊带睡裙、厚毛绒开衫、毛绒拖鞋" in prompt
-    assert "旧群聊穿搭" not in prompt
+    owner_prompt, owner_snapshot = await load_chat_life_inputs(
+        db, config, now=t3, event=owner_evt, owner_private=True
+    )
+    outfit = "淡紫色吊带睡裙、厚毛绒开衫、毛绒拖鞋"
+    assert outfit in owner_prompt and owner_snapshot["outfit"] == outfit
+    assert outfit not in prompt and "旧群聊穿搭" in prompt
     assert "私聊专属场景不进群" not in prompt
-    assert group_snapshot["outfit"] == "淡紫色吊带睡裙、厚毛绒开衫、毛绒拖鞋"
+    assert group_snapshot["outfit"] == "旧群聊穿搭"
 
     # Group chat sync using planned_state must not hit a false outfit conflict.
     synced_group = await sync_life_from_chat(
@@ -1288,18 +1470,19 @@ async def test_owner_private_outfit_syncs_into_proactive_life_and_group_window(
         event=group_evt,
         now=t3,
     )
-    assert synced_group["outfit"] == "淡紫色吊带睡裙、厚毛绒开衫、毛绒拖鞋"
+    assert synced_group["outfit"] == "旧群聊穿搭"
     assert synced_group["location"] == "家里客厅"
     assert synced_group["current_activity"] == "在群里聊天"
 
-    # Proactive wake sees the live outfit and persists it alongside the new scene.
+    # Private continuity is carried separately from the public planner input.
     context = SimpleNamespace(
         companion=SimpleNamespace(database=db),
         companion_configuration=config,
     )
     planner_ctx, planned_state = await load_life_wake_inputs(context, now=t4)
-    assert planner_ctx["life_state"]["outfit"] == "淡紫色吊带睡裙、厚毛绒开衫、毛绒拖鞋"
-    assert planned_state["outfit"] == "淡紫色吊带睡裙、厚毛绒开衫、毛绒拖鞋"
+    assert planned_state["private_life_state"]["outfit"] == outfit
+    assert outfit not in str(planner_ctx)
+    assert planned_state["outfit"] != outfit
     result = await execute_life_action(
         context,
         {
@@ -1307,17 +1490,17 @@ async def test_owner_private_outfit_syncs_into_proactive_life_and_group_window(
             "life_state": {
                 "location": "家里客厅",
                 "current_activity": "在客厅沙发上画画",
-                "scene_note": "猫猫裹着厚毛绒开衫窝在客厅沙发上画画",
+                "scene_note": "猫猫窝在客厅沙发上画画",
             },
         },
         planned_state=planned_state,
         now=t4,
     )
-    assert result["state"]["outfit"] == "淡紫色吊带睡裙、厚毛绒开衫、毛绒拖鞋"
+    assert result["state"]["outfit"] == planned_state["outfit"]
     assert result["state"]["location"] == "家里客厅"
     assert "私聊专属场景不进群" not in result["state"]["scene_note"]
     async with db.get_db() as session:
         shared = await _read_life_state(session, shared_only=True, now=t4)
-    assert shared["outfit"] == "淡紫色吊带睡裙、厚毛绒开衫、毛绒拖鞋"
+    assert shared["outfit"] == planned_state["outfit"]
     assert shared["location"] == "家里客厅"
     assert "私聊专属场景不进群" not in shared["scene_note"]

@@ -2,7 +2,7 @@
 import { ref, watch } from 'vue';
 import { Activity, BookOpen, MessageSquareQuote } from '@lucide/vue';
 import type { PluginBridge } from '@shared/bridge';
-import type { DeskState } from '@shared/types';
+import type { DeskState, ReadingOrigin } from '@shared/types';
 import DiariesView from './DiariesView.vue';
 import ThoughtsView from './ThoughtsView.vue';
 import LifeView from './LifeView.vue';
@@ -11,11 +11,13 @@ const props = defineProps<{
   bridge: PluginBridge | null;
   bridgeReady: boolean;
   refreshNonce: number;
+  focusEntry?: Pick<ReadingOrigin, 'id' | 'lifePage'>;
   initialTab?: 'diaries' | 'thoughts' | 'life';
   desk?: DeskState | null;
 }>();
 
 const emit = defineEmits<{
+  explore: [origin: ReadingOrigin];
   choose: [target: string];
   toast: [tone: 'ok' | 'warn' | 'err', text: string];
 }>();
@@ -31,7 +33,7 @@ watch(() => props.initialTab, (val) => {
     <header class="cdx-bar">
       <div class="cdx-bar-inner">
         <div class="cdx-title-wrap">
-          <span class="cdx-eyebrow mono">CODEX</span>
+          <BookOpen :size="18" aria-hidden="true" />
           <h1 class="cdx-heading serif">手札典籍</h1>
         </div>
         <div v-slide class="cdx-tabs" role="tablist" aria-label="典籍卷册">
@@ -53,6 +55,8 @@ watch(() => props.initialTab, (val) => {
         <DiariesView
           v-if="tab === 'diaries'"
           key="diaries"
+          :focus-entry="focusEntry?.id"
+          @explore="emit('explore', $event)"
           :bridge="bridge"
           :bridge-ready="bridgeReady"
           :refresh-nonce="refreshNonce"
@@ -69,6 +73,9 @@ watch(() => props.initialTab, (val) => {
         <LifeView
           v-else
           key="life"
+          :initial-page="focusEntry?.lifePage"
+          :focus-entry="focusEntry?.id"
+          @explore="emit('explore', $event)"
           :bridge="bridge"
           :bridge-ready="bridgeReady"
           :refresh-nonce="refreshNonce"
@@ -191,13 +198,17 @@ watch(() => props.initialTab, (val) => {
 .cdx-body > * {
   padding-top: 14px;
 }
-@media (min-width: 861px) {
-  .cdx-body.is-split {
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    padding-bottom: 14px;
-  }
+.cdx-body.is-split {
+  overflow: hidden;
+  padding: clamp(10px, 2vh, 24px) clamp(12px, 1.8vw, 36px);
+}
+.cdx-body.is-split > * { padding-top: 0; }
+@media (max-width: 760px) {
+  .cdx-body.is-split { padding: 0; }
+}
+@media (max-height: 700px) {
+  .cdx-bar { padding-block: 5px; }
+  .cdx-body.is-split { padding-block: 6px; }
 }
 @media (max-width: 540px) {
   .cdx-bar { padding: 10px 12px; }

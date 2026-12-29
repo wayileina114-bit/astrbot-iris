@@ -255,12 +255,19 @@ async def _navigate_desk(handlers, note_id):
         handlers: The isolated plugin's registered callback table.
         note_id: Note saved via the actual desk writer.
     """
+    import os
+
     from playwright.async_api import async_playwright
 
     from astrbot.dashboard.services.plugin_page_service import PluginPageService
     from tests.iris_stage2._harness import CORE_ROOT
 
-    views = CORE_ROOT / "data/plugins/astrbot_plugin_cat_companion/views/companion"
+    stage = os.environ.get("COMPANION_UI_STAGE_DIR", "").strip()
+    views = (
+        (CORE_ROOT / stage / "companion").resolve()
+        if stage
+        else CORE_ROOT / "data/plugins/astrbot_plugin_cat_companion/views/companion"
+    )
     service = PluginPageService(plugin_manager=SimpleNamespace())
     html = service.process_plugin_page_html(
         (views / "index.html").read_text(encoding="utf-8"), theme="light"
@@ -330,25 +337,20 @@ async def _navigate_desk(handlers, note_id):
             await page.expose_function("localApi", request)
             await page.goto("http://companion.local/")
             app = page.frame_locator("iframe")
+            await app.locator(f'.dk-card[data-item-id="{note_id}"]').wait_for()
             await app.get_by_role("button", name="刷新书桌").click()
-            await app.locator(
-                f'.desk-polaroid[data-item-id="{note_id}"] .v2-detail-trigger'
-            ).click()
-            await app.locator(
-                '#iris-detail-drawer .iris-drawer-status[data-tone="ok"]'
-            ).wait_for()
+            await app.locator(f'.dk-card[data-item-id="{note_id}"] .dk-read-btn').click()
+            await app.locator('.dk-modal[role="dialog"]').wait_for()
             assert (
                 "PARITY_SAME_BODY"
-                in await app.locator("#iris-detail-drawer").inner_text()
+                in await app.locator('.dk-modal[role="dialog"]').inner_text()
             )
-            await app.locator(
-                '#iris-detail-drawer button[aria-label="关闭详情抽屉"]'
-            ).click()
-            await app.locator('.workspace-nav a[href="#life"]').click()
-            await app.locator("#life").wait_for()
-            await app.locator('.workspace-nav a[href="#shared-desk"]').click()
-            await app.locator("#shared-desk").wait_for()
-            assert ("api:get", "page/experience/detail") in calls
+            await app.locator('.dk-modal[role="dialog"] button[aria-label="关闭"]').click()
+            await app.locator('.nso-nav-btn[aria-label="手札典籍"]').click()
+            await app.get_by_role("tab", name="自主生活").click()
+            await app.locator(".lf-layout, .lf-shell, .lf-root, [aria-label='自主生活']").first.wait_for(timeout=5000)
+            await app.locator('.nso-nav-btn[aria-label="共享书桌"]').click()
+            await app.locator(f'.dk-card[data-item-id="{note_id}"]').wait_for()
             assert ("api:get", "page/life/overview") in calls
             assert calls.count(("api:get", "page/desk/state")) >= 2
             assert not failures

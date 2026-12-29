@@ -51,7 +51,7 @@ export interface ShellPresencePayload {
 }
 
 export interface ShellPulseState {
-  ok: boolean;
+  ok: boolean | null;
   label: string;
   latencyMs: number | null;
   cacheHitPct: number | null;
@@ -168,8 +168,8 @@ export const useShellBusStore = defineStore("shellBus", {
     companionDrawerOpen: false,
     routeReinvokeSeq: 0,
     pulse: {
-      ok: true,
-      label: "AstrBot Ready",
+      ok: null,
+      label: "待检测",
       latencyMs: null,
       cacheHitPct: null,
       warnCount: 0,
@@ -283,7 +283,7 @@ export const useShellBusStore = defineStore("shellBus", {
         return;
       }
       this.pulse = {
-        ok: typeof partial.ok === "boolean" ? partial.ok : this.pulse.ok,
+        ok: partial.ok === null || typeof partial.ok === "boolean" ? partial.ok : this.pulse.ok,
         label:
           typeof partial.label === "string"
             ? sanitizeText(partial.label, 64)

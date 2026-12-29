@@ -1,7 +1,8 @@
 <script setup>
-import { computed } from 'vue';
+import { computed, defineAsyncComponent } from 'vue';
 import { useModuleI18n } from '@/i18n/composables';
-import ConfigPage from '@/views/ConfigPage.vue';
+
+const ConfigPage = defineAsyncComponent(() => import('@/views/ConfigPage.vue'));
 
 const props = defineProps({
   modelValue: {

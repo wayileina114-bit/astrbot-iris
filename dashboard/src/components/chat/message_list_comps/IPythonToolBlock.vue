@@ -22,9 +22,9 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, watch, onBeforeUnmount } from 'vue';
 import { useModuleI18n } from '@/i18n/composables';
-import { ensureShikiLanguages, escapeHtml, renderShikiCode } from '@/utils/shiki';
+import { escapeHtml } from '@/utils/shikiMeta';
 
 const props = defineProps({
     toolCall: {
@@ -52,6 +52,7 @@ const props = defineProps({
 const { tm } = useModuleI18n('features/chat');
 const isExpanded = ref(props.initialExpanded);
 const shikiHighlighter = ref(null);
+const shikiRenderFn = ref(null);
 const shikiReady = ref(false);
 
 const code = computed(() => {
@@ -78,11 +79,12 @@ const formattedResult = computed(() => {
 });
 
 const highlightedCode = computed(() => {
-    if (!shikiReady.value || !shikiHighlighter.value || !code.value) {
+    void shikiThemeRevision.value;
+    if (!shikiReady.value || !shikiHighlighter.value || !shikiRenderFn.value || !code.value) {
         return '';
     }
     try {
-        return renderShikiCode(
+        return shikiRenderFn.value(
             shikiHighlighter.value,
             code.value,
             'python',
@@ -101,13 +103,70 @@ const displayExpanded = computed(() => {
     return props.forceExpanded;
 });
 
-onMounted(async () => {
+const shikiThemeRevision = ref(0);
+let shikiLoading = false;
+let isUnmounted = false;
+
+async function ensureShikiLoaded() {
+    if (shikiLoading || isUnmounted) return;
+    const colorMode = props.isDark ? 'dark' : 'light';
+    if (shikiReady.value && shikiHighlighter.value) {
+        try {
+            const shikiMod = await import('@/utils/shiki');
+            if (isUnmounted) return;
+            await shikiMod.ensureShikiLanguages(['python'], colorMode);
+            if (!isUnmounted) {
+                shikiThemeRevision.value += 1;
+            }
+        } catch (err) {
+            if (!isUnmounted) {
+                console.error('Failed to switch Shiki theme:', err);
+            }
+        }
+        return;
+    }
+    shikiLoading = true;
     try {
-        shikiHighlighter.value = await ensureShikiLanguages(['python']);
+        const shikiMod = await import('@/utils/shiki');
+        if (isUnmounted) return;
+        const highlighter = await shikiMod.ensureShikiLanguages(['python'], colorMode);
+        if (isUnmounted) return;
+        shikiRenderFn.value = shikiMod.renderShikiCode;
+        shikiHighlighter.value = highlighter;
         shikiReady.value = true;
     } catch (err) {
-        console.error('Failed to initialize Shiki:', err);
+        if (!isUnmounted) {
+            console.error('Failed to initialize Shiki:', err);
+        }
+    } finally {
+        shikiLoading = false;
     }
+    if (!isUnmounted && shikiReady.value && (props.isDark ? 'dark' : 'light') !== colorMode) {
+        void ensureShikiLoaded();
+    }
+}
+
+watch(
+    [displayExpanded, code],
+    ([expanded, currentCode]) => {
+        if (expanded && currentCode) {
+            void ensureShikiLoaded();
+        }
+    },
+    { immediate: true },
+);
+
+watch(
+    () => props.isDark,
+    () => {
+        if (displayExpanded.value && code.value && shikiReady.value) {
+            void ensureShikiLoaded();
+        }
+    },
+);
+
+onBeforeUnmount(() => {
+    isUnmounted = true;
 });
 </script>
 

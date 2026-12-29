@@ -309,6 +309,8 @@
     "pluginDisabled": "このプラグインは無効です。ページにアクセスする前に有効化してください。",
     "pluginViewNotFound": "プラグインビューが見つかりません",
     "pluginViewLoadFailed": "プラグインビューの読み込みに失敗しました",
+    "pluginViewPreloadError": "プラグインビューのアセット読み込みに失敗しました（更新された可能性があります）。再読み込みをお試しください。",
+    "pluginViewBuildUpdated": "プラグインビューの新しいビルドが検出されました。再読み込みして最新表示に更新してください。",
     "missingMarketPluginId": "有効なプラグイン識別子がないため、このプラグインマーケットのソースからインストールできません",
     "sourceBindSuccess": "プラグインソースを更新しました",
     "validatingPlugin": "プラグインを検証中…",

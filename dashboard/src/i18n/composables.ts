@@ -2,39 +2,162 @@ import { ref, computed } from 'vue';
 import { localeLoaders } from './translations';
 import type { Locale } from './types';
 
-// 全局状态
-const currentLocale = ref<Locale>('zh-CN');
-const translations = ref<Record<string, any>>({});
+export type LocaleLoaderMap = Record<Locale, () => Promise<Record<string, any>>>;
 
-/**
- * 初始化i18n系统
- */
-export async function initI18n(locale: Locale = 'zh-CN') {
-  currentLocale.value = locale;
-  if (typeof document !== 'undefined') {
-    document.documentElement.lang = locale;
-  }
-
-  // 加载静态翻译数据
-  await loadTranslations(locale);
+export interface LoadedTranslationResult {
+  locale: Locale;
+  translations: Record<string, any> | null;
+  ok: boolean;
+  error?: unknown;
 }
 
-/**
- * 按需加载指定语言的翻译数据（每个语言包是独立的异步 chunk）
- */
-async function loadTranslations(locale: Locale) {
-  try {
-    const loader = localeLoaders[locale] ?? localeLoaders['zh-CN'];
-    translations.value = await loader();
-  } catch (error) {
-    console.error(`Failed to load translations for ${locale}:`, error);
-    // 回退到中文
-    if (locale !== 'zh-CN') {
-      console.log('Falling back to zh-CN');
-      translations.value = await localeLoaders['zh-CN']();
+export function createI18nController(loaders: LocaleLoaderMap = localeLoaders) {
+  const currentLocale = ref<Locale>('zh-CN');
+  const translations = ref<Record<string, any>>({});
+  const localeLoadError = ref<string | null>(null);
+  let localeSwitchSeq = 0;
+
+  /**
+   * Pure async loader: returns loaded translations without mutating global state.
+   */
+  async function loadTranslations(
+    locale: Locale,
+    options: { allowFallback?: boolean } = {},
+  ): Promise<LoadedTranslationResult> {
+    const loader = loaders[locale];
+    if (!loader) {
+      return {
+        locale,
+        translations: null,
+        ok: false,
+        error: new Error(`Unsupported locale: ${locale}`),
+      };
+    }
+    try {
+      const data = await loader();
+      return { locale, translations: data, ok: true };
+    } catch (error) {
+      console.error(`Failed to load translations for ${locale}:`, error);
+      if (options.allowFallback && locale !== 'zh-CN' && loaders['zh-CN']) {
+        try {
+          console.log('Falling back to zh-CN');
+          const fallbackData = await loaders['zh-CN']();
+          return { locale: 'zh-CN', translations: fallbackData, ok: true, error };
+        } catch (fallbackError) {
+          return { locale, translations: null, ok: false, error: fallbackError };
+        }
+      }
+      return { locale, translations: null, ok: false, error };
     }
   }
+
+  /**
+   * 初始化i18n系统（统一纳入 localeSwitchSeq 竞态保护）
+   */
+  async function initI18n(locale: Locale = 'zh-CN'): Promise<boolean> {
+    const seq = ++localeSwitchSeq;
+    const result = await loadTranslations(locale, { allowFallback: true });
+    if (seq !== localeSwitchSeq) return false;
+    if (!result.ok || !result.translations) {
+      localeLoadError.value =
+        result.error instanceof Error
+          ? result.error.message
+          : String(result.error || 'Failed to load translations');
+      return false;
+    }
+    translations.value = result.translations;
+    currentLocale.value = result.locale;
+    localeLoadError.value = null;
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = result.locale;
+    }
+    return true;
+  }
+
+  /**
+   * 切换语言（无条件递增 localeSwitchSeq，确保 zh -> en(slow) -> zh 取消慢请求，
+   * 仅在 seq === localeSwitchSeq 且加载成功时原子提交状态与事件）
+   */
+  async function setLocale(newLocale: Locale): Promise<boolean> {
+    const seq = ++localeSwitchSeq;
+
+    // Switching back to the already-active locale cancels any in-flight switch
+    // immediately without clobbering active translations.
+    if (
+      newLocale === currentLocale.value &&
+      Object.keys(translations.value).length > 0
+    ) {
+      localeLoadError.value = null;
+      if (typeof document !== 'undefined') {
+        document.documentElement.lang = newLocale;
+      }
+      try {
+        localStorage.setItem('astrbot-locale', newLocale);
+      } catch {
+        // Ignore storage restrictions.
+      }
+      return true;
+    }
+
+    const result = await loadTranslations(newLocale, { allowFallback: false });
+    if (seq !== localeSwitchSeq) return false;
+
+    if (!result.ok || !result.translations) {
+      localeLoadError.value =
+        result.error instanceof Error
+          ? result.error.message
+          : String(result.error || `Failed to load translations for ${newLocale}`);
+      return false;
+    }
+
+    translations.value = result.translations;
+    currentLocale.value = result.locale;
+    localeLoadError.value = null;
+
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = result.locale;
+    }
+
+    try {
+      localStorage.setItem('astrbot-locale', result.locale);
+    } catch {
+      // Ignore storage restrictions.
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.dispatchEvent === 'function' &&
+      typeof CustomEvent === 'function'
+    ) {
+      window.dispatchEvent(
+        new CustomEvent('astrbot-locale-changed', {
+          detail: { locale: result.locale },
+        }),
+      );
+    }
+    return true;
+  }
+
+  return {
+    currentLocale,
+    translations,
+    localeLoadError,
+    loadTranslations,
+    initI18n,
+    setLocale,
+  };
 }
+
+const defaultController = createI18nController(localeLoaders);
+const {
+  currentLocale,
+  translations,
+  localeLoadError,
+  initI18n,
+  setLocale: defaultSetLocale,
+} = defaultController;
+
+export { initI18n };
 
 /**
  * 主要的翻译函数组合
@@ -75,27 +198,6 @@ export function useI18n() {
     return result;
   };
 
-  // 切换语言
-  const setLocale = async (newLocale: Locale) => {
-    if (newLocale !== currentLocale.value) {
-      currentLocale.value = newLocale;
-      if (typeof document !== 'undefined') {
-        document.documentElement.lang = newLocale;
-      }
-      await loadTranslations(newLocale);
-
-      // 保存到localStorage
-      localStorage.setItem('astrbot-locale', newLocale);
-
-      // 触发自定义事件，通知相关页面重新加载配置数据
-      // 这是因为插件适配器的 i18n 数据是通过后端 API 注入的，
-      // 需要根据 Accept-Language 头重新获取
-      window.dispatchEvent(new CustomEvent('astrbot-locale-changed', {
-        detail: { locale: newLocale }
-      }));
-    }
-  };
-
   // 获取当前语言
   const locale = computed(() => currentLocale.value);
 
@@ -108,7 +210,8 @@ export function useI18n() {
   return {
     t,
     locale,
-    setLocale,
+    setLocale: defaultSetLocale,
+    localeLoadError: computed(() => localeLoadError.value),
     availableLocales,
     isLoaded
   };
@@ -218,7 +321,12 @@ function deepMerge(target: Record<string, any>, source: Record<string, any>) {
 // 初始化函数（在应用启动时调用）
 export async function setupI18n() {
   // 从localStorage获取保存的语言设置
-  const savedLocale = localStorage.getItem('astrbot-locale') as Locale;
+  let savedLocale: Locale | null = null;
+  try {
+    savedLocale = localStorage.getItem('astrbot-locale') as Locale;
+  } catch {
+    savedLocale = null;
+  }
   const initialLocale = savedLocale && ['zh-CN', 'en-US', 'ru-RU', 'ja-JP'].includes(savedLocale)
     ? savedLocale
     : 'zh-CN';

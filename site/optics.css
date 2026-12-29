@@ -7,15 +7,15 @@
 :root,
 html[data-theme="dark"] {
   /* @tokens:dark:start */
-  --optics-indigo: #8B96FF;
-  --optics-gold: #F0BD6E;
+  --optics-indigo: #94A4FF;
+  --optics-gold: #E9BD7A;
   --optics-cyan: #63E6F0;
   --optics-ok: #3DD68C;
   --optics-warn: #F5A524;
   --optics-err: #FF7A59;
   --optics-violet: #B392FF;
   --optics-rose: #F472B6;
-  --optics-ink: #0D0F16;
+  --optics-ink: #0D1018;
   /* @tokens:dark:end */
   --optics-spec-core: rgba(255, 255, 255, 0.082);
   --optics-spec-mid: rgba(139, 150, 255, 0.048);
@@ -36,15 +36,15 @@ html[data-theme="dark"] {
 
 html[data-theme="light"] {
   /* @tokens:light:start */
-  --optics-indigo: #3F4BD8;
-  --optics-gold: #8A4F10;
-  --optics-cyan: #076E84;
-  --optics-ok: #0C6E36;
-  --optics-warn: #8A4F10;
-  --optics-err: #B03219;
+  --optics-indigo: #4856C8;
+  --optics-gold: #8F5718;
+  --optics-cyan: #086E82;
+  --optics-ok: #0C743A;
+  --optics-warn: #8F5718;
+  --optics-err: #C03A20;
   --optics-violet: #6D28D9;
   --optics-rose: #BE185D;
-  --optics-ink: #ECEAE6;
+  --optics-ink: #F5F3EE;
   /* @tokens:light:end */
   --optics-spec-core: rgba(255, 255, 255, 0.54);
   --optics-spec-mid: rgba(63, 75, 216, 0.048);

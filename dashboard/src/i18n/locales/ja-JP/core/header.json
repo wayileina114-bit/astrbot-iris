@@ -103,6 +103,13 @@
       "downloadAndUpdate": "ダウンロードして更新"
     }
   },
+  "pluginSlot": {
+    "connected": "プラグイン接続済み",
+    "openCommandPalette": "コマンドパレットを開く ({shortcut})",
+    "searchPlaceholder": "検索…",
+    "pluginNavigation": "プラグインナビゲーション",
+    "pluginViewSwitch": "プラグインビュー切替"
+  },
   "accountDialog": {
     "title": "アカウント設定",
     "securityWarning": "セキュリティ上の注意：アカウントを保護するため、パスワードを変更してください",

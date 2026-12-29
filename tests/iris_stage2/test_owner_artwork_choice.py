@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -354,10 +355,12 @@ async def test_desk_artwork_opens_quotes_and_reaches_owner_qq(
         )
         assert status == 200
         observed = []
+        submitted = asyncio.Event()
 
         async def leave(body):
             code, saved = await call_real_page(page.page_desk_drop, body=body)
             observed.append((body, code, saved))
+            submitted.set()
             return {"ok": code in (200, 201), "status": code, "data": saved}
 
         await host.expose_function("handleDeskWrite", leave)
@@ -373,11 +376,13 @@ async def test_desk_artwork_opens_quotes_and_reaches_owner_qq(
         assert _LINE in await frame.locator(".dk-modal[role=dialog]").inner_text()
         await frame.locator(".dk-modal-actions .od-btn--primary").click()
         note = "书桌上这幅，右侧留白很妙"
-        await frame.get_by_role("textbox", name="留给猫猫的话").fill(note)
+        editor = frame.get_by_role("textbox", name="留给猫猫的话")
+        await editor.fill(note)
         await frame.get_by_role("button", name="放到书桌", exact=True).click()
-        await frame.wait_for_function(
-            "!document.querySelector('.dk-stationery-input').value", timeout=5000
-        )
+        await asyncio.wait_for(submitted.wait(), timeout=5)
+        await editor.wait_for(state="detached", timeout=5000)
+        await frame.locator('button[aria-controls="dk-stationery-drawer"]').click()
+        assert await editor.input_value() == ""
         ((body, code, saved),) = observed
         assert code == 201
         assert body["source_refs"] == [

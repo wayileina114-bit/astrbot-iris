@@ -4,6 +4,8 @@ import copy
 import hashlib
 import json
 import math
+import os
+import stat as stat_mod
 import threading
 import unicodedata
 from pathlib import Path
@@ -22,12 +24,14 @@ class DrawingCatalog:
         )
         self._lock = threading.Lock()
         self._signature, self._entries, self.revision = None, (), None
+        self._by_id: dict[str, dict] = {}
+        self._by_exact: dict[str, list[dict]] = {}
 
-    def _load(self):
+    def _load_snapshot(self):
         """Load complete versioned metadata and preserve exact artist combinations.
 
         Returns:
-            Detached public search rows and normalized search text.
+            Atomic ``(entries, by_id, by_exact, revision)`` snapshot under lock.
 
         Raises:
             ValueError: Source metadata, IDs or exact recipes are inconsistent.
@@ -46,22 +50,21 @@ class DrawingCatalog:
             ),
         ]
         with self._lock:
-            signature = [
-                (
-                    str(path),
-                    path.stat().st_ino,
-                    path.stat().st_mtime_ns,
-                    path.stat().st_size,
-                )
-                for path in paths
-                if path.is_file()
-            ]
-            if signature == self._signature:
-                return self._entries
-            artists, combinations, versions = {}, {}, []
+            signature = []
+            present_paths = []
             for path in paths:
-                if not path.is_file():
+                try:
+                    st = os.stat(path)
+                except OSError:
                     continue
+                if not stat_mod.S_ISREG(st.st_mode):
+                    continue
+                signature.append((str(path), st.st_ino, st.st_mtime_ns, st.st_size))
+                present_paths.append(path)
+            if signature == self._signature:
+                return self._entries, self._by_id, self._by_exact, self.revision
+            artists, combinations, versions = {}, {}, []
+            for path in present_paths:
                 raw = path.read_bytes()
                 versions.append((path.name, hashlib.sha256(raw).hexdigest()))
                 value = json.loads(raw.decode("utf-8-sig"))
@@ -175,6 +178,16 @@ class DrawingCatalog:
                     ),
                 ).casefold()
                 current.append((record, haystack))
+            by_id: dict[str, dict] = {}
+            by_exact: dict[str, list[dict]] = {}
+            for record, _haystack in current:
+                norm_id = unicodedata.normalize("NFKC", record["id"]).casefold()
+                by_id.setdefault(norm_id, record)
+                norm_name = unicodedata.normalize("NFKC", record["name"]).casefold()
+                norm_prompt = unicodedata.normalize("NFKC", record["prompt"]).casefold()
+                by_exact.setdefault(norm_name, []).append(record)
+                if norm_prompt != norm_name:
+                    by_exact.setdefault(norm_prompt, []).append(record)
             self.revision = hashlib.sha256(
                 json.dumps(
                     versions, ensure_ascii=False, separators=(",", ":")
@@ -182,7 +195,14 @@ class DrawingCatalog:
             ).hexdigest()
             self._signature = signature
             self._entries = tuple(current)
-            return self._entries
+            self._by_id = by_id
+            self._by_exact = by_exact
+            return self._entries, self._by_id, self._by_exact, self.revision
+
+    def _load(self):
+        """Return ``(entries, by_id, by_exact)`` atomically under ``self._lock``."""
+        entries, by_id, by_exact, _revision = self._load_snapshot()
+        return entries, by_id, by_exact
 
     def resolve(self, selector):
         """Resolve one exact artist or combination recipe without guessing.
@@ -199,16 +219,11 @@ class DrawingCatalog:
         if not isinstance(selector, str) or not selector.strip():
             raise ValueError("Artist selector is required")
         needle = unicodedata.normalize("NFKC", selector.strip()).casefold()
-        entries = self._load()
-        for record, _haystack in entries:
-            if unicodedata.normalize("NFKC", record["id"]).casefold() == needle:
-                return copy.deepcopy(record)
-        exact_matches = [
-            record
-            for record, _haystack in entries
-            if unicodedata.normalize("NFKC", record["name"]).casefold() == needle
-            or unicodedata.normalize("NFKC", record["prompt"]).casefold() == needle
-        ]
+        _entries, by_id, by_exact = self._load()
+        matched_id = by_id.get(needle)
+        if matched_id is not None:
+            return copy.deepcopy(matched_id)
+        exact_matches = by_exact.get(needle, ())
         if len(exact_matches) == 1:
             return copy.deepcopy(exact_matches[0])
         if len(exact_matches) > 1:
@@ -238,7 +253,7 @@ class DrawingCatalog:
             raise ValueError("Catalog search kind is invalid")
         if type(limit) is not int or limit < 1 or type(offset) is not int or offset < 0:
             raise ValueError("Catalog search pagination is invalid")
-        entries = self._load()
+        entries, _by_id, _by_exact, revision = self._load_snapshot()
         needle = unicodedata.normalize("NFKC", query.strip()).casefold()
         terms = needle.split() if needle else []
         matched = [
@@ -252,7 +267,7 @@ class DrawingCatalog:
         next_offset = offset + len(page) if offset + len(page) < total else None
         return {
             "state": "available",
-            "revision": self.revision,
+            "revision": revision,
             "total": total,
             "offset": offset,
             "limit": limit,

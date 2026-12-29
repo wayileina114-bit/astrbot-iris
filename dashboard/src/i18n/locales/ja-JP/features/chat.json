@@ -111,7 +111,10 @@
     "displayName": "セッション名",
     "displayNameUpdated": "セッション名を更新しました",
     "displayNameUpdateFailed": "セッション名の更新に失敗しました",
-    "confirmDelete": "「{name}」を削除しますか？この操作は元に戻せません。"
+    "confirmDelete": "「{name}」を削除しますか？この操作は元に戻せません。",
+    "deleteFailed": "会話の削除に失敗しました",
+    "sessionNotFound": "会話が見つからないか、すでに削除されています",
+    "refreshFailed": "会話は削除されましたが、一覧の再読み込みに失敗しました。後でもう一度お試しください。"
   },
   "modes": {
     "darkMode": "ダークモードに切り替え",
@@ -154,11 +157,25 @@
   "history": {
     "loadFailed": "メッセージを読み込めませんでした",
     "loadEarlierFailed": "以前のメッセージを読み込めませんでした",
-    "loading": "以前のメッセージを読み込み中"
+    "loading": "以前のメッセージを読み込み中",
+    "earlierHiddenCount": "さらに {count} 件の過去のメッセージ",
+    "expandEarlier": "前を表示",
+    "expandAll": "すべて表示",
+    "newerHiddenCount": "下に {count} 件の新しいメッセージ",
+    "expandNewer": "次を読み込む",
+    "returnLatest": "最新へ戻る",
+    "returnToReadingPosition": "元の閲覧位置へ戻る",
+    "dismissReturnPosition": "戻るボタンを閉じる"
   },
   "reply": {
     "replyTo": "引用",
-    "notFound": "メッセージが見つかりません"
+    "notFound": "メッセージが見つかりません",
+    "targetTooOld": "引用元のメッセージが古すぎるため読み込めませんでした",
+    "jumpTimeout": "引用元メッセージの検索がタイムアウトしました。後でもう一度お試しください。"
+  },
+  "companion": {
+    "label": "コンパニオン連携",
+    "toggleTitle": "コンパニオン連携サイドバーを開閉"
   },
   "project": {
     "title": "プロジェクト",
@@ -252,5 +269,27 @@
     "exit": "終了",
     "partialFailure": "{total} 件の会話のうち {failed} 件を削除できませんでした",
     "requestFailed": "会話の削除に失敗しました。もう一度お試しください。"
+  },
+  "codeBlock": {
+    "wordWrap": "折り返し",
+    "wordWrapOn": "折り返しを有効化",
+    "wordWrapOff": "折り返しを無効化",
+    "copied": "コピーしました"
+  },
+  "lightbox": {
+    "previewLabel": "画像プレビュー",
+    "prev": "前の画像",
+    "next": "次の画像",
+    "zoomIn": "拡大",
+    "zoomOut": "縮小",
+    "resetZoom": "倍率をリセット",
+    "close": "プレビューを閉じる"
+  },
+  "streamStatus": {
+    "thinking": "思考中...",
+    "generating": "回答を生成中...",
+    "waitingTool": "ツールの結果を待機中...",
+    "reconnecting": "接続が中断されました。再接続中...",
+    "failed": "生成が中断されたか、接続に失敗しました"
   }
 }

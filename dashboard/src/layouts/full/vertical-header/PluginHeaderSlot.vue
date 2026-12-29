@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import {
   ExternalLink,
   Info,
@@ -12,7 +12,10 @@ import {
   SunMoon,
   Terminal,
 } from "@lucide/vue";
+import { useI18n } from "@/i18n/composables";
 import { useShellBusStore } from "@/stores/shellBus";
+
+const { t } = useI18n();
 
 const props = withDefaults(
   defineProps<{
@@ -42,6 +45,21 @@ const LUCIDE_ICON_MAP = {
 type LucideIconKey = keyof typeof LUCIDE_ICON_MAP;
 
 const header = computed(() => shellBus.pluginHeader);
+const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl+K';
+const tabsEl = ref<HTMLElement>();
+watch(() => header.value.activeTab, () => {
+  tabsEl.value?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}, { flush: 'post' });
+function moveTab(e: KeyboardEvent) {
+  const buttons = Array.from(tabsEl.value?.querySelectorAll('button') || []);
+  const i = buttons.indexOf(e.target as HTMLButtonElement);
+  if (i < 0 || !['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(e.key)) return;
+  e.preventDefault();
+  const next = e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 :
+    (buttons.length + i + (e.key === 'ArrowRight' ? 1 : -1)) % buttons.length;
+  buttons[next].focus();
+  buttons[next].click();
+}
 const hasTabs = computed(() => header.value.tabs.length > 0);
 const hasActions = computed(() => header.value.actions.length > 0);
 const showEmbeddedStatusDot = computed(
@@ -54,7 +72,7 @@ const embeddedStatusToneClass = computed(() => {
   return "is-ok";
 });
 const embeddedStatusLabel = computed(
-  () => shellBus.presence.text || "插件已连接",
+  () => shellBus.presence.text || t("core.header.pluginSlot.connected"),
 );
 
 const getLucideIcon = (icon?: string) => {
@@ -79,19 +97,19 @@ const runHeaderCommand = (kind: "tab" | "action", id: string) => {
     v-if="props.mode === 'cmd'"
     type="button"
     class="shell-cmd-pill"
-    title="打开命令面板 (Ctrl+K / ⌘K)"
-    aria-label="打开命令面板 (Ctrl+K / ⌘K)"
+    :title="t('core.header.pluginSlot.openCommandPalette', { shortcut })"
+    :aria-label="t('core.header.pluginSlot.openCommandPalette', { shortcut })"
     @click="shellBus.toggleCommandPalette(true)"
   >
     <Search :size="13" class="shell-cmd-pill__icon" aria-hidden="true" />
-    <span class="shell-cmd-pill__label">搜索…</span>
-    <kbd class="shell-cmd-pill__kbd">⌘K</kbd>
+    <span class="shell-cmd-pill__label">{{ t("core.header.pluginSlot.searchPlaceholder") }}</span>
+    <kbd class="shell-cmd-pill__kbd">{{ shortcut }}</kbd>
   </button>
 
   <div
     v-else-if="header.active"
     class="plugin-header-slot"
-    :aria-label="header.title || '插件导航'"
+    :aria-label="header.title || t('core.header.pluginSlot.pluginNavigation')"
   >
     <span
       v-if="showEmbeddedStatusDot"
@@ -108,10 +126,12 @@ const runHeaderCommand = (kind: "tab" | "action", id: string) => {
 
     <div
       v-if="hasTabs"
+      ref="tabsEl"
+      @keydown="moveTab"
       v-slide
       class="plugin-header-slot__tabs"
       role="tablist"
-      :aria-label="header.title || '插件视图切换'"
+      :aria-label="header.title || t('core.header.pluginSlot.pluginViewSwitch')"
     >
       <button
         v-for="tab in header.tabs"
@@ -121,6 +141,7 @@ const runHeaderCommand = (kind: "tab" | "action", id: string) => {
         class="plugin-header-tab"
         :class="{ 'plugin-header-tab--active': tab.id === header.activeTab }"
         :aria-selected="tab.id === header.activeTab"
+        :tabindex="tab.id === header.activeTab || (!header.activeTab && tab === header.tabs[0]) ? 0 : -1"
         @click="runHeaderCommand('tab', tab.id)"
       >
         <span class="plugin-header-tab__label">{{ tab.label }}</span>
@@ -216,7 +237,7 @@ const runHeaderCommand = (kind: "tab" | "action", id: string) => {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  height: 28px;
+  height: 36px;
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
@@ -237,7 +258,7 @@ const runHeaderCommand = (kind: "tab" | "action", id: string) => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
+  height: 30px;
   padding: 0 9px;
   border: 1px solid transparent;
   border-radius: 5px;
@@ -314,8 +335,8 @@ const runHeaderCommand = (kind: "tab" | "action", id: string) => {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  min-width: 26px;
-  height: 26px;
+  min-width: 32px;
+  height: 32px;
   padding: 0 6px;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -345,7 +366,7 @@ const runHeaderCommand = (kind: "tab" | "action", id: string) => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 26px;
+  height: 32px;
   padding: 0 6px 0 8px;
   margin-inline-end: 8px;
   border: 1px solid var(--obs-edge, rgba(var(--v-theme-on-surface), 0.1));
@@ -414,8 +435,13 @@ const runHeaderCommand = (kind: "tab" | "action", id: string) => {
 }
 
 @media (max-width: 520px) {
+  .plugin-header-tab { padding-inline: 7px; }
   .shell-cmd-pill__kbd {
     display: none;
   }
+}
+@media (pointer: coarse) {
+  .plugin-header-slot__tabs { height: 40px; }
+  .plugin-header-tab, .plugin-header-action, .shell-cmd-pill { min-height: 34px; min-width: 34px; }
 }
 </style>

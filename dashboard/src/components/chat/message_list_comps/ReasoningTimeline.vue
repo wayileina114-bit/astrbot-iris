@@ -58,13 +58,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, defineAsyncComponent } from "vue";
 import { MarkdownRender } from "markstream-vue";
 import {
   CHAT_MARKDOWN_HEADING_STYLE,
   MARKDOWN_RENDER_MAX_LIVE_NODES,
 } from "@/components/chat/markdownRenderConfig";
-import IPythonToolBlock from "@/components/chat/message_list_comps/IPythonToolBlock.vue";
+const IPythonToolBlock = defineAsyncComponent(
+  () => import("@/components/chat/message_list_comps/IPythonToolBlock.vue"),
+);
 import ToolCallCard from "@/components/chat/message_list_comps/ToolCallCard.vue";
 import ToolCallItem from "@/components/chat/message_list_comps/ToolCallItem.vue";
 import type { MessagePart } from "@/composables/useMessages";

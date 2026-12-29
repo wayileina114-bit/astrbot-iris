@@ -46,7 +46,9 @@
   },
   "messageTrend": {
     "title": "Message Trend",
-    "totalMessages": "Total Messages"
+    "totalMessages": "Total Messages",
+    "totalMessagesCumulative": "Total Messages (Cumulative)",
+    "messageUnit": "msgs"
   },
   "platformRanking": {
     "title": "Platform Message Ranking"
@@ -79,7 +81,8 @@
   },
   "chart": {
     "messages": "Messages",
-    "others": "Others"
+    "others": "Others",
+    "defaultAriaLabel": "Statistics Chart"
   },
   "units": {
     "tokens": "Tokens",

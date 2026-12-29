@@ -15,6 +15,7 @@ from typing import Any
 
 
 def canonical_json(value: Any) -> str:
+    """Serialize ``value`` deterministically; raises ``TypeError`` on non-JSON objects."""
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -119,32 +120,117 @@ class PromptPrefixStabilizer:
         return DynamicTurnTail("\n\n".join(blocks))
 
 
-def measure_canonical_prefix(payload: Mapping[str, Any], frozen: FrozenPrefixBundle | None = None) -> int:
-    """Count invariant tool/system/history chars in the actual outgoing payload."""
-    total = 0
-    tools = payload.get("tools")
-    if isinstance(tools, (list, tuple)):
-        total += len(canonical_json(canonicalize_tool_schemas(tools)))
-    system = payload.get("system_prompt")
-    if isinstance(system, str):
-        total += len(system)
+def _normalize_prefix_message(message: Any) -> Mapping[str, Any] | None:
+    if isinstance(message, Mapping):
+        return message
+    role = getattr(message, "role", None)
+    if not isinstance(role, str):
+        return None
+    model_dump = getattr(message, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump()
+        if isinstance(dumped, Mapping):
+            return dumped
+    return {"role": role, "content": getattr(message, "content", None)}
+
+
+def _extract_prefix_components(
+    payload: Mapping[str, Any],
+    frozen: FrozenPrefixBundle | None = None,
+) -> tuple[list[dict[str, Any]], str | None, list[Mapping[str, Any]]]:
+    """Extract canonical tools, explicit system prompt, and pre-user prefix messages.
+
+    Supports both wire-level OpenAI payloads (``tools`` + ``messages``) and
+    runner-level provider kwargs (``func_tool`` + ``contexts``).
+    """
+    raw_tools = payload.get("tools")
+    tools: list[dict[str, Any]] = []
+    if isinstance(raw_tools, (list, tuple)) and raw_tools:
+        tools = canonicalize_tool_schemas(raw_tools)
     else:
-        for message in payload.get("messages", ()):
-            if not isinstance(message, Mapping) or message.get("role") != "system":
+        func_tool = payload.get("func_tool")
+        if func_tool is not None:
+            openai_schema = getattr(func_tool, "openai_schema", None)
+            if callable(openai_schema):
+                model = str(payload.get("model") or "").lower()
+                omit_empty = "gemini" in model
+                try:
+                    raw_desc = openai_schema(
+                        omit_empty_parameter_field=omit_empty,
+                        strip_local_flags=True,
+                    )
+                except TypeError:
+                    raw_desc = openai_schema(omit_empty_parameter_field=omit_empty)
+                if isinstance(raw_desc, (list, tuple)) and raw_desc:
+                    tools = canonicalize_tool_schemas(raw_desc)
+            else:
+                legacy_schema = getattr(func_tool, "get_func_desc_openai_style", None)
+                if callable(legacy_schema):
+                    raw_desc = legacy_schema()
+                    if isinstance(raw_desc, (list, tuple)) and raw_desc:
+                        tools = canonicalize_tool_schemas(raw_desc)
+
+    system = payload.get("system_prompt")
+    system_str = system if isinstance(system, str) and system else None
+
+    seq = payload.get("messages")
+    if seq is None:
+        seq = payload.get("contexts")
+    prefix_messages: list[Mapping[str, Any]] = []
+    if isinstance(seq, (list, tuple)):
+        for raw_msg in seq:
+            msg = _normalize_prefix_message(raw_msg)
+            if msg is None:
                 break
-            total += len(canonical_json(message))
-    if frozen is not None and not system:
+            role = msg.get("role")
+            if role == "user":
+                break
+            prefix_messages.append(msg)
+    return tools, system_str, prefix_messages
+
+
+def measure_canonical_prefix(
+    payload: Mapping[str, Any], frozen: FrozenPrefixBundle | None = None
+) -> int:
+    """Count invariant tool/system/history chars in the actual outgoing payload.
+
+    Notes:
+        - Non-JSON-serializable values (such as raw ``bytes``) raise
+          ``TypeError`` from :func:`canonical_json`; optional telemetry callers
+          must guard invocations with ``try/except``.
+        - Explicit ``system_prompt`` and leading ``system`` messages are counted
+          independently without deduplication when both are supplied together.
+    """
+    tools, system_str, prefix_messages = _extract_prefix_components(payload, frozen)
+    total = 0
+    if tools:
+        total += len(canonical_json(tools))
+    has_system_msg = any(msg.get("role") == "system" for msg in prefix_messages)
+    if system_str is not None:
+        total += len(system_str)
+    elif not has_system_msg and frozen is not None:
         total += frozen.prefix_chars
-    for message in payload.get("messages", ()):
-        if not isinstance(message, Mapping):
-            break
-        role = message.get("role")
-        if role == "user":
-            break
-        if role == "system":
-            continue
-        total += len(canonical_json(message))
+    for msg in prefix_messages:
+        total += len(canonical_json(msg))
     return total
+
+
+def compute_wire_prefix_fingerprint(payload: Mapping[str, Any]) -> tuple[str, int]:
+    """Compute a content-free ``(sha256_hex_16, prefix_chars)`` for an outgoing payload.
+
+    Never returns or logs any private prompt text. Raises ``TypeError`` if the
+    payload contains non-JSON-serializable values; callers doing optional
+    telemetry should isolate exceptions.
+    """
+    tools, system_str, prefix_messages = _extract_prefix_components(payload)
+    encoded = canonical_json([tools, system_str or "", prefix_messages])
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+    chars = (
+        (len(canonical_json(tools)) if tools else 0)
+        + (len(system_str) if system_str else 0)
+        + sum(len(canonical_json(msg)) for msg in prefix_messages)
+    )
+    return digest, chars
 
 
 def _usage_value(usage: Any, *names: str) -> Any:

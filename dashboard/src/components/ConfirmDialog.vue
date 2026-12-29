@@ -1,11 +1,11 @@
 <template>
-  <v-dialog v-model="isOpen" max-width="400">
+  <v-dialog v-model="isOpen" max-width="400" @update:model-value="handleModelUpdate">
     <v-card>
       <v-card-title class="text-h3 pa-4 pb-0 pl-6">{{ title }}</v-card-title>
       <v-card-text>{{ message }}</v-card-text>
       <v-card-actions>
         <v-spacer></v-spacer>
-        <v-btn color="gray" variant="text" @click="handleCancel">{{ t('core.common.dialog.cancelButton') }}</v-btn>
+        <v-btn color="grey" variant="text" @click="handleCancel">{{ t('core.common.dialog.cancelButton') }}</v-btn>
         <v-btn color="red" variant="tonal" @click="handleConfirm">{{ t('core.common.dialog.confirmButton') }}</v-btn>
       </v-card-actions>
     </v-card>
@@ -13,7 +13,7 @@
 </template>
 
 <script setup>
-import { ref } from "vue";
+import { onBeforeUnmount, ref } from "vue";
 import { useI18n } from '@/i18n/composables';
 
 const { t } = useI18n();
@@ -21,27 +21,43 @@ const { t } = useI18n();
 const isOpen = ref(false);
 const title = ref("");
 const message = ref("");
-let resolvePromise = null; // ✅ 确保 Promise 句柄可用
+let resolvePromise = null;
 
-const open = (options) => {
+function settle(result) {
+  const resolve = resolvePromise;
+  resolvePromise = null;
+  if (resolve) resolve(result);
+}
+
+const open = (options = {}) => {
+  // Settle any previous unresolved request before opening a new one.
+  settle(false);
   title.value = options.title || t('core.common.dialog.confirmTitle');
   message.value = options.message || t('core.common.dialog.confirmMessage');
   isOpen.value = true;
 
   return new Promise((resolve) => {
-    resolvePromise = resolve; // ✅ 赋值 Promise 解析方法
+    resolvePromise = resolve;
   });
 };
 
 const handleConfirm = () => {
   isOpen.value = false;
-  if (resolvePromise) resolvePromise(true); // ✅ 解析 Promise
+  settle(true);
 };
 
 const handleCancel = () => {
   isOpen.value = false;
-  if (resolvePromise) resolvePromise(false); // ✅ 解析 Promise
+  settle(false);
 };
 
-defineExpose({ open }); // ✅ 确保 `confirmPlugin.ts` 可以访问 `open`
+const handleModelUpdate = (openState) => {
+  if (!openState) settle(false);
+};
+
+onBeforeUnmount(() => {
+  settle(false);
+});
+
+defineExpose({ open });
 </script>

@@ -771,12 +771,14 @@
   </v-dialog>
 
   <ConfigProfileDrawer
+    v-if="hasOpenedConfigDrawer"
     v-model="showConfigDrawer"
     :config-id="configDrawerTargetId || ''"
   />
 </template>
 
 <script>
+import { defineAsyncComponent } from "vue";
 import { botApi, configProfileApi, configRouteApi, fileApi } from "@/api/v1";
 import { useModuleI18n } from "@/i18n/composables";
 import {
@@ -786,9 +788,12 @@ import {
 } from "@/utils/platformUtils";
 import AstrBotConfig from "@/components/shared/AstrBotConfig.vue";
 import AstrBotCoreConfigWrapper from "@/components/config/AstrBotCoreConfigWrapper.vue";
-import ConfigProfileDrawer from "@/components/config/ConfigProfileDrawer.vue";
 import PlatformRegistrationAction from "@/components/platform/PlatformRegistrationAction.vue";
 import UmoSelector from "@/components/shared/UmoSelector.vue";
+
+const ConfigProfileDrawer = defineAsyncComponent(
+  () => import("@/components/config/ConfigProfileDrawer.vue"),
+);
 
 export default {
   name: "AddNewPlatform",
@@ -867,6 +872,7 @@ export default {
 
       // 配置抽屉
       showConfigDrawer: false,
+      hasOpenedConfigDrawer: false,
       configDrawerTargetId: null,
 
       // 保存更新前的平台 ID，防止用户修改 ID 后丢失原始定位
@@ -1236,6 +1242,7 @@ export default {
       }
 
       this.configDrawerTargetId = targetId;
+      this.hasOpenedConfigDrawer = true;
       this.showConfigDrawer = true;
     },
     newPlatform() {

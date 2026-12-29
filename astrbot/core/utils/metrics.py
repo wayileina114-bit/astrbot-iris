@@ -5,6 +5,7 @@ import socket
 import sys
 import uuid
 from contextlib import suppress
+from contextvars import Context
 from typing import Any
 
 import aiohttp
@@ -103,7 +104,10 @@ class Metric:
     @staticmethod
     def _ensure_flush_task_locked() -> None:
         if Metric._flush_task is None or Metric._flush_task.done():
-            Metric._flush_task = asyncio.create_task(Metric._flush_periodically())
+            # The periodic worker owns process-wide counters, not a chat turn.
+            Metric._flush_task = asyncio.create_task(
+                Metric._flush_periodically(), context=Context()
+            )
 
     @staticmethod
     async def _save_platform_stats(kwargs: dict[str, Any]) -> None:

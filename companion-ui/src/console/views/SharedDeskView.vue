@@ -1,8 +1,45 @@
+<script lang="ts">
+// Neutral geometry-only hint across a scopeGeneration remount during card revocation.
+// Contains no card text, IDs, media, or account data, and is wiped on auth/session reset.
+interface RevokeGeometryHint {
+  height: number;
+  count: number;
+  scrollTop: number;
+  listMode: boolean;
+  expiresAt: number;
+}
+let pendingRevokeGeometry: RevokeGeometryHint | null = null;
+function clearRevokeGeometry() {
+  pendingRevokeGeometry = null;
+}
+function setRevokeGeometry(height: number, count: number, scrollTop = 0, listMode = false) {
+  pendingRevokeGeometry = {
+    height: Math.max(0, Math.round(height)),
+    count: Math.min(8, Math.max(1, Math.round(count))),
+    scrollTop: Math.max(0, Math.round(scrollTop)),
+    listMode: Boolean(listMode),
+    expiresAt: Date.now() + 10_000,
+  };
+}
+function consumeRevokeGeometry(): { height: number; count: number; scrollTop: number; listMode: boolean } {
+  const hint = pendingRevokeGeometry;
+  pendingRevokeGeometry = null;
+  if (!hint || Date.now() > hint.expiresAt) return { height: 0, count: 0, scrollTop: 0, listMode: false };
+  return { height: hint.height, count: hint.count, scrollTop: hint.scrollTop, listMode: hint.listMode };
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('iris:session-reset', clearRevokeGeometry, true);
+  document.addEventListener('iris:auth-changed', clearRevokeGeometry, true);
+}
+</script>
+
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, shallowRef } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, shallowRef } from 'vue';
 import { useDelayedLoading } from '../../../../dashboard/src/utils/livingMotion';
 import {
   Coffee,
+  PawPrint,
+  Cookie,
   ExternalLink,
   Hand,
   LampDesk,
@@ -34,26 +71,148 @@ import {
   type PluginBridge,
   type ThemePolarity,
 } from '@shared/bridge';
-import type { DeskItem, DeskState, DreamCard, ScreenId } from '@shared/types';
+import type { DeskDraft, DeskItem, DeskState, DreamCard, ScreenId } from '@shared/types';
 import { CAPSULE_LABELS, MOOD_LABELS, mapLabel } from '@shared/labels';
 import EmptyState from '@shared/components/EmptyState.vue';
 import StatusLed from '@shared/components/StatusLed.vue';
 
-type DeskDraft = {
-  text: string;
-  link: string;
-  receipt?: string;
-  reply?: { id: string; version: string; experienceKey?: string };
-};
+interface UnconfirmedDismissEntry {
+  itemId: string;
+  relatedIds: string[];
+  initiatedAt: number;
+  recheckAttempts: number;
+}
 
 const props = defineProps<{
   bridge: PluginBridge | null;
   bridgeReady: boolean;
+  writePending?: boolean;
   theme: ThemePolarity;
   refreshNonce: number;
   drafts: Map<string, DeskDraft>;
   previews: Map<string, string>;
+  unconfirmedDismisses?: Map<string, UnconfirmedDismissEntry>;
 }>();
+
+const localUnconfirmedDismisses = reactive(new Map<string, UnconfirmedDismissEntry>());
+const unconfirmedDismissMap = computed(() => props.unconfirmedDismisses ?? localUnconfirmedDismisses);
+const MAX_AUTO_RECHECK_ATTEMPTS = 2;
+let unconfirmedRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+
+function itemReferencesId(item: DeskItem | null | undefined, targetId: string): boolean {
+  if (!item || !targetId) return false;
+  if (item.reply_to === targetId || item.source_ref === targetId) return true;
+  const payload = (item.payload && typeof item.payload === 'object' ? item.payload : {}) as Record<string, any>;
+  if (
+    payload.reply_to === targetId ||
+    payload.source_ref === targetId ||
+    payload.parent_id === targetId
+  ) {
+    return true;
+  }
+  const refs = [
+    ...(Array.isArray(item.source_refs) ? item.source_refs : []),
+    ...(Array.isArray(payload.source_refs) ? payload.source_refs : []),
+  ];
+  return refs.some((ref: any) => ref && (ref.source_id === targetId || ref.id === targetId));
+}
+
+function collectRelatedItemIds(targetId: string): string[] {
+  const list = Array.isArray(desk.value?.items) ? desk.value!.items! : [];
+  const related: string[] = [];
+  for (const row of list) {
+    if (row?.id && row.id !== targetId && itemReferencesId(row, targetId)) {
+      related.push(row.id);
+    }
+  }
+  return related;
+}
+
+function isUnconfirmedDismiss(item: DeskItem | null | undefined): boolean {
+  if (!item?.id || unconfirmedDismissMap.value.size === 0) return false;
+  if (unconfirmedDismissMap.value.has(item.id)) return true;
+  for (const entry of unconfirmedDismissMap.value.values()) {
+    if (entry.relatedIds.includes(item.id) || itemReferencesId(item, entry.itemId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function recordUnconfirmedDismiss(itemId: string, relatedIds: string[]) {
+  if (!itemId) return;
+  const existing = unconfirmedDismissMap.value.get(itemId);
+  if (existing) {
+    const merged = Array.from(new Set([...existing.relatedIds, ...relatedIds]));
+    existing.relatedIds = merged;
+  } else {
+    unconfirmedDismissMap.value.set(itemId, {
+      itemId,
+      relatedIds: Array.from(new Set(relatedIds)),
+      initiatedAt: Date.now(),
+      recheckAttempts: 0,
+    });
+  }
+}
+
+function clearUnconfirmedRecheckTimer() {
+  if (unconfirmedRecheckTimer) {
+    clearTimeout(unconfirmedRecheckTimer);
+    unconfirmedRecheckTimer = null;
+  }
+}
+
+function scheduleUnconfirmedRecheck() {
+  clearUnconfirmedRecheckTimer();
+  if (closed || unconfirmedDismissMap.value.size === 0) return;
+  const needsAuto = Array.from(unconfirmedDismissMap.value.values()).some(
+    (entry) => entry.recheckAttempts < MAX_AUTO_RECHECK_ATTEMPTS,
+  );
+  if (!needsAuto) return;
+  unconfirmedRecheckTimer = setTimeout(() => {
+    unconfirmedRecheckTimer = null;
+    if (closed || isWriteLocked.value || unconfirmedDismissMap.value.size === 0) return;
+    let bumped = false;
+    for (const entry of unconfirmedDismissMap.value.values()) {
+      if (entry.recheckAttempts < MAX_AUTO_RECHECK_ATTEMPTS) {
+        entry.recheckAttempts += 1;
+        bumped = true;
+      }
+    }
+    if (bumped) void load();
+  }, 1500);
+}
+
+function reconcileUnconfirmedDismisses(fetchedItems: DeskItem[]) {
+  if (unconfirmedDismissMap.value.size === 0) {
+    clearUnconfirmedRecheckTimer();
+    return;
+  }
+  const presentIds = new Set(fetchedItems.map((row) => row.id));
+  for (const [id, entry] of Array.from(unconfirmedDismissMap.value.entries())) {
+    if (!presentIds.has(id)) {
+      unconfirmedDismissMap.value.delete(id);
+    } else {
+      // Also capture any newly observed items referencing the unconfirmed dismiss ID.
+      for (const row of fetchedItems) {
+        if (row.id !== id && itemReferencesId(row, id) && !entry.relatedIds.includes(row.id)) {
+          entry.relatedIds.push(row.id);
+        }
+      }
+    }
+  }
+  if (unconfirmedDismissMap.value.size === 0) {
+    clearUnconfirmedRecheckTimer();
+  } else {
+    scheduleUnconfirmedRecheck();
+  }
+}
+
+function recheckUnconfirmedDismiss() {
+  if (loading.value || isWriteLocked.value) return;
+  clearUnconfirmedRecheckTimer();
+  void load();
+}
 
 const emit = defineEmits<{
   navigate: [screen: ScreenId];
@@ -112,17 +271,101 @@ function setViewMode(mode: 'gallery' | 'list') {
 }
 
 // Tactile ritual glow ripple
-const ritualGlowKind = ref<'warm_drink' | 'pat' | 'snack' | ''>('');
+type DeskEffect = 'warm_drink' | 'pat' | 'snack' | 'posted' | 'reply' | 'seal';
+const ritualGlowKind = ref<DeskEffect | ''>('');
+const deliveredId = ref('');
+const deliveryText: Record<string, string> = {
+  unread: '已放在桌上', seen: '猫猫看过了', replied: '她给你回信了',
+  offline_placeholder: '离线占位', companion_reply: '猫猫的回信',
+};
+function delivery(item: DeskItem) {
+  return deliveryText[item.delivery_state || ''] || '';
+}
 const ritualGlowKey = ref(0);
+const initialRevokeGeometry = consumeRevokeGeometry();
+const revokingHeight = ref(initialRevokeGeometry.height);
+const revokingPlaceholderCount = ref(initialRevokeGeometry.count);
+const revokingListMode = ref(initialRevokeGeometry.listMode);
+let savedRevokeScrollTop = initialRevokeGeometry.scrollTop;
+const deskCanvasEl = ref<HTMLElement | null>(null);
+const deskStageHost = ref<HTMLElement | null>(null);
+
+function captureRevokeVeil(dropCount = 0) {
+  const hostEl = deskStageHost.value;
+  const canvasEl = deskCanvasEl.value;
+  const measuredHeight = hostEl ? Math.round(hostEl.getBoundingClientRect().height) : 0;
+  const measuredScrollTop = canvasEl ? Math.round(canvasEl.scrollTop) : 0;
+  const alreadyVeiled = revokingPlaceholderCount.value > 0;
+  const nextHeight = alreadyVeiled
+    ? Math.max(revokingHeight.value, measuredHeight)
+    : measuredHeight;
+  const nextScrollTop = alreadyVeiled
+    ? Math.max(savedRevokeScrollTop, measuredScrollTop)
+    : measuredScrollTop;
+  const nextCount = alreadyVeiled
+    ? revokingPlaceholderCount.value
+    : Math.min(8, Math.max(1, filteredItems.value.length - dropCount));
+  const isList = alreadyVeiled ? revokingListMode.value : viewMode.value === 'list';
+  setRevokeGeometry(nextHeight, nextCount, nextScrollTop, isList);
+  revokingHeight.value = nextHeight;
+  revokingPlaceholderCount.value = nextCount;
+  revokingListMode.value = isList;
+  savedRevokeScrollTop = nextScrollTop;
+}
+
+function clearRevokeVeil() {
+  clearRevokeGeometry();
+  revokingHeight.value = 0;
+  revokingPlaceholderCount.value = 0;
+  revokingListMode.value = false;
+  savedRevokeScrollTop = 0;
+}
+
+function applyVeilPurge() {
+  // Advance readVersion immediately so any earlier in-flight GET (success or error)
+  // cannot clear the veil or write pre-revocation cards/replies/media back into view.
+  readVersion++;
+  loading.value = false;
+  // Immediately mask and drop all potentially stale content, images, replies, and open detail.
+  if (activeItem.value) closeItemModal();
+  if (desk.value) desk.value = { ok: true, draft_scope: desk.value.draft_scope, items: [] };
+  if (draft.value.reply) {
+    draft.value = { ...draft.value, reply: undefined };
+  }
+  hasLoaded.value = false;
+  confirmRemove.value = null;
+  mediaEpoch++;
+  mediaUrls.value = Object.create(null);
+  props.previews.clear();
+  failedMedia.value.clear();
+  pending.clear();
+  opened.value = null;
+  capsules.value = [];
+  capsuleEpoch++;
+}
+
+function restoreRevokeScrollAnchor() {
+  const target = savedRevokeScrollTop;
+  if (target <= 0 || !deskCanvasEl.value) return;
+  const maxScroll = Math.max(0, deskCanvasEl.value.scrollHeight - deskCanvasEl.value.clientHeight);
+  deskCanvasEl.value.scrollTop = Math.min(target, maxScroll);
+}
+
+function handleSourceRevokedBeforeRemount() {
+  if (closed) return;
+  captureRevokeVeil(0);
+  applyVeilPurge();
+}
 let ritualGlowTimer: ReturnType<typeof setTimeout> | null = null;
-function triggerRitualGlow(kind: 'warm_drink' | 'pat' | 'snack') {
+function triggerRitualGlow(kind: DeskEffect) {
   if (ritualGlowTimer) clearTimeout(ritualGlowTimer);
   ritualGlowKind.value = kind;
   ritualGlowKey.value += 1;
   ritualGlowTimer = setTimeout(() => {
     ritualGlowKind.value = '';
     ritualGlowTimer = null;
-  }, 1150);
+    deliveredId.value = '';
+  }, kind === 'warm_drink' ? 4800 : 2200);
 }
 
 // Stationery drawer helper
@@ -147,14 +390,14 @@ const replyCard = computed(() => {
   );
 });
 function setReply(reply?: DeskDraft['reply']) {
-  draft.value = { text: draft.value.text, link: draft.value.link, reply };
+  draft.value = { ...draft.value, reply, receipt: undefined };
 }
 function swapDraft() {
   const scope = desk.value?.draft_scope;
   if (!scope || !alternate.value || dropping.value) return;
   const current = draft.value;
   draft.value = alternate.value;
-  alternate.value = current.text || current.link || current.reply ? current : undefined;
+  alternate.value = current.text || current.link || current.photo || current.reply ? current : undefined;
   if (alternate.value) props.drafts.set('previous:' + scope, alternate.value);
   else props.drafts.delete('previous:' + scope);
 }
@@ -169,6 +412,12 @@ watch(draft, value => {
 }, { flush: 'sync' });
 const confirmRemove = shallowRef<DeskItem | null>(null);
 let readVersion = 0;
+const pendingWriteCount = ref(0);
+const isWriteLocked = computed(() => pendingWriteCount.value > 0 || Boolean(props.writePending));
+const dismissInFlight = ref(false);
+const dismissingIds = new Set<string>();
+let pendingRefreshAfterWrite = false;
+let pendingCapsuleRefreshAfterWrite = false;
 const dropping = ref(false);
 const replying = ref(false);
 const ritualBusy = ref('');
@@ -276,6 +525,7 @@ function postcardStampCode(item: DeskItem): string {
 }
 
 function openReplyFor(item: DeskItem) {
+  if (isUnconfirmedDismiss(item)) return;
   if (!item.id || !item.version) {
     emit('toast', 'warn', '暂时无法引用这张卡片，请刷新书桌后重试');
     return;
@@ -363,22 +613,26 @@ function projectCard(item: DeskItem): DeskCardMeta {
     body = String(payload.text || payload.narrative || payload.note || item.text || item.body || item.content || '');
   }
 
+  if (rawKind === 'link') {
+    const safe = safeExternalUrl(payload.url || item.url || item.link);
+    if (safe) subtitle = new URL(safe).hostname;
+  }
   const tags = Array.isArray(payload.tags || payload.atmosphere_tags)
     ? (payload.tags || payload.atmosphere_tags).slice(0, 3).map(String)
     : [];
 
   const metaMap: Record<string, { badge: string; tone: DeskCardMeta['tone'] }> = {
-    note: { badge: '便签 · NOTE', tone: 'amber' },
-    link: { badge: '书签剪报 · LINK', tone: 'cobalt' },
-    cat_reply: { badge: '亲笔回条 · REPLY', tone: 'pink' },
-    reply: { badge: '亲笔回条 · REPLY', tone: 'pink' },
-    dream_card: { badge: '梦境明信片 · REM', tone: 'violet' },
-    dream: { badge: '梦境明信片 · REM', tone: 'violet' },
-    music_card: { badge: '留声卡片 · MUSIC', tone: 'cyan' },
-    music: { badge: '留声卡片 · MUSIC', tone: 'cyan' },
-    ritual_card: { badge: '桌边仪式 · RITUAL', tone: 'amber' },
-    photo: { badge: '相纸快照 · PHOTO', tone: 'emerald' },
-    artwork_card: { badge: '手绘小画 · ARTWORK', tone: 'pink' },
+    note: { badge: '便签', tone: 'amber' },
+    link: { badge: '书签剪报', tone: 'cobalt' },
+    cat_reply: { badge: '回信', tone: 'pink' },
+    reply: { badge: '回信', tone: 'pink' },
+    dream_card: { badge: '梦境明信片', tone: 'violet' },
+    dream: { badge: '梦境明信片', tone: 'violet' },
+    music_card: { badge: '留声卡片', tone: 'cyan' },
+    music: { badge: '留声卡片', tone: 'cyan' },
+    ritual_card: { badge: '桌边仪式', tone: 'amber' },
+    photo: { badge: '相纸快照', tone: 'emerald' },
+    artwork_card: { badge: '手绘小画', tone: 'pink' },
   };
   const info = metaMap[rawKind] || { badge: rawKind.toUpperCase().replace(/_/g, ' '), tone: 'cobalt' as const };
 
@@ -424,7 +678,7 @@ function releasePreview(el: Element) {
 }
 function observePreview(el: Element, item: DeskItem) {
   releasePreview(el);
-  if (!mediaCacheKey(item) || closed) return;
+  if (isUnconfirmedDismiss(item) || !mediaCacheKey(item) || closed) return;
   near.set(el, item);
   if (typeof IntersectionObserver === 'undefined') {
     pending.set(el, item);
@@ -450,7 +704,7 @@ const vPreview = {
 };
 
 async function loadMediaFor(item: DeskItem, lightbox = false) {
-  if (!props.bridge) return;
+  if (!props.bridge || isUnconfirmedDismiss(item)) return;
   const key = mediaCacheKey(item);
   const epoch = mediaEpoch;
   const revision = modalRevision;
@@ -522,6 +776,7 @@ function setModalItem(item: DeskItem) {
 }
 
 function openItemModal(item: DeskItem, e?: Event) {
+  if (isUnconfirmedDismiss(item)) return;
   const trigger = (e?.currentTarget as HTMLElement | null) ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
   modalReturnFocusEl = trigger;
   setModalItem(item);
@@ -551,14 +806,19 @@ function closeItemModal() {
 
 async function load() {
   if (!props.bridge || !props.bridgeReady || closed) return;
+  if (isWriteLocked.value) {
+    pendingRefreshAfterWrite = true;
+    return;
+  }
   const version = ++readVersion;
   loading.value = true;
   loadError.value = '';
   try {
     const res = await props.bridge.apiGet<DeskState>('page/desk/state');
-    if (closed || version !== readVersion) return;
+    if (closed || version !== readVersion || isWriteLocked.value) return;
     if (res?.ok && Array.isArray(res.items)) {
       confirmRemove.value = null;
+      reconcileUnconfirmedDismisses(res.items);
       const previousScope = desk.value?.draft_scope;
       const scopeChanged = previousScope !== res.draft_scope;
       if (res.draft_scope && res.draft_scope !== previousScope) {
@@ -566,30 +826,49 @@ async function load() {
         const restored = props.drafts.get(res.draft_scope);
         desk.value = res;
         alternate.value = props.drafts.get('previous:' + res.draft_scope);
-        if (restored && (restored.text || restored.link || restored.reply) && (previous.text || previous.link || previous.reply)) {
+        if (restored && (restored.text || restored.link || restored.photo || restored.reply) && (previous.text || previous.link || previous.photo || previous.reply)) {
           alternate.value = restored;
           props.drafts.set('previous:' + res.draft_scope, restored);
           draft.value = previous;
-        } else draft.value = restored && (restored.text || restored.link || restored.reply) ? restored : previous;
+        } else draft.value = restored && (restored.text || restored.link || restored.photo || restored.reply) ? restored : previous;
         props.drafts.set(res.draft_scope, draft.value);
       }
       mediaEpoch++;
       pending.clear();
       failedMedia.value.clear();
-      const currentKeys = new Set((res.items || []).map(mediaCacheKey));
+      const confirmedItems = (res.items || []).filter((row) => !isUnconfirmedDismiss(row));
+      const currentKeys = new Set(confirmedItems.map(mediaCacheKey));
       if (scopeChanged) mediaUrls.value = Object.create(null);
       for (const key of Object.keys(mediaUrls.value)) {
         if (!currentKeys.has(key)) delete mediaUrls.value[key];
       }
+      if (draft.value.reply) {
+        const replyId = draft.value.reply.id;
+        if (
+          unconfirmedDismissMap.value.has(replyId) ||
+          (res.items || []).some((row) => row.id === replyId && isUnconfirmedDismiss(row))
+        ) {
+          draft.value = { ...draft.value, reply: undefined };
+        }
+      }
       desk.value = res;
-      const validPreviews = new Set((res.items || []).map(previewId));
+      const validPreviews = new Set(confirmedItems.map(previewId));
       for (const id of props.previews.keys()) if (!validPreviews.has(id)) props.previews.delete(id);
       hasLoaded.value = true;
       loadError.value = '';
+      const scrollToRestore = savedRevokeScrollTop;
+      clearRevokeVeil();
+      if (scrollToRestore > 0) {
+        await nextTick();
+        if (!closed && version === readVersion && deskCanvasEl.value) {
+          const maxScroll = Math.max(0, deskCanvasEl.value.scrollHeight - deskCanvasEl.value.clientHeight);
+          deskCanvasEl.value.scrollTop = Math.min(scrollToRestore, maxScroll);
+        }
+      }
       if (activeItem.value) {
         const prevKey = mediaCacheKey(activeItem.value);
         const updated = (res.items || []).find(row => row.id === activeItem.value?.id);
-        if (!updated) closeItemModal();
+        if (!updated || isUnconfirmedDismiss(updated)) closeItemModal();
         else if (scopeChanged || mediaCacheKey(updated) !== prevKey) setModalItem(updated);
         else {
           activeItem.value = updated;
@@ -598,11 +877,21 @@ async function load() {
         }
       }
     } else {
+      if (revokingPlaceholderCount.value > 0) {
+        desk.value = null;
+        hasLoaded.value = false;
+      }
+      clearRevokeVeil();
       loadError.value = '书桌状态暂不可用';
       emit('toast', 'warn', loadError.value);
     }
   } catch {
-    if (closed || version !== readVersion) return;
+    if (closed || version !== readVersion || isWriteLocked.value) return;
+    if (revokingPlaceholderCount.value > 0) {
+      desk.value = null;
+      hasLoaded.value = false;
+    }
+    clearRevokeVeil();
     loadError.value = '书桌状态读取失败';
     emit('toast', 'warn', loadError.value);
   } finally {
@@ -611,11 +900,15 @@ async function load() {
 }
 
 async function loadCapsules() {
-  if (!props.bridge || !props.bridgeReady) return;
+  if (!props.bridge || !props.bridgeReady || closed) return;
+  if (isWriteLocked.value) {
+    pendingCapsuleRefreshAfterWrite = true;
+    return;
+  }
   const epoch = ++capsuleEpoch;
   try {
       const res = await props.bridge.apiGet<any>('page/desk/capsules');
-      if (closed || epoch !== capsuleEpoch) return;
+      if (closed || epoch !== capsuleEpoch || isWriteLocked.value) return;
       if (!Array.isArray(res?.capsules)) throw new Error('Missing capsule list');
       capsules.value = res.capsules;
       capsuleError.value = false;
@@ -647,12 +940,13 @@ function extractApiError(err: any): { status?: number; code?: string; retryAfter
 async function sendRitual(kind: 'warm_drink' | 'snack' | 'pat', label: string) {
   if (!props.bridge || ritualBusy.value) return;
   ritualBusy.value = kind;
-  triggerRitualGlow(kind);
   try {
     const res = await props.bridge.apiPost<any>('page/desk/ritual', {
       kind,
       client_action_id: `${kind}-${Date.now()}`,
     });
+    if (closed) return;
+    if (!res?.ok || !res.item?.id) throw new Error('Missing ritual receipt');
     const note = typeof res?.reaction_text === 'string' && res.reaction_text.trim()
       ? res.reaction_text.trim()
       : `已把「${label}」放在书桌上`;
@@ -674,11 +968,43 @@ async function sendRitual(kind: 'warm_drink' | 'snack' | 'pat', label: string) {
   }
 }
 
+function attachPhoto(photo?: File) {
+  if (dropping.value) return;
+  if (photo && (!['image/png', 'image/jpeg', 'image/webp'].includes(photo.type) || !photo.size || photo.size > 2 * 1024 * 1024)) {
+    emit('toast', 'warn', '请选择 2 MB 以内的 PNG、JPEG 或 WebP 照片');
+    return;
+  }
+  draft.value = { ...draft.value, photo, receipt: undefined };
+}
+
+function takePhoto(event: DragEvent | ClipboardEvent) {
+  const files = event instanceof DragEvent ? event.dataTransfer?.files : event.clipboardData?.files;
+  if (!files?.length) return;
+  event.preventDefault();
+  if (files.length > 1) return emit('toast', 'warn', '每张便签只能附一张照片');
+  attachPhoto(files[0]);
+}
+
+function pickPhoto(event: Event) {
+  const input = event.target as HTMLInputElement;
+  if (input.files?.length) attachPhoto(input.files[0]);
+  input.value = '';
+}
+
+function readPhoto(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
 async function dropNote() {
   if (!props.bridge || dropping.value) return;
   const text = noteText.value.trim();
   const url = noteLink.value.trim();
-  if (!text && !url) return;
+  if (!text && !url && !draft.value.photo) return;
   if (Array.from(text).length > 1000 || Array.from(url).length > 2000) {
     emit('toast', 'warn', '正文最多 1000 字，链接最多 2000 字。请精简后再投递');
     return;
@@ -714,10 +1040,12 @@ async function dropNote() {
             }],
           }
         : {}),
-      kind: url && !text ? 'link' : 'note',
+      kind: submitted.photo ? 'photo' : url && !text ? 'link' : 'note',
+      ...(submitted.photo ? { data_base64: await readPhoto(submitted.photo) } : {}),
       text,
       ...(url ? { url } : {}),
     };
+    if (closed || draft.value !== submitted) return;
     let result = await props.bridge.apiPost<any>('page/desk/drop', body);
     if (!result?.ok || !result.item?.id) throw new Error('Missing desk receipt');
     if (result.inbox_pending && !closed) {
@@ -732,12 +1060,18 @@ async function dropNote() {
     if (draft.value === submitted) {
       submitted.text = '';
       submitted.link = '';
+      submitted.photo = undefined;
       submitted.receipt = undefined;
       submitted.reply = undefined;
     }
     if (closed) return;
     if (result.inbox_pending) emit('toast', 'warn', '便签已放好，生活收件箱尚未同步，请勿重复投递');
-    else emit('toast', 'ok', '便签已放到书桌上');
+    else {
+      deliveredId.value = result.item.id;
+      triggerRitualGlow('posted');
+      if (draft.value === submitted && !submitted.text && !submitted.link && sideTab.value === 'compose') sideOpen.value = false;
+      emit('toast', 'ok', '便签已放到书桌上');
+    }
     await load();
   } catch (err) {
     if (closed) return;
@@ -765,8 +1099,14 @@ async function requestCatReply() {
       body.note_id = latestOwnerNote.id;
       if (latestOwnerNote.version) body.version = latestOwnerNote.version;
     }
-    await props.bridge.apiPost('page/desk/cat-reply', body);
-    emit('toast', 'ok', '猫猫已在书桌上写好回信');
+    const receipt = await props.bridge.apiPost<any>('page/desk/cat-reply', body);
+    if (closed) return;
+    const source = receipt?.reply_source ?? receipt?.item?.reply_source ?? receipt?.item?.payload?.reply_source;
+    if (receipt?.ok && receipt.item?.id && source === 'llm') {
+      deliveredId.value = receipt.item.id;
+      triggerRitualGlow('reply');
+      emit('toast', 'ok', '猫猫已在书桌上写好回信');
+    } else emit('toast', 'warn', '请在书桌查看回信状态');
     await load();
   } catch (err: any) {
     const info = extractApiError(err);
@@ -789,34 +1129,88 @@ async function requestCatReply() {
   }
 }
 
+function isTimeoutLikeError(err: unknown): boolean {
+  const info = extractApiError(err);
+  const raw = err as { code?: string; isTimeout?: boolean; status?: number; message?: string } | null;
+  return Boolean(
+    raw?.isTimeout ||
+    raw?.code === 'timeout' ||
+    info.code === 'timeout' ||
+    info.status === 408 ||
+    info.status === 504 ||
+    /timeout|timed out|超时/i.test(info.message || raw?.message || ''),
+  );
+}
+
 async function itemAction(item: DeskItem, action: 'pin' | 'unpin' | 'dismiss') {
-  if (!props.bridge) return;
-  if (action === 'dismiss' && confirmRemove.value !== item) return;
+  if (!props.bridge || closed || isUnconfirmedDismiss(item)) return;
+  if (action === 'dismiss') {
+    if (confirmRemove.value !== item || dismissingIds.has(item.id)) return;
+  }
   confirmRemove.value = null;
+  const isDismiss = action === 'dismiss';
+  const relatedIds = isDismiss ? collectRelatedItemIds(item.id) : [];
+  if (isDismiss) {
+    dismissingIds.add(item.id);
+    pendingWriteCount.value += 1;
+    dismissInFlight.value = true;
+    // Capture content-free geometry & scroll anchor and immediately veil all suspect content
+    // before apiPost so neither local dismiss nor cross-page remount leaks stale cards/replies/media.
+    captureRevokeVeil(1);
+    applyVeilPurge();
+  }
+  let postFailed = false;
+  let timedOut = false;
   try {
-    await props.bridge.apiPost('page/desk/item_action', { id: item.id, action });
-    if (closed) return;
-    if (action === 'dismiss') {
-      // A revoked root can invalidate any descendant, including an open reply.
-      if (activeItem.value) closeItemModal();
-      if (desk.value) desk.value = { ok: true, draft_scope: desk.value.draft_scope, items: [] };
-      hasLoaded.value = false;
-      confirmRemove.value = null;
-      mediaEpoch++;
-      mediaUrls.value = Object.create(null);
-      props.previews.clear();
-      failedMedia.value.clear();
-      pending.clear();
-      opened.value = null;
-      capsules.value = [];
-      capsuleEpoch++;
+    if (isDismiss) {
       await nextTick();
       if (closed) return;
-      if (sideTab.value === 'capsules') void loadCapsules();
     }
+    await props.bridge.apiPost('page/desk/item_action', { id: item.id, action });
+    if (isDismiss) {
+      unconfirmedDismissMap.value.delete(item.id);
+    }
+  } catch (err) {
+    postFailed = true;
+    timedOut = isTimeoutLikeError(err);
+    if (isDismiss && timedOut) {
+      // Record unconfirmed dismiss (and related referencing cards) BEFORE releasing the write lock!
+      recordUnconfirmedDismiss(item.id, relatedIds);
+    } else if (isDismiss && !timedOut) {
+      // Explicit non-timeout rejection proves the dismiss was rejected.
+      unconfirmedDismissMap.value.delete(item.id);
+    }
+  } finally {
+    if (isDismiss) {
+      dismissingIds.delete(item.id);
+      pendingWriteCount.value = Math.max(0, pendingWriteCount.value - 1);
+      dismissInFlight.value = pendingWriteCount.value > 0 && dismissingIds.size > 0;
+    }
+  }
+  if (closed) return;
+  if (postFailed) {
+    if (isDismiss && timedOut) {
+      emit('toast', 'warn', '结果待核对：撤回请求超时，请核对最新书桌状态');
+    } else if (timedOut) {
+      emit('toast', 'warn', '结果待核对：操作请求超时');
+    } else {
+      emit('toast', 'warn', '操作未能完成');
+    }
+    if (!isDismiss) {
+      clearRevokeVeil();
+      return;
+    }
+  } else if (isDismiss) {
+    await nextTick();
+    if (closed) return;
+  }
+  if (pendingWriteCount.value === 0) {
+    const refreshCapsules =
+      pendingCapsuleRefreshAfterWrite || (isDismiss && sideTab.value === 'capsules');
+    pendingRefreshAfterWrite = false;
+    pendingCapsuleRefreshAfterWrite = false;
+    if (refreshCapsules) void loadCapsules();
     await load();
-  } catch {
-    emit('toast', 'warn', '操作未能完成');
   }
 }
 
@@ -830,6 +1224,7 @@ async function sealCapsule() {
     if (closed) return;
     if (res?.state === 'sealed' && res.capsule_id) {
       sealRequest = '';
+      triggerRitualGlow('seal');
       emit('toast', 'ok', '已封存经历胶囊');
     } else if (res?.state === 'running') {
       emit('toast', 'warn', '仍在封存，请稍后核对');
@@ -848,7 +1243,7 @@ async function sealCapsule() {
 }
 
 async function capsuleOp(id: string, action: 'open' | 'archive') {
-  if (!props.bridge || !id || capsuleBusy.value) return;
+  if (!props.bridge || !id || capsuleBusy.value || closed) return;
   if (action === 'archive' && archiveId.value !== id) {
     archiveId.value = id;
     return;
@@ -856,20 +1251,41 @@ async function capsuleOp(id: string, action: 'open' | 'archive') {
   archiveId.value = '';
   capsuleBusy.value = true;
   opened.value = null;
+  const isArchive = action === 'archive';
+  if (isArchive) {
+    pendingWriteCount.value += 1;
+    capsuleEpoch += 1;
+  }
+  let postFailed = false;
+  let timedOut = false;
   try {
     const res = await props.bridge.apiPost<any>(`page/desk/capsule/${action}`, { capsule_id: id });
     if (closed) return;
     if (res?.capsule_id !== id || res.state !== (action === 'open' ? 'opened' : 'archived')) throw new Error('Unconfirmed capsule action');
     if (action === 'open') opened.value = res;
-    if (action === 'archive') {
+    if (isArchive) {
       await nextTick();
       if (closed) return;
     }
-    await loadCapsules();
-  } catch {
-    emit('toast', 'warn', '胶囊操作未确认，请刷新核对');
+  } catch (err) {
+    postFailed = true;
+    timedOut = isTimeoutLikeError(err);
   } finally {
     capsuleBusy.value = false;
+    if (isArchive) {
+      pendingWriteCount.value = Math.max(0, pendingWriteCount.value - 1);
+    }
+  }
+  if (closed) return;
+  if (postFailed) {
+    emit('toast', 'warn', timedOut ? '结果待核对：胶囊操作超时，请核对最新状态' : '胶囊操作未确认，请刷新核对');
+  }
+  if (pendingWriteCount.value === 0) {
+    const needDesk = pendingRefreshAfterWrite;
+    pendingRefreshAfterWrite = false;
+    pendingCapsuleRefreshAfterWrite = false;
+    await loadCapsules();
+    if (needDesk) await load();
   }
 }
 
@@ -905,12 +1321,26 @@ function handleDeskKeydown(e: KeyboardEvent) {
   }
 }
 
+watch(() => props.writePending, (pendingNow, wasPending) => {
+  if (wasPending && !pendingNow && pendingWriteCount.value === 0 && !closed) {
+    const needDesk = pendingRefreshAfterWrite || revokingPlaceholderCount.value > 0 || !hasLoaded.value;
+    const needCapsules = pendingCapsuleRefreshAfterWrite;
+    pendingRefreshAfterWrite = false;
+    pendingCapsuleRefreshAfterWrite = false;
+    if (needCapsules) void loadCapsules();
+    if (needDesk) void load();
+  }
+});
 watch(sideTab, () => { archiveId.value = ''; opened.value = null; });
 watch(() => props.refreshNonce, () => { void load(); if (sideTab.value === 'capsules') void loadCapsules(); });
 watch(() => props.bridgeReady, (ready) => { if (ready) { void load(); if (sideTab.value === 'capsules') void loadCapsules(); } });
 
 onMounted(() => {
   window.addEventListener('keydown', handleDeskKeydown, true);
+  document.addEventListener('iris:source-revoked', handleSourceRevokedBeforeRemount, true);
+  if (savedRevokeScrollTop > 0) {
+    void nextTick(restoreRevokeScrollAnchor);
+  }
   if (props.bridgeReady) {
     void load();
   }
@@ -918,6 +1348,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   closed = true;
+  clearUnconfirmedRecheckTimer();
   if (ritualGlowTimer) {
     clearTimeout(ritualGlowTimer);
     ritualGlowTimer = null;
@@ -926,18 +1357,25 @@ onBeforeUnmount(() => {
   pending.clear();
   near.clear();
   window.removeEventListener('keydown', handleDeskKeydown, true);
+  document.removeEventListener('iris:source-revoked', handleSourceRevokedBeforeRemount, true);
 });
 </script>
 
 <template>
   <div class="dk-shell" :class="{ 'is-drawer-open': sideOpen }"
     :data-keep-mounted="capsuleTitle || capsuleBody || (sideOpen && sideTab === 'compose') ||
-      (!desk?.draft_scope && (draft.text || draft.link || draft.reply)) ? '' : undefined">
+      (!desk?.draft_scope && (draft.text || draft.link || draft.photo || draft.reply)) ? '' : undefined">
     <!-- Desk Surface (always 100% breathing walnut width) -->
     <div class="dk-surface">
       <img :src="deskBg" alt="" class="dk-bg" aria-hidden="true" />
       <div class="dk-scrim" aria-hidden="true" />
-      <!-- Subtle tactile ambient glow ripple when triggering a desk ritual -->
+      <div v-if="ritualGlowKind" :key="'receipt-' + ritualGlowKey"
+        class="dk-receipt" :class="'effect-' + ritualGlowKind" aria-hidden="true">
+        <div v-if="ritualGlowKind === 'warm_drink'" class="dk-cup"><i /><i /><i /></div>
+        <PawPrint v-else-if="ritualGlowKind === 'pat'" :size="42" />
+        <Cookie v-else-if="ritualGlowKind === 'snack'" :size="42" />
+        <div v-else class="dk-envelope"><i /></div>
+      </div>
       <div
         v-if="ritualGlowKind"
         :key="ritualGlowKey"
@@ -952,7 +1390,7 @@ onBeforeUnmount(() => {
             <StatusLed :state="desk?.presence?.status === 'live' ? 'live' : 'idle'" :size="6" />
             <span>{{ loadError ? '同步失败' : hasLoaded ? `${items.length} 张` : (showProgress ? '同步中…' : '') }}</span>
           </span>
-          <span v-if="hasLoaded" class="dk-badge dk-inbox">{{ typeof desk?.unread_inbox === 'number' ? '未读 ' + desk.unread_inbox + ' 条' : '收件箱待同步' }}</span>
+          <span v-if="hasLoaded" class="dk-badge dk-inbox">{{ typeof desk?.unread_inbox === 'number' ? desk.unread_inbox ? '等她看 · ' + desk.unread_inbox : '没有待阅便签' : '收件箱待同步' }}</span>
           <span v-if="desk?.sky_phase?.label" class="dk-badge">{{ desk.sky_phase.label }}</span>
         </div>
 
@@ -984,7 +1422,7 @@ onBeforeUnmount(() => {
           >
             <Sparkles :size="13" /><span>点心</span>
           </button>
-          <button type="button" class="od-btn od-btn--sm od-btn--icon dk-glass-btn" aria-label="刷新书桌" :disabled="loading" @click="load">
+          <button type="button" class="od-btn od-btn--sm od-btn--icon dk-glass-btn" aria-label="刷新书桌" :disabled="loading || isWriteLocked" @click="load">
             <RefreshCw :size="13" :class="{ 'is-spinning': loading }" />
           </button>
           <button
@@ -1002,7 +1440,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="dk-canvas">
+      <div ref="deskCanvasEl" class="dk-canvas">
         <div v-if="showProgress" class="iris-load-bar" role="progressbar" aria-busy="true" aria-label="正在加载书桌" />
         <div class="dk-stage-inner">
           <!-- Quiet Gallery / List Switcher & Day-100 Search -->
@@ -1039,8 +1477,27 @@ onBeforeUnmount(() => {
             </label>
           </div>
 
-          <Transition name="motion-settle">
-            <div v-if="!hasLoaded && !loadError" key="loading" class="dk-gallery-wrap" />
+          <div ref="deskStageHost" class="dk-stage-host">
+          <Transition
+            :name="revokingPlaceholderCount > 0 ? undefined : 'motion-settle'"
+            :css="revokingPlaceholderCount === 0"
+          >
+            <div
+              v-if="!hasLoaded && !loadError"
+              key="loading"
+              class="dk-gallery-wrap"
+              :style="revokingHeight ? { minHeight: `${revokingHeight}px` } : undefined"
+              :aria-busy="revokingPlaceholderCount > 0 ? 'true' : undefined"
+            >
+              <div
+                v-if="revokingPlaceholderCount > 0"
+                class="dk-revoke-placeholders"
+                :class="{ 'is-list': revokingListMode || viewMode === 'list' }"
+                aria-hidden="true"
+              >
+                <div v-for="n in revokingPlaceholderCount" :key="n" class="dk-revoke-skeleton" />
+              </div>
+            </div>
             <div v-else-if="loadError && !items.length" key="err" class="dk-empty-wrap">
               <EmptyState title="书桌状态读取失败" :description="loadError">
                 <template #icon><MessageCircleHeart :size="28" /></template>
@@ -1063,16 +1520,34 @@ onBeforeUnmount(() => {
                 v-for="item in filteredItems"
                 v-preview="item"
                 :key="item.id"
+                :data-item-id="item.id"
+                :data-unconfirmed-dismiss="isUnconfirmedDismiss(item) ? 'true' : undefined"
                 class="dk-list-row"
-                :class="[
+                :class="isUnconfirmedDismiss(item) ? ['dk-card--unconfirmed'] : [
                   `tone-${getCardMeta(item).tone}`,
                   {
                     'is-pinned': item.pinned,
                     'has-thumb': Boolean(mediaCacheKey(item) && mediaUrls[mediaCacheKey(item)]),
                   },
                 ]"
-                @click="(e) => openItemModal(item, e)"
+                @click="(e) => !isUnconfirmedDismiss(item) && openItemModal(item, e)"
               >
+                <template v-if="isUnconfirmedDismiss(item)">
+                  <span class="dk-list-dot" aria-hidden="true" />
+                  <div class="dk-list-main">
+                    <div class="dk-list-top">
+                      <span class="dk-list-badge mono">撤回结果待核对</span>
+                      <strong class="dk-list-title truncate">撤回结果待核对</strong>
+                    </div>
+                    <p class="dk-list-body truncate">撤回请求已超时，已隐藏原内容且不会自动重发</p>
+                  </div>
+                  <div class="dk-card-btns" @click.stop>
+                    <button type="button" class="od-btn od-btn--sm" :disabled="loading || isWriteLocked" @click="recheckUnconfirmedDismiss">
+                      重新核对
+                    </button>
+                  </div>
+                </template>
+                <template v-else>
                 <span class="dk-list-dot" aria-hidden="true" />
                 <img
                   v-if="mediaCacheKey(item) && mediaUrls[mediaCacheKey(item)]"
@@ -1087,6 +1562,7 @@ onBeforeUnmount(() => {
                     <span v-if="getCardMeta(item).sourceLabel" class="dk-src-chip">{{ getCardMeta(item).sourceLabel }}</span>
                     <span v-if="item.pinned" class="dk-pin-label">置顶</span>
                   </div>
+                  <span v-if="delivery(item)" class="dk-delivery">{{ delivery(item) }}</span>
                   <p v-if="getCardMeta(item).body" class="dk-list-body truncate">{{ getCardMeta(item).body }}</p>
                 </div>
                 <span class="dk-time mono dk-list-time">{{ formatRelativeTime(item.created_at || item.timestamp) }}</span>
@@ -1123,6 +1599,7 @@ onBeforeUnmount(() => {
                   <button type="button" class="od-btn od-btn--sm" @click="confirmRemove = null">取消</button>
                   <button type="button" class="od-btn od-btn--sm od-btn--danger" @click="itemAction(item, 'dismiss')">确认撤回</button>
                 </div>
+                </template>
               </article>
             </TransitionGroup>
 
@@ -1149,14 +1626,30 @@ onBeforeUnmount(() => {
                     v-preview="item"
                     :key="item.id"
                     :data-item-id="item.id"
+                    :data-unconfirmed-dismiss="isUnconfirmedDismiss(item) ? 'true' : undefined"
                     class="dk-card is-spotlight"
-                    :class="[
+                    :class="isUnconfirmedDismiss(item) ? ['dk-card--unconfirmed'] : [
                       `tone-${getCardMeta(item).tone}`,
                       cardMaterialClass(getCardMeta(item)),
-                      { 'is-pinned': item.pinned, 'is-dream': getCardMeta(item).kind === 'dream_card' || getCardMeta(item).kind === 'dream' },
+                      { 'just-delivered': item.id === deliveredId, 'is-pinned': item.pinned, 'is-dream': getCardMeta(item).kind === 'dream_card' || getCardMeta(item).kind === 'dream' },
                     ]"
-                    :style="cardMaterialClass(getCardMeta(item)) === 'mat-postcard' ? { '--card-tilt': deterministicTilt(item.id) } : undefined"
+                    :style="!isUnconfirmedDismiss(item) && cardMaterialClass(getCardMeta(item)) === 'mat-postcard' ? { '--card-tilt': deterministicTilt(item.id) } : undefined"
                   >
+                    <template v-if="isUnconfirmedDismiss(item)">
+                      <header class="dk-card-head">
+                        <span class="dk-type mono"><span>撤回结果待核对</span></span>
+                      </header>
+                      <h3 class="dk-card-title">撤回结果待核对</h3>
+                      <p class="dk-card-body">撤回请求已超时，正在等待服务端最终确认；已隐藏原内容且不会自动重发。</p>
+                      <footer class="dk-card-foot">
+                        <div class="dk-foot-actions">
+                          <button type="button" class="od-btn od-btn--sm" :disabled="loading || isWriteLocked" @click="recheckUnconfirmedDismiss">
+                            重新核对
+                          </button>
+                        </div>
+                      </footer>
+                    </template>
+                    <template v-else>
                     <span
                       v-if="cardMaterialClass(getCardMeta(item)) === 'mat-postcard'"
                       class="dk-postmark mono"
@@ -1216,6 +1709,10 @@ onBeforeUnmount(() => {
                     </div>
 
                     <footer class="dk-card-foot">
+                      <span v-if="delivery(item)" class="dk-delivery">
+                        <PawPrint v-if="item.delivery_state === 'companion_reply'" :size="14" />
+                        {{ delivery(item) }}
+                      </span>
                       <span v-if="getCardMeta(item).subtitle" class="dk-sub">{{ getCardMeta(item).subtitle }}</span>
                       <a
                         v-if="getCardMeta(item).url"
@@ -1233,6 +1730,7 @@ onBeforeUnmount(() => {
                         <button type="button" class="dk-read-btn" @click="(e) => openItemModal(item, e)">全文</button>
                       </div>
                     </footer>
+                    </template>
                   </article>
                 </TransitionGroup>
               </section>
@@ -1249,14 +1747,30 @@ onBeforeUnmount(() => {
                     v-preview="item"
                     :key="item.id"
                     :data-item-id="item.id"
+                    :data-unconfirmed-dismiss="isUnconfirmedDismiss(item) ? 'true' : undefined"
                     class="dk-card"
-                    :class="[
+                    :class="isUnconfirmedDismiss(item) ? ['dk-card--unconfirmed'] : [
                       `tone-${getCardMeta(item).tone}`,
                       cardMaterialClass(getCardMeta(item)),
-                      { 'is-pinned': item.pinned, 'is-dream': getCardMeta(item).kind === 'dream_card' || getCardMeta(item).kind === 'dream' },
+                      { 'just-delivered': item.id === deliveredId, 'is-pinned': item.pinned, 'is-dream': getCardMeta(item).kind === 'dream_card' || getCardMeta(item).kind === 'dream' },
                     ]"
-                    :style="cardMaterialClass(getCardMeta(item)) === 'mat-postcard' ? { '--card-tilt': deterministicTilt(item.id) } : undefined"
+                    :style="!isUnconfirmedDismiss(item) && cardMaterialClass(getCardMeta(item)) === 'mat-postcard' ? { '--card-tilt': deterministicTilt(item.id) } : undefined"
                   >
+                    <template v-if="isUnconfirmedDismiss(item)">
+                      <header class="dk-card-head">
+                        <span class="dk-type mono"><span>撤回结果待核对</span></span>
+                      </header>
+                      <h3 class="dk-card-title">撤回结果待核对</h3>
+                      <p class="dk-card-body">撤回请求已超时，正在等待服务端最终确认；已隐藏原内容且不会自动重发。</p>
+                      <footer class="dk-card-foot">
+                        <div class="dk-foot-actions">
+                          <button type="button" class="od-btn od-btn--sm" :disabled="loading || isWriteLocked" @click="recheckUnconfirmedDismiss">
+                            重新核对
+                          </button>
+                        </div>
+                      </footer>
+                    </template>
+                    <template v-else>
                     <span
                       v-if="cardMaterialClass(getCardMeta(item)) === 'mat-postcard'"
                       class="dk-postmark mono"
@@ -1316,6 +1830,10 @@ onBeforeUnmount(() => {
                     </div>
 
                     <footer class="dk-card-foot">
+                      <span v-if="delivery(item)" class="dk-delivery">
+                        <PawPrint v-if="item.delivery_state === 'companion_reply'" :size="14" />
+                        {{ delivery(item) }}
+                      </span>
                       <span v-if="getCardMeta(item).subtitle" class="dk-sub">{{ getCardMeta(item).subtitle }}</span>
                       <a
                         v-if="getCardMeta(item).url"
@@ -1333,6 +1851,7 @@ onBeforeUnmount(() => {
                         <button type="button" class="dk-read-btn" @click="(e) => openItemModal(item, e)">全文</button>
                       </div>
                     </footer>
+                    </template>
                   </article>
                 </TransitionGroup>
               </section>
@@ -1340,8 +1859,8 @@ onBeforeUnmount(() => {
               <details v-if="galleryOverflow.length" class="dk-overflow">
                 <summary>更多卡片（{{ galleryOverflow.length }}）</summary>
                 <button v-for="item in galleryOverflow" :key="item.id" type="button"
-                        class="od-btn od-btn--sm" @click="(e) => openItemModal(item, e)">
-                  {{ getCardMeta(item).title }}
+                        class="od-btn od-btn--sm" :disabled="isUnconfirmedDismiss(item)" @click="(e) => !isUnconfirmedDismiss(item) && openItemModal(item, e)">
+                  {{ isUnconfirmedDismiss(item) ? '撤回结果待核对' : getCardMeta(item).title }}
                 </button>
               </details>
 
@@ -1369,6 +1888,7 @@ onBeforeUnmount(() => {
               </EmptyState>
             </div>
           </Transition>
+          </div>
         </div>
       </div>
     </div>
@@ -1404,8 +1924,8 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-      <div v-if="sideTab === 'compose'" class="dk-pane">
-        <button v-if="alternate && (alternate.text || alternate.link || alternate.reply)" type="button" class="od-btn od-btn--sm" :disabled="dropping" @click="swapDraft">切换到另一份草稿</button>
+      <div v-if="sideTab === 'compose'" class="dk-pane" @paste="takePhoto" @dragover.prevent @drop.prevent="takePhoto">
+        <button v-if="alternate && (alternate.text || alternate.link || alternate.photo || alternate.reply)" type="button" class="od-btn od-btn--sm" :disabled="dropping" @click="swapDraft">切换到另一份草稿</button>
         <div v-if="draft.reply" class="dk-form-actions">
           <span class="truncate" role="status">
             {{ replyCard ? '回信给「' + getCardMeta(replyCard).title + '」' : '原卡片已更新或不可用' }}
@@ -1414,14 +1934,22 @@ onBeforeUnmount(() => {
         </div>
         <label class="dk-field">
           <span>留给猫猫的话</span>
-          <textarea ref="composeInputEl" v-model="noteText" class="od-textarea dk-stationery-input" rows="5" placeholder="写下此刻想分享的小事…" />
+          <textarea ref="composeInputEl" v-model="noteText" :readonly="dropping" class="od-textarea dk-stationery-input" rows="5" placeholder="写下此刻想分享的小事…" />
         </label>
         <label class="dk-field">
           <span>附加链接（可选）</span>
-          <input v-model="noteLink" class="od-input" type="url" placeholder="https://…" />
+          <input v-model="noteLink" :readonly="dropping" class="od-input" type="url" placeholder="https://…" />
         </label>
+        <div class="dk-photo-field">
+          <label class="od-btn od-btn--sm">
+            {{ draft.photo ? '更换照片' : '附上照片' }}
+            <input type="file" accept="image/png,image/jpeg,image/webp" :disabled="dropping" @change="pickPhoto" />
+          </label>
+          <span class="truncate">{{ draft.photo?.name || '也可以粘贴或拖入 · ≤ 2 MB' }}</span>
+          <button v-if="draft.photo" type="button" class="od-btn od-btn--sm" aria-label="移除照片" :disabled="dropping" @click="attachPhoto()"><X :size="13" /></button>
+        </div>
         <div class="dk-form-actions">
-          <button type="button" class="od-btn od-btn--primary" :disabled="dropping || (!noteText.trim() && !noteLink.trim())" @click="dropNote">
+          <button type="button" class="od-btn od-btn--primary" :disabled="dropping || (!noteText.trim() && !noteLink.trim() && !draft.photo)" @click="dropNote">
             <Send :size="13" /><span>{{ dropping ? '放置中…' : '放到书桌' }}</span>
           </button>
           <button type="button" class="od-btn dk-reply-btn" :disabled="replying || !bridgeReady || loading || !hasLoaded" @click="requestCatReply">
@@ -1437,7 +1965,8 @@ onBeforeUnmount(() => {
         </button>
         <p v-if="capsuleError" class="dk-muted">胶囊列表未能同步，请重新读取。</p>
         <div v-else-if="capsules.length" class="dk-cap-list">
-          <div v-for="cap in capsules" :key="cap.capsule_id" class="dk-cap-item">
+          <div v-for="cap in capsules" :key="cap.capsule_id" class="dk-cap-item"
+            :class="{ 'is-sealed': capsuleStateOf(cap) === 'sealed' }">
             <div class="dk-cap-head">
               <strong>{{ cap.date_bucket || cap.local_date || '经历胶囊' }}</strong>
               <span class="od-pill">{{ mapLabel(CAPSULE_LABELS, capsuleStateOf(cap), capsuleStateOf(cap)) }}</span>
@@ -1506,6 +2035,7 @@ onBeforeUnmount(() => {
               @error="modalImageFailed"
             />
             <p v-else-if="failedMedia.has(mediaCacheKey(activeItem))" role="status">照片暂时无法显示</p>
+            <span v-if="delivery(activeItem)" class="dk-delivery">{{ delivery(activeItem) }}</span>
             <p class="dk-modal-text">{{ getCardMeta(activeItem).body || '（无正文）' }}</p>
             <div v-if="getCardMeta(activeItem).tags.length" class="dk-tags">
               <span v-for="tag in getCardMeta(activeItem).tags" :key="tag" class="dk-tag">{{ tag }}</span>
@@ -1632,7 +2162,7 @@ onBeforeUnmount(() => {
   backdrop-filter: saturate(140%) blur(10px);
   -webkit-backdrop-filter: saturate(140%) blur(10px);
   border: 1px solid var(--border-strong);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
   box-shadow: var(--specular-top), 0 2px 6px -2px rgba(0, 0, 0, 0.14);
@@ -1816,7 +2346,7 @@ onBeforeUnmount(() => {
 }
 .dk-zone-hint {
   font-style: normal;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 500;
   padding: 1px 7px;
   border-radius: 999px;
@@ -1840,7 +2370,12 @@ onBeforeUnmount(() => {
   align-items: stretch;
 }
 .dk-spotlight-grid.is-single {
-  grid-template-columns: minmax(0, 680px);
+  grid-template-columns: minmax(0, 1fr);
+}
+.dk-spotlight-zone:has(.is-single) {
+  max-width: 800px;
+  margin-inline: auto;
+  background: radial-gradient(ellipse at top, color-mix(in srgb, var(--accent-gold) 22%, transparent), transparent 72%);
 }
 .dk-grid {
   display: grid;
@@ -1909,7 +2444,7 @@ onBeforeUnmount(() => {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.14);
   pointer-events: none;
 }
-:global([data-theme="light"]) .dk-card.mat-note {
+:is([data-theme="light"]) .dk-card.mat-note {
   background: linear-gradient(172deg, #fffaf0 0%, #f8f0df 100%);
   border-color: rgba(154, 91, 20, 0.20);
   border-top-color: rgba(154, 91, 20, 0.42);
@@ -1927,7 +2462,7 @@ onBeforeUnmount(() => {
     inset 0 0 0 4px color-mix(in srgb, var(--accent-violet) 22%, transparent),
     0 12px 28px -18px rgba(32, 16, 68, 0.56);
 }
-:global([data-theme="light"]) .dk-card.mat-postcard {
+:is([data-theme="light"]) .dk-card.mat-postcard {
   background:
     radial-gradient(240px 120px at 96% 4%, rgba(109, 40, 217, 0.10), transparent 72%),
     linear-gradient(165deg, #f9f6ff 0%, #f1ecfb 100%);
@@ -1991,7 +2526,7 @@ onBeforeUnmount(() => {
   opacity: 0.72;
   pointer-events: none;
 }
-:global([data-theme="light"]) .dk-card.mat-bookmark {
+:is([data-theme="light"]) .dk-card.mat-bookmark {
   background: linear-gradient(160deg, #f4f8ff 0%, #eef3fc 100%);
   border-color: rgba(63, 75, 216, 0.20);
   border-left-color: rgba(10, 138, 163, 0.75);
@@ -2003,7 +2538,7 @@ onBeforeUnmount(() => {
   border-top: 2px solid color-mix(in srgb, var(--accent-pink) 48%, transparent);
   background: color-mix(in srgb, var(--accent-pink) 6%, var(--bg-surface));
 }
-:global([data-theme="light"]) .dk-card.mat-letter {
+:is([data-theme="light"]) .dk-card.mat-letter {
   background: linear-gradient(168deg, #fff6fa 0%, #fbeef4 100%);
   border-color: rgba(190, 24, 93, 0.18);
   border-top-color: rgba(190, 24, 93, 0.42);
@@ -2014,7 +2549,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   padding-bottom: 13px;
 }
-:global([data-theme="light"]) .dk-card.mat-photo {
+:is([data-theme="light"]) .dk-card.mat-photo {
   background: #ffffff;
 }
 
@@ -2028,7 +2563,7 @@ onBeforeUnmount(() => {
   border-radius: 15px;
   background: color-mix(in srgb, var(--accent-gold) 8%, var(--bg-surface));
 }
-:global([data-theme="light"]) .dk-card.mat-ritual {
+:is([data-theme="light"]) .dk-card.mat-ritual {
   background: linear-gradient(168deg, #fff8eb 0%, #f8eedc 100%);
 }
 
@@ -2058,7 +2593,7 @@ onBeforeUnmount(() => {
   padding-left: 7px;
   border-left: 2.5px solid var(--card-accent);
   line-height: 1.15;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 650;
   letter-spacing: 0.04em;
   color: var(--card-accent);
@@ -2071,7 +2606,7 @@ onBeforeUnmount(() => {
 .dk-type.tone-amber { color: var(--accent-gold); }
 
 .dk-src-chip {
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 560;
   padding: 1px 6px;
   border-radius: 999px;
@@ -2079,7 +2614,7 @@ onBeforeUnmount(() => {
   color: var(--accent-pink);
 }
 .dk-pin-label {
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
@@ -2087,7 +2622,7 @@ onBeforeUnmount(() => {
   color: var(--accent-gold);
 }
 .dk-time {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 .dk-card-btns {
@@ -2133,7 +2668,7 @@ onBeforeUnmount(() => {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.08em;
 }
 .dk-img-skeleton::after {
@@ -2154,9 +2689,9 @@ onBeforeUnmount(() => {
 .dk-card-body {
   margin: 0;
   font-family: var(--font-serif);
-  font-size: 13px;
-  color: var(--text-secondary);
-  line-height: 1.68;
+  font-size: 15px;
+  color: var(--text-primary);
+  line-height: 1.8;
   display: -webkit-box;
   -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
@@ -2172,7 +2707,7 @@ onBeforeUnmount(() => {
   gap: 5px;
 }
 .dk-tag {
-  font-size: 11px;
+  font-size: 12px;
   padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
@@ -2194,7 +2729,7 @@ onBeforeUnmount(() => {
   gap: 5px;
 }
 .dk-sub {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2524,13 +3059,13 @@ onBeforeUnmount(() => {
   border-color: color-mix(in srgb, var(--accent-pink) 58%, var(--border-strong));
   color: var(--text-primary);
 }
-:global([data-theme="dark"]) .dk-reply-btn {
+:is([data-theme="dark"]) .dk-reply-btn {
   background: color-mix(in srgb, var(--accent-pink) 14%, var(--bg-elevated));
   border-color: color-mix(in srgb, var(--accent-pink) 46%, rgba(200, 210, 255, 0.24));
   color: #F4F6FB;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 4px 14px -8px rgba(244, 114, 182, 0.48);
 }
-:global([data-theme="dark"]) .dk-reply-btn:hover:not(:disabled) {
+:is([data-theme="dark"]) .dk-reply-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent-pink) 22%, var(--bg-elevated));
   border-color: color-mix(in srgb, var(--accent-pink) 68%, rgba(255, 255, 255, 0.28));
 }
@@ -2703,5 +3238,105 @@ onBeforeUnmount(() => {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
+}
+.dk-card, .dk-list-copy, .dk-card-head { min-width: 0; overflow-wrap: anywhere; }
+.dk-card-foot { flex-wrap: wrap; }
+.dk-delivery { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; color: var(--text-secondary); }
+.dk-card.mat-letter {
+  background: linear-gradient(165deg, color-mix(in srgb, var(--bg-elevated) 88%, #c79564), var(--bg-surface));
+  border: 1px solid var(--border-strong); border-radius: 5px;
+}
+.dk-card.mat-letter .dk-card-title, .dk-card.mat-photo .dk-card-title {
+  font-family: "STKaiti", "KaiTi", var(--font-serif); font-size: 19px; font-weight: 500;
+}
+.dk-card.mat-letter .dk-card-body {
+  background: repeating-linear-gradient(transparent 0 26px, var(--border-subtle) 26px 27px);
+}
+.dk-card.mat-letter .dk-delivery { color: var(--accent-gold); }
+.dk-card.mat-photo { padding: 12px 12px 19px; border-radius: 3px; }
+.dk-card.mat-photo .dk-card-img { border-radius: 1px; box-shadow: inset 0 0 0 1px var(--border-strong); }
+.dk-card.mat-postcard .dk-postmark { top: 44px; }
+.dk-card.mat-postcard .dk-card-body { padding-right: 36px; }
+.dk-card.mat-bookmark { align-self: start; height: auto; }
+.dk-cap-item.is-sealed {
+  background: linear-gradient(164deg, var(--accent-gold-soft) 48%, var(--border-strong) 49%, transparent 50%),var(--bg-surface);
+}
+.dk-cap-item.is-sealed .dk-cap-head::before, .effect-seal .dk-envelope::after {
+  content: "✦"; display: grid; place-items: center; height: 24px; width: 24px; color: #ffdf9e;
+  border: 3px double #c76b53; background: #902f24; box-shadow: 0 2px 4px #31150940; border-radius: 50%;
+}
+.dk-receipt {
+  position: absolute; left: 7%; bottom: 10%; z-index: 12; color: #ffe1a8;
+  filter: drop-shadow(0 8px 8px #220d0055); pointer-events: none;
+  animation: desk-arrive 2.2s both;
+}
+.effect-warm_drink { animation-duration: 4.8s; }
+.dk-shell.is-drawer-open .dk-receipt { z-index: 21; }
+@media (max-width: 600px) {
+  .dk-shell.is-drawer-open .dk-receipt { left: calc(50% - 26px); bottom: 19%; }
+}
+.dk-cup {
+  width: 56px; height: 42px; border-radius: 10% 10% 40% 40%; position: relative;
+  background: linear-gradient(115deg,#ebcd94,#fff6dd 27%,#b4916d);
+}
+.dk-cup::before { content: ""; position: absolute; top: -6px; left: 0; right: 0; height: 14px;
+  background: #724127; border: 3px solid #fff4d8; border-radius: 50%; }
+.dk-cup::after { content: ""; position: absolute; top: 6px; right: -17px; width: 22px; height: 23px;
+  border: 5px solid #e9d2ae; border-left: 0; border-radius: 0 55% 65% 0; }
+.dk-cup i { position: absolute; bottom: 100%; left: 20%; height: 28px; width: 9px; border-left: 3px solid #fff7e2; border-radius: 50%; filter: blur(2px); animation: desk-steam 1.8s infinite; }
+.dk-cup i:nth-child(2) { left: 49%; animation-delay: -.7s; }
+.dk-cup i:nth-child(3) { left: 72%; animation-delay: -1.3s; }
+.dk-envelope { position: relative; width: 80px; height: 50px; background: #d9b98a; border-radius: 3px; }
+.dk-envelope::before, .dk-envelope i { content: ""; position: absolute; inset: 0; background: #fff0ce;
+  clip-path: polygon(0 0,100% 0,50% 63%); transform-origin: top; animation: desk-fold .65s both; }
+.dk-envelope i { inset: 4px 8px; clip-path: none; background: #fffaf0; animation: none; }
+.effect-reply .dk-envelope i { transform: translateY(-19px); }
+.dk-envelope::before { z-index: 1; }
+.effect-seal .dk-envelope::after { position: absolute; left: 28px; top: 16px; z-index: 2; animation: desk-stamp .35s .58s both; }
+.dk-card.just-delivered { animation: desk-land .7s var(--spring-smooth); }
+@keyframes desk-steam { from { opacity: 0; transform: translateY(0); } 40% { opacity: .85; } to { opacity: 0; transform: translate(5px,-22px); } }
+@keyframes desk-fold { from { transform: perspective(170px) rotateX(-170deg); } to { transform: none; } }
+@keyframes desk-stamp { from { opacity: 0; transform: scale(1.7); } to { opacity: 1; transform: none; } }
+@keyframes desk-land { from { opacity: .3; transform: translate(20px,-26px) rotate(3deg); } to { transform: none; } }
+@keyframes desk-arrive { 0% { opacity: 0; transform: translateY(-20px) rotate(-6deg); } 20%, 80% { opacity: 1; transform: none; } 100% { opacity: 0; transform: translateY(-6px); } }
+@media (prefers-reduced-motion: reduce) {
+  .dk-receipt, .dk-ritual-glow { display: none; }
+  .dk-card.just-delivered { animation: none; }
+}
+@media (max-width: 600px) {
+  .dk-bar-actions { gap: 5px; }
+  .dk-bar-actions .od-btn { height: 34px; padding-inline: 8px; }
+  .dk-ritual-btn svg { display: none; }
+  .dk-list-row { padding-inline: 8px; }
+}
+.dk-photo-field { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 11px; }
+.dk-photo-field label { position: relative; flex: none; overflow: hidden; }
+.dk-photo-field label:focus-within { outline: 2px solid var(--border-focus); }
+.dk-photo-field input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.dk-stage-host { min-width: 0; }
+.dk-revoke-placeholders {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+.dk-revoke-placeholders.is-list {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+.dk-revoke-skeleton {
+  height: 112px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  opacity: 0.55;
+}
+.dk-revoke-placeholders.is-list .dk-revoke-skeleton {
+  height: 54px;
+  border-radius: 10px;
+}
+.dk-card--unconfirmed {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--status-warn, #f5a524) 48%, var(--border-strong));
+  opacity: 0.9;
 }
 </style>

@@ -330,6 +330,20 @@ for (const file of allFiles) {
   }
   dynamicCount += dynamic;
 
+  // Also validate statically declared i18n key constants / menu keys in sidebarItem.ts
+  if (rel.endsWith('vertical-sidebar/sidebarItem.ts')) {
+    const stripped = stripComments(raw);
+    const keyLiteralRe = /(['"])((?:core|features|messages)\.[A-Za-z0-9_.-]+)\1/g;
+    for (const m of stripped.matchAll(keyLiteralRe)) {
+      const full = m[2];
+      const line = stripped.slice(0, m.index).split('\n').length;
+      const absent = new Set(LANGS.filter((l) => !sets[l].has(full)));
+      if (absent.size) {
+        record(full, { langs: absent, text: `${rel}:${line}  sidebarItem('${full}')` });
+      }
+    }
+  }
+
   // Injected translators: a key is reported only when it resolves nowhere in any
   // locale under any namespace, so this pass cannot produce false positives. The
   // cost is that it cannot tell which namespace the parent actually supplied, so

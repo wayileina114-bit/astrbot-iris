@@ -44,13 +44,32 @@ function stamp(d: Date | null) {
     pad(d.getMonth() + 1) + '/' + pad(d.getDate());
   return date + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
+function stableEntryKey(e: LifeEntry, index: number): string {
+  const id = (e as { entry_id?: unknown; id?: unknown }).entry_id ?? (e as { id?: unknown }).id;
+  if (id !== undefined && id !== null && String(id).trim() !== '') {
+    return `id:${String(id)}`;
+  }
+  const ts = String(e.occurred_at ?? '').trim();
+  const title = String(e.title ?? e.activity ?? '').trim();
+  if (ts || title) {
+    return `fallback:${ts}:${title}`;
+  }
+  return `fallback:idx:${index}`;
+}
 const entries = computed(() => props.entries.slice(0, 8).map((e, index) => {
   const raw = e.occurred_at;
   const time = typeof raw === 'number' ? new Date(raw < 1e12 ? raw * 1000 : raw)
     : typeof raw === 'string' && /[T ]\d\d:\d\d/.test(raw) ? new Date(raw) : null;
   const d = time && Number.isFinite(time.getTime()) ? time : null;
-  return { e, index, d, minute: d ? d.getHours() * 60 + d.getMinutes() : -1,
-    title: e.title || e.activity || '日常记录', text: e.thought || e.summary || '' };
+  return {
+    e,
+    index,
+    key: stableEntryKey(e, index),
+    d,
+    minute: d ? d.getHours() * 60 + d.getMinutes() : -1,
+    title: e.title || e.activity || '日常记录',
+    text: e.thought || e.summary || '',
+  };
 }));
 const groups = computed(() => {
   // Keep every mark at its actual local time. Group only the hit area.
@@ -69,21 +88,26 @@ const closeBtn = ref<HTMLButtonElement>();
 const active = ref(false);
 const group = ref(-1);
 const ring = ref(-1);
-const selected = ref<number[]>([]);
+const selected = ref<string[]>([]);
 function showAll() {
   selected.value = [];
   sheet.value?.querySelector('section')?.scrollTo(0,0);
 }
 const preview = computed(() => groups.value[group.value]?.items ?? []);
-const visible = computed(() => selected.value.length ? entries.value.filter(b => selected.value.includes(b.index)) : entries.value);
-let timer: ReturnType<typeof setInterval> | undefined;
+const visible = computed(() => selected.value.length ? entries.value.filter(b => selected.value.includes(b.key)) : entries.value);
+const SYNC_COOLDOWN_MS = 15_000;
+let lastSyncAt = -Infinity;
+function requestFreshSync() {
+  if (document.hidden) return;
+  const now = performance.now();
+  if (now - lastSyncAt < SYNC_COOLDOWN_MS) return;
+  lastSyncAt = now;
+  emit('sync');
+}
 function engage() {
   if (sheet.value?.open) return;
   active.value = true;
-  if (timer === undefined) {
-    emit('sync');
-    timer = setInterval(() => { if (!document.hidden) emit('sync'); }, 15000);
-  }
+  requestFreshSync();
 }
 function hidePreview() {
   if (!sheet.value?.open) leave();
@@ -91,7 +115,6 @@ function hidePreview() {
 function leave() {
   active.value = false;
   ring.value = group.value = -1;
-  if (!sheet.value?.open) { clearInterval(timer); timer = undefined; }
 }
 function point(e: MouseEvent) {
   const rect = face.value!.getBoundingClientRect();
@@ -110,8 +133,8 @@ function point(e: MouseEvent) {
 }
 async function open(e: MouseEvent) {
   if (e.detail) point(e);
-  engage();
-  selected.value = e.detail ? preview.value.map(b => b.index) : [];
+  requestFreshSync();
+  selected.value = e.detail ? preview.value.map(b => b.key) : [];
   active.value = false;
   await nextTick();
   if (sheet.value && !sheet.value.open) {
@@ -124,8 +147,8 @@ function close() { sheet.value?.close(); leave(); }
 watch(() => props.entries, () => {
   group.value = -1;
   if (selected.value.length) {
-    const valid = new Set(entries.value.map(b => b.index));
-    selected.value = selected.value.filter(i => valid.has(i));
+    const valid = new Set(entries.value.map(b => b.key));
+    selected.value = selected.value.filter(k => valid.has(k));
   }
 });
 onBeforeUnmount(close);
@@ -226,7 +249,7 @@ function arcPath(radius: number, frac: number): string {
         </div>
         <small v-if="stale">情绪更新失败，显示上次读数</small>
         <section tabindex="0" aria-label="生活记录">
-          <article v-for="b in visible" :key="b.index">
+          <article v-for="b in visible" :key="b.key">
             <small>{{ stamp(b.d) }}{{ b.e.location ? ' · ' + b.e.location : '' }}</small>
             <h3>{{ b.title }}</h3>
             <p v-if="b.e.activity && b.e.activity !== b.title">{{ b.e.activity }}</p>

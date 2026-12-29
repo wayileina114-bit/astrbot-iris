@@ -8,7 +8,6 @@ import confirmPlugin from './plugins/confirmPlugin';
 import { setupI18n } from './i18n/composables';
 import '@/scss/style.scss';
 
-import print from 'vue3-print-nb';
 import { setupHttpClient } from './api/http';
 import { waitForRouterReadyInBackground } from './utils/routerReadiness.mjs';
 import { syncCustomThemeColors } from './utils/themeColors';
@@ -30,10 +29,22 @@ function setupThemeSync(pinia: ReturnType<typeof createPinia>) {
 
     // 1. 若当前是 system 模式，重新用 matchMedia 计算，防止 SSR / 构建时偏差
     if (customizer.themeMode === 'system') {
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      let prefersDark = false;
+      try {
+        prefersDark =
+          typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-color-scheme: dark)').matches;
+      } catch {
+        prefersDark = false;
+      }
       const uiTheme = prefersDark ? 'PurpleThemeDark' : 'PurpleTheme';
       customizer.uiTheme = uiTheme;
-      localStorage.setItem('uiTheme', uiTheme);
+      try {
+        localStorage.setItem('uiTheme', uiTheme);
+      } catch {
+        // Ignore storage restrictions.
+      }
     }
 
     // 2. 将 Vuetify 主题对齐到 store
@@ -43,24 +54,44 @@ function setupThemeSync(pinia: ReturnType<typeof createPinia>) {
     syncCustomThemeColors(vuetify.theme.themes.value);
 
     // 4. 全局唯一 matchMedia 监听器：仅在 system 模式下响应系统切换
-    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    mediaQuery.addEventListener('change', (e) => {
-      if (customizer.themeMode !== 'system') return;
-      const uiTheme = e.matches ? 'PurpleThemeDark' : 'PurpleTheme';
-      customizer.uiTheme = uiTheme;
-      localStorage.setItem('uiTheme', uiTheme);
-      vuetify.theme.global.name.value = uiTheme;
-    });
+    try {
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+        const onSchemeChange = (e: MediaQueryListEvent) => {
+          if (customizer.themeMode !== 'system') return;
+          const uiTheme = e.matches ? 'PurpleThemeDark' : 'PurpleTheme';
+          customizer.uiTheme = uiTheme;
+          try {
+            localStorage.setItem('uiTheme', uiTheme);
+          } catch {
+            // Ignore storage restrictions.
+          }
+          vuetify.theme.global.name.value = uiTheme;
+        };
+        if (typeof mediaQuery.addEventListener === 'function') {
+          mediaQuery.addEventListener('change', onSchemeChange);
+        }
+      }
+    } catch {
+      // Ignore environments without matchMedia listener support.
+    }
 
-    // 5. Sync the desktop window's appearance with the app theme, so the native
-    //    vibrancy material matches the sidebar/header in both light and dark mode.
-    const syncDesktopWindowTheme = () => {
+    // 5. Sync document root polarity (keeping the pre-mount <head> styles in sync
+    //    after runtime theme switches) and the desktop window's vibrancy appearance.
+    const syncDocumentAndWindowTheme = () => {
+      const isDark = customizer.uiTheme === 'PurpleThemeDark';
+      const rootStyle = document.documentElement?.style;
+      if (rootStyle) {
+        rootStyle.background = isDark ? '#08090D' : '#EDEAE3';
+        rootStyle.colorScheme = isDark ? 'dark' : 'light';
+      }
       const setWindowTheme = window.astrbotDesktop?.setWindowTheme;
-      if (typeof setWindowTheme !== 'function') return;
-      setWindowTheme(customizer.uiTheme === 'PurpleThemeDark' ? 'dark' : 'light');
+      if (typeof setWindowTheme === 'function') {
+        setWindowTheme(isDark ? 'dark' : 'light');
+      }
     };
-    syncDesktopWindowTheme();
-    watch(() => customizer.uiTheme, syncDesktopWindowTheme);
+    syncDocumentAndWindowTheme();
+    watch(() => customizer.uiTheme, syncDocumentAndWindowTheme);
   });
 }
 
@@ -72,7 +103,6 @@ setupI18n().then(async () => {
   const pinia = createPinia();
   app.use(pinia);
   app.use(router);
-  app.use(print);
   app.use(vuetify);
   app.use(confirmPlugin);
   await router.isReady();
@@ -87,7 +117,6 @@ setupI18n().then(async () => {
   const pinia = createPinia();
   app.use(pinia);
   app.use(router);
-  app.use(print);
   app.use(vuetify);
   app.use(confirmPlugin);
   app.directive('slide', slide).directive('count', count).mount('#app');

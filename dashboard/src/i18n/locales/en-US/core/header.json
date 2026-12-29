@@ -103,6 +103,13 @@
       "downloadAndUpdate": "Download and Update"
     }
   },
+  "pluginSlot": {
+    "connected": "Plugin connected",
+    "openCommandPalette": "Open command palette ({shortcut})",
+    "searchPlaceholder": "Search…",
+    "pluginNavigation": "Plugin navigation",
+    "pluginViewSwitch": "Switch plugin view"
+  },
   "accountDialog": {
     "title": "Modify Account",
     "securityWarning": "Security Reminder: Please change your password to secure your account",

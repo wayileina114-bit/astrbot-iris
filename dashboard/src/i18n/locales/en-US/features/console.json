@@ -67,6 +67,25 @@
     "stillExporting": "Still exporting.",
     "largeExport": "There is a large amount of log data. Export is still in progress. Please wait."
   },
+  "pulseBar": {
+    "coreOnline": "Core Online",
+    "coreError": "Connection Error",
+    "pending": "Checking",
+    "cacheHit": "Cache {pct}%",
+    "companionOnline": "Companion Active",
+    "companionIdle": "Standing By",
+    "drawerAriaLabel": "Live console drawer",
+    "drawerTitle": "Live Console",
+    "fullConsole": "Full Console",
+    "traceDiagnostics": "Trace Diagnostics",
+    "closeDrawer": "Close console drawer",
+    "closeDrawerTitle": "Close console drawer (Esc)",
+    "barAriaLabel": "AstrBot status pulse bar",
+    "warnCount": "{count} warnings",
+    "toggleDrawer": "Toggle live console drawer",
+    "toggleDrawerTitle": "Toggle live console drawer (Ctrl+`)",
+    "consoleButton": "Console"
+  },
   "debugHint": {
     "text": "Debug logs can be enabled in \"Configuration File → System → Console Log Level\""
   }

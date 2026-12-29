@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { useDelayedLoading, useReceipt } from '../../../../dashboard/src/utils/livingMotion';
 import { Check as ReceiptCheck } from '@lucide/vue';
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { nextTick, computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   Activity,
   BellOff,
   Clock,
   Compass,
   MapPin,
+  Orbit,
   Plus,
   RefreshCw,
   Sparkles,
@@ -16,7 +17,7 @@ import {
   Zap,
 } from '@lucide/vue';
 import { formatRelativeTime, type PluginBridge } from '@shared/bridge';
-import type { DeskState, LifeOverview, ObsessionArc } from '@shared/types';
+import type { DeskState, LifeEntry, LifeOverview, LifePage, ObsessionArc, ReadingOrigin } from '@shared/types';
 import PanelCard from '@shared/components/PanelCard.vue';
 import SquircleIcon from '@shared/components/SquircleIcon.vue';
 import StatusLed from '@shared/components/StatusLed.vue';
@@ -29,10 +30,21 @@ const props = defineProps<{
   bridge: PluginBridge | null;
   bridgeReady: boolean;
   refreshNonce: number;
+  focusEntry?: string;
+  initialPage?: LifePage;
   theme?: 'dark' | 'light';
   desk?: DeskState | null;
 }>();
 
+const requestedEntry = ref<HTMLElement>();
+let didReveal = false;
+function entryDay(value?: number | string) {
+  if (!value) return '';
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)) return value.slice(0, 10);
+  const time = Number(value);
+  const day = new Date(time < 1e12 ? time * 1000 : time);
+  return Number.isFinite(day.valueOf()) ? day.toLocaleDateString('sv-SE') : '';
+}
 const isLight = ref(props.theme ? props.theme === 'light' : document.documentElement.dataset.theme === 'light');
 let themeObserver: MutationObserver | undefined;
 watch(() => props.theme, (val) => {
@@ -40,6 +52,7 @@ watch(() => props.theme, (val) => {
 });
 
 const emit = defineEmits<{
+  explore: [origin: ReadingOrigin];
   toast: [tone: 'ok' | 'warn' | 'err', text: string];
 }>();
 
@@ -55,8 +68,18 @@ const refreshed = useReceipt();
 const waking = ref(false);
 const armedClearShares = ref(false);
 const newInterest = ref('');
-const dayFilter = ref('');
-const kindFilter = ref('');
+const dayFilter = ref(props.initialPage?.day || '');
+const kindFilter = ref(props.initialPage?.kind || '');
+// Keep only the query that fetched each entry. Returning always checks the current scope.
+const sourcePages = new Map<string, LifePage>();
+function exploreEntry(entry: LifeEntry) {
+  const id = entry.entry_id || entry.id;
+  if (!id) return;
+  emit('explore', {
+    tab: 'life', id, day: entryDay(entry.occurred_at),
+    title: entry.title || entry.activity || '', lifePage: sourcePages.get(id),
+  });
+}
 const nextCursor = ref('');
 const pageSize = 20;
 const legacyLimit = ref(0);
@@ -510,7 +533,12 @@ async function load(manual = false, more = false) {
   loadError.value = false;
   try {
     const legacy = more && legacyLimit.value > 0;
-    const params: Record<string, any> = { limit: legacy ? legacyLimit.value + pageSize : pageSize, paged: '1' };
+    const initial = !hasLoaded.value && !more && !manual ? props.initialPage : undefined;
+    const params: Record<string, any> = {
+      limit: legacy ? legacyLimit.value + pageSize : initial?.limit || pageSize,
+      paged: '1',
+    };
+    if (initial?.cursor) params.cursor = initial.cursor;
     if (more && !legacy) params.cursor = nextCursor.value;
     if (/^\d{4}-\d{2}-\d{2}$/.test(dayFilter.value)) params.day = dayFilter.value;
     if (kindFilter.value) params.kind = kindFilter.value;
@@ -520,13 +548,30 @@ async function load(manual = false, more = false) {
     const cursor = (life as LifeOverview & { next_cursor?: string }).next_cursor;
     legacyLimit.value = !Object.hasOwn(life, 'next_cursor') && life.entries.length >= params.limit && params.limit < 100 ? params.limit : 0;
     nextCursor.value = cursor || (legacyLimit.value ? 'legacy' : '');
+    if (!more || legacy) sourcePages.clear();
+    const page: LifePage = {
+      day: dayFilter.value, kind: kindFilter.value, limit: params.limit, cursor: params.cursor,
+    };
+    for (const entry of life.entries) {
+      const id = entry.entry_id || entry.id;
+      if (id && !sourcePages.has(id)) sourcePages.set(id, page);
+    }
     if (more && !legacy && overview.value) {
-      const ids = new Set(overview.value.entries.map(e => e.entry_id));
-      overview.value.entries.push(...life.entries.filter(e => !ids.has(e.entry_id)));
+      const ids = new Set(overview.value.entries.map(e => e.entry_id || e.id));
+      overview.value.entries.push(...life.entries.filter(e => !ids.has(e.entry_id || e.id)));
       return;
     }
     overview.value = life;
     obsessions.value = Array.isArray(life.active_obsessions) ? life.active_obsessions : [];
+    if (!didReveal && props.focusEntry) {
+      await nextTick();
+      if (version !== readVersion) return;
+      didReveal = true;
+      if (requestedEntry.value) {
+        requestedEntry.value.focus({ preventScroll: true });
+        requestedEntry.value.scrollIntoView({ block: 'center' });
+      } else emit('toast', 'warn', '原页中未找到这段足迹，记录可能已更新');
+    }
     if (manual) refreshed.confirm();
   } catch {
     if (version === readVersion) {
@@ -887,7 +932,8 @@ onMounted(() => {
           <article
             v-for="(entry, idx) in overview.entries"
             :key="entry.entry_id || entry.id || idx"
-            class="lf-entry"
+            class="lf-entry" tabindex="-1"
+            :ref="el => { if (el && focusEntry && (entry.entry_id || entry.id) === focusEntry) requestedEntry = el as HTMLElement }"
             :class="[`tone-${entryTone(entry.kind)}`, entryTimeOfDay(entry.occurred_at), { 'has-thought': Boolean(entry.thought || entry.summary) }]"
           >
             <span class="lf-node" aria-hidden="true" />
@@ -898,6 +944,10 @@ onMounted(() => {
               </span>
               <span class="mono lf-entry-time">{{ formatRelativeTime(entry.occurred_at) }}</span>
             </div>
+            <button v-if="entry.entry_id || entry.id" type="button" class="lf-stars"
+              @click="exploreEntry(entry)">
+              <Orbit :size="13" /> 去星图
+            </button>
             <h3 class="lf-entry-title">{{ entry.title || entry.activity || '日常记录' }}</h3>
             <p v-if="entry.thought || entry.summary" class="lf-entry-body">{{ entry.thought || entry.summary }}</p>
           </article>
@@ -1652,4 +1702,6 @@ onMounted(() => {
   .lf-tags, .lf-scroll { max-height: none; overflow: visible; }
   .lf-side { scrollbar-width: thin; }
 }
+.lf-entry:focus { outline: 2px solid var(--accent-gold); outline-offset: 2px; }
+.lf-stars { float: right; display: inline-flex; gap: 5px; align-items: center; padding: 6px; font-size: 12px; color: var(--accent-indigo); background: none; border: none; cursor: pointer; }
 </style>

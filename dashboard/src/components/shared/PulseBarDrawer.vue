@@ -11,7 +11,13 @@ import {
   X,
 } from "@lucide/vue";
 import ConsoleDisplayer from "@/components/shared/ConsoleDisplayer.vue";
-import { observeSession } from "@/utils/sessionBoundary";
+import { getToken } from "@/api/http";
+import {
+  getAuthGeneration,
+  isCurrentAuthGeneration,
+  observeSession,
+} from "@/utils/sessionBoundary";
+import { useI18n, useModuleI18n } from "@/i18n/composables";
 import { pluginSidebarState } from "@/composables/usePluginSidebarItems";
 import { useCustomizerStore } from "@/stores/customizer";
 import { useShellBusStore } from "@/stores/shellBus";
@@ -20,6 +26,8 @@ const route = useRoute();
 const router = useRouter();
 const customizer = useCustomizerStore();
 const shellBus = useShellBusStore();
+const { locale } = useI18n();
+const { tm } = useModuleI18n("features/console");
 
 const hasOpened = ref(false);
 const drawerRef = ref<HTMLElement | null>(null);
@@ -53,13 +61,90 @@ const presenceDotClass = computed(() => {
   return "is-ok";
 });
 
-const healthLabel = computed(() => {
-  const label = shellBus.pulse.label?.trim();
-  if (!label) return shellBus.pulse.ok ? "Core" : "异常";
-  if (!shellBus.presence.active && label === "AstrBot Ready") {
-    return shellBus.pulse.ok ? "Core" : "异常";
+const healthClass = computed(() => shellBus.pulse.ok === null ? 'is-idle' : shellBus.pulse.ok ? 'is-ok' : 'is-err');
+const pulseStatusLabel = computed(() => {
+  if (shellBus.pulse.ok === null) return tm("pulseBar.pending");
+  return shellBus.pulse.ok
+    ? tm("pulseBar.coreOnline")
+    : tm("pulseBar.coreError");
+});
+let pulseTimer: number | undefined;
+let probe: AbortController | undefined;
+let pulseAuthenticated = Boolean(getToken());
+
+async function measureCore() {
+  if (document.hidden || isUnmounted || !pulseAuthenticated || probe) return;
+  const authGen = getAuthGeneration();
+  const controller = new AbortController();
+  probe = controller;
+  const start = performance.now();
+  try {
+    const { data } = await axios.get('/api/v1/stats/versions', {
+      signal: controller.signal, timeout: 5000, headers: { 'Cache-Control': 'no-cache' },
+    });
+    if (
+      controller.signal.aborted ||
+      !pulseAuthenticated ||
+      !isCurrentAuthGeneration(authGen)
+    ) {
+      return;
+    }
+    const version = unwrapPayload(data)?.astrbot_version;
+    if (typeof version !== 'string' || !version.trim()) throw new Error('No core version');
+    shellBus.updatePulse({
+      ok: true,
+      label: tm("pulseBar.coreOnline"),
+      latencyMs: performance.now() - start,
+    });
+  } catch (err) {
+    if (
+      controller.signal.aborted ||
+      !pulseAuthenticated ||
+      !isCurrentAuthGeneration(authGen)
+    ) {
+      return;
+    }
+    const status = getHttpStatus(err);
+    if (status === 401 || status === 403) {
+      stopPulsePolling();
+      return;
+    }
+    shellBus.updatePulse({
+      ok: false,
+      label: tm("pulseBar.coreError"),
+      latencyMs: null,
+    });
+  } finally {
+    if (probe === controller) probe = undefined;
   }
-  return label;
+}
+
+function resetPulse() {
+  probe?.abort();
+  probe = undefined;
+  shellBus.updatePulse({ ok: null, label: tm("pulseBar.pending"), latencyMs: null });
+}
+
+function startPulsePolling() {
+  if (pulseTimer !== undefined) {
+    window.clearInterval(pulseTimer);
+    pulseTimer = undefined;
+  }
+  if (!pulseAuthenticated || isUnmounted) return;
+  if (!document.hidden) void measureCore();
+  pulseTimer = window.setInterval(measureCore, 60000);
+}
+
+function stopPulsePolling() {
+  if (pulseTimer !== undefined) {
+    window.clearInterval(pulseTimer);
+    pulseTimer = undefined;
+  }
+  resetPulse();
+}
+
+watch(locale, () => {
+  shellBus.updatePulse({ label: pulseStatusLabel.value });
 });
 
 const telemetryParts = computed(() => {
@@ -71,7 +156,7 @@ const telemetryParts = computed(() => {
     shellBus.pulse.cacheHitPct !== null &&
     Number.isFinite(shellBus.pulse.cacheHitPct)
   ) {
-    parts.push(`缓存 ${Math.round(shellBus.pulse.cacheHitPct)}%`);
+    parts.push(tm("pulseBar.cacheHit", { pct: Math.round(shellBus.pulse.cacheHitPct) }));
   }
   return parts;
 });
@@ -192,8 +277,8 @@ function applyPresenceSnapshot(
     str(postureObj?.label, 32) || str(postureObj?.mood_tag, 32);
   const activity = str(lifeStateObj?.current_activity, 64);
   const text = live
-    ? [moodLabel || "在线陪伴", activity].filter(Boolean).join(" · ")
-    : activity || "安静守候";
+    ? [moodLabel || tm("pulseBar.companionOnline"), activity].filter(Boolean).join(" · ")
+    : activity || tm("pulseBar.companionIdle");
   const tone = live ? "ok" : "idle";
 
   shellBus.setPresence({
@@ -430,26 +515,41 @@ function handleKeydown(event: KeyboardEvent) {
 }
 
 function onPresenceVisibilityChange() {
+  if (document.hidden) resetPulse();
+  else if (pulseAuthenticated) void measureCore();
   if (document.visibilityState !== "visible") {
     cancelPendingPresence();
-  } else if (presenceTimer !== null && !presenceAbortController) {
+  } else if (pulseAuthenticated && presenceTimer !== null && !presenceAbortController) {
     void fetchCompanionPresence();
   }
 }
 
 const session = observeSession((authenticated) => {
+  pulseAuthenticated = Boolean(authenticated);
   legacyFallbackReason = null;
   stopPresencePolling(true);
-  if (authenticated && isCompanionActive.value) startPresencePolling();
+  if (pulseAuthenticated) {
+    startPulsePolling();
+    if (isCompanionActive.value) startPresencePolling();
+  } else {
+    stopPulsePolling();
+  }
 });
 
 onMounted(() => {
+  pulseAuthenticated = Boolean(getToken());
+  if (pulseAuthenticated) {
+    startPulsePolling();
+  } else {
+    resetPulse();
+  }
   document.addEventListener("visibilitychange", onPresenceVisibilityChange);
   window.addEventListener("keydown", handleKeydown);
 });
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  stopPulsePolling();
   session.dispose();
   legacyFallbackReason = null;
   stopPresencePolling(true);
@@ -467,14 +567,14 @@ onBeforeUnmount(() => {
         ref="drawerRef"
         class="pulse-drawer"
         role="region"
-        aria-label="实时控制台抽屉"
+        :aria-label="tm('pulseBar.drawerAriaLabel')"
         :aria-hidden="!shellBus.consoleDrawerOpen"
         :inert="!shellBus.consoleDrawerOpen"
       >
         <header class="pulse-drawer__header">
           <div class="pulse-drawer__title-group">
             <Terminal :size="13" class="pulse-drawer__title-icon" aria-hidden="true" />
-            <span class="pulse-drawer__title">实时控制台</span>
+            <span class="pulse-drawer__title">{{ tm("pulseBar.drawerTitle") }}</span>
             <span class="pulse-drawer__subtitle">Console</span>
           </div>
           <div class="pulse-drawer__actions">
@@ -483,7 +583,7 @@ onBeforeUnmount(() => {
               class="pulse-drawer__link"
               @click="navigateFromDrawer('/console')"
             >
-              <span>完整控制台</span>
+              <span>{{ tm("pulseBar.fullConsole") }}</span>
               <ExternalLink :size="11" aria-hidden="true" />
             </button>
             <button
@@ -492,13 +592,13 @@ onBeforeUnmount(() => {
               @click="navigateFromDrawer('/trace')"
             >
               <Activity :size="11" aria-hidden="true" />
-              <span>Trace 诊断</span>
+              <span>{{ tm("pulseBar.traceDiagnostics") }}</span>
             </button>
             <button
               type="button"
               class="pulse-drawer__close"
-              aria-label="关闭控制台抽屉"
-              title="关闭控制台抽屉 (Esc)"
+              :aria-label="tm('pulseBar.closeDrawer')"
+              :title="tm('pulseBar.closeDrawerTitle')"
               @click="closeDrawer"
             >
               <span class="pulse-drawer__esc">Esc</span>
@@ -519,7 +619,7 @@ onBeforeUnmount(() => {
 
     <footer
       class="pulse-bar"
-      aria-label="AstrBot 状态脉搏条"
+      :aria-label="tm('pulseBar.barAriaLabel')"
     >
       <div class="pulse-bar__left">
         <button
@@ -534,8 +634,7 @@ onBeforeUnmount(() => {
           <span class="pulse-presence__text">{{ shellBus.presence.text }}</span>
         </button>
         <span v-else class="pulse-ready">
-          <span class="pulse-dot is-ok" aria-hidden="true" />
-          <span class="pulse-ready__text">AstrBot Ready</span>
+          <span class="pulse-ready__text">AstrBot</span>
         </span>
       </div>
 
@@ -545,15 +644,15 @@ onBeforeUnmount(() => {
           role="status"
           aria-live="polite"
           aria-atomic="true"
-          :class="shellBus.pulse.ok ? 'is-ok' : 'is-err'"
-          :title="shellBus.pulse.label || (shellBus.pulse.ok ? 'Core 在线' : 'Core 异常')"
+          :class="healthClass"
+          :title="pulseStatusLabel"
         >
           <span
             class="pulse-dot"
-            :class="shellBus.pulse.ok ? 'is-ok' : 'is-err'"
+            :class="healthClass"
             aria-hidden="true"
           />
-          <span class="pulse-health__label">{{ healthLabel }}</span>
+          <span class="pulse-health__label">{{ pulseStatusLabel }}</span>
         </span>
 
         <span
@@ -567,7 +666,7 @@ onBeforeUnmount(() => {
         <span
           v-if="shellBus.pulse.warnCount > 0"
           class="pulse-warn-pill"
-          :title="`${shellBus.pulse.warnCount} 条告警`"
+          :title="tm('pulseBar.warnCount', { count: shellBus.pulse.warnCount })"
         >
           ⚠ {{ shellBus.pulse.warnCount }}
         </span>
@@ -577,12 +676,12 @@ onBeforeUnmount(() => {
           class="pulse-toggle"
           :class="{ 'is-open': shellBus.consoleDrawerOpen }"
           :aria-expanded="shellBus.consoleDrawerOpen"
-          aria-label="切换实时控制台抽屉"
-          title="切换实时控制台抽屉 (Ctrl+`)"
+          :aria-label="tm('pulseBar.toggleDrawer')"
+          :title="tm('pulseBar.toggleDrawerTitle')"
           @click="toggleDrawer"
         >
           <Terminal :size="11" aria-hidden="true" />
-          <span>控制台</span>
+          <span>{{ tm("pulseBar.consoleButton") }}</span>
           <kbd class="pulse-kbd">Ctrl+`</kbd>
           <ChevronDown v-if="shellBus.consoleDrawerOpen" :size="11" aria-hidden="true" />
           <ChevronUp v-else :size="11" aria-hidden="true" />
@@ -703,7 +802,7 @@ onBeforeUnmount(() => {
   background: var(--pb-accent-soft);
   color: var(--pb-ink);
   font: inherit;
-  font-size: 10.5px;
+  font-size: 12px;
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
@@ -728,7 +827,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   color: var(--pb-muted);
-  font-size: 10.5px;
+  font-size: 12px;
   overflow: hidden;
   white-space: nowrap;
 }
@@ -748,7 +847,7 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--pb-muted);
   font: inherit;
-  font-size: 10.5px;
+  font-size: 12px;
   cursor: pointer;
   transition: color 140ms ease, background-color 140ms ease;
 }
@@ -780,7 +879,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 5px;
   color: var(--pb-ink-2);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .pulse-health.is-err {
@@ -789,7 +888,7 @@ onBeforeUnmount(() => {
 
 .pulse-metric {
   color: var(--pb-muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 .pulse-warn-pill {
@@ -814,7 +913,7 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--pb-ink-2);
   font: inherit;
-  font-size: 10.5px;
+  font-size: 12px;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
@@ -881,7 +980,7 @@ onBeforeUnmount(() => {
 }
 
 .pulse-drawer__subtitle {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--pb-muted);
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -970,7 +1069,7 @@ onBeforeUnmount(() => {
   .pulse-bar__center {
     display: none;
   }
-  .pulse-metric {
+  .pulse-kbd, .pulse-metric {
     display: none;
   }
 }

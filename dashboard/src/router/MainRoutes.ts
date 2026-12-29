@@ -177,7 +177,12 @@ const MainRoutes = {
       component: () => import('@/views/DataPage.vue'),
       // Reopen the last visited tab, falling back to Statistics by default.
       redirect: (to: RouteLocationNormalized) => {
-        const lastTab = localStorage.getItem('data_last_tab');
+        let lastTab: string | null = null;
+        try {
+          lastTab = localStorage.getItem('data_last_tab');
+        } catch {
+          lastTab = null;
+        }
         return redirectToDataTab(
           lastTab && ['Stats', 'Conversation', 'Console', 'Trace'].includes(lastTab) ? lastTab : 'Stats'
         )(to);

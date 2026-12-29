@@ -1,11 +1,14 @@
 import { defineStore } from "pinia";
 import { pluginApi, statsApi } from "@/api/v1";
 
+let pendingVersionRequest = null;
+
 export const useCommonStore = defineStore("common", {
   state: () => ({
     startTime: -1,
     astrbotVersion: "",
     dashboardVersion: "",
+    versionInfo: null,
 
     pluginMarketData: [],
     pluginMarketDataBySource: {},
@@ -20,13 +23,34 @@ export const useCommonStore = defineStore("common", {
       this.astrbotVersion = String(version || "").replace(/^v/i, "");
       this.dashboardVersion = String(dashboardVersion || "");
     },
+    async fetchVersionInfo(force = false) {
+      if (!force && this.versionInfo) {
+        return this.versionInfo;
+      }
+      if (!force && pendingVersionRequest) {
+        return pendingVersionRequest;
+      }
+      const req = statsApi
+        .version()
+        .then((res) => {
+          const data = res.data?.data || {};
+          this.versionInfo = data;
+          this.setAstrBotVersion(data.version, data.dashboard_version);
+          return data;
+        })
+        .finally(() => {
+          if (pendingVersionRequest === req) {
+            pendingVersionRequest = null;
+          }
+        });
+      pendingVersionRequest = req;
+      return req;
+    },
     async fetchAstrBotVersion(force = false) {
       if (!force && this.astrbotVersion) {
         return this.astrbotVersion;
       }
-      const res = await statsApi.version();
-      const data = res.data?.data || {};
-      this.setAstrBotVersion(data.version, data.dashboard_version);
+      await this.fetchVersionInfo(force);
       return this.astrbotVersion;
     },
     getStartTime() {

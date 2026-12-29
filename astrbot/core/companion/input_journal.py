@@ -154,11 +154,18 @@ class HostInputSubmission:
     """A native runner's exact accepted inputs, never decoded from model fields."""
 
     owner: object = field(repr=False)
-    runner: object = field(repr=False)
+    _runner: object = field(repr=False)
     event: object = field(repr=False)
     inputs: tuple = field(repr=False)
     routes: tuple = field(default=(), repr=False)
     token: str = field(default_factory=lambda: uuid.uuid4().hex, repr=False)
+
+    @property
+    def runner(self):
+        """Return the exact live runner without keeping its turn alive."""
+        if isinstance(self._runner, weakref.ReferenceType):
+            return self._runner()
+        return self._runner
 
     @property
     def claimed(self):
@@ -1476,9 +1483,14 @@ class HostInputJournal:
                 if sibling not in included_events:
                     sibling.set_extra("_companion_group_merged_into", None)
                     self.hooks.group_coordinator.add(sibling)
+        # The runner owns its submission. Keep only a reverse identity check.
+        try:
+            runner_ref = weakref.ref(runner)
+        except TypeError:
+            runner_ref = runner
         return HostInputSubmission(
             self,
-            runner,
+            runner_ref,
             event,
             tuple(inputs),
             tuple(

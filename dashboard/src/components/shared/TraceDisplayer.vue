@@ -21,11 +21,12 @@ import {
   Wrench,
   X,
 } from "@lucide/vue";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { EventSourcePolyfill } from "event-source-polyfill";
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { logApi, traceApi, pluginApi, sessionApi } from "@/api/v1";
 import { useModuleI18n } from "@/i18n/composables";
 import { getPlatformIcon } from "@/utils/platformUtils";
+import { subscribeLiveLogStream } from "@/utils/liveLogHub";
+import { observeSession } from "@/utils/sessionBoundary";
 import defaultPluginIcon from "/favicon.svg";
 import TraceMessagePreview from "./TraceMessagePreview.vue";
 
@@ -54,6 +55,10 @@ const storageWarning = ref(false);
 let metadataLoaded = false;
 let historyRequest = 0;
 let detailRequest = 0;
+let streamEpoch = 0;
+let isUnmounted = false;
+let sessionEnded = false;
+let sessionObserver = null;
 let queryTimer = null;
 const clockNow = ref(Date.now() / 1000);
 const durationTimer = ref(null);
@@ -158,11 +163,43 @@ watch(filteredEvents, (visibleEvents) => {
   }
 });
 
-const traceRows = computed(() => filteredEvents.value.map((event) => ({
-  event,
-  duration: formatDuration(Math.max(0, ((event.completed ? event.last_time : Math.max(clockNow.value, event.last_time)) - event.first_time) * 1000)),
-  spans: event.span_count ?? timelineRecords(event).length,
-})));
+const hasRunningTrace = computed(
+  () =>
+    filteredEvents.value.some((event) => !event.completed) ||
+    Boolean(selectedEvent.value && !selectedEvent.value.completed),
+);
+
+function syncDurationTimer(running) {
+  if (running) {
+    if (!durationTimer.value) {
+      clockNow.value = Date.now() / 1000;
+      durationTimer.value = setInterval(() => {
+        clockNow.value = Date.now() / 1000;
+      }, 1000);
+    }
+  } else if (durationTimer.value) {
+    clearInterval(durationTimer.value);
+    durationTimer.value = null;
+  }
+}
+
+watch(hasRunningTrace, syncDurationTimer, { immediate: true });
+
+const traceRows = computed(() => {
+  const now = hasRunningTrace.value ? clockNow.value : 0;
+  return filteredEvents.value.map((event) => ({
+    event,
+    duration: formatDuration(
+      Math.max(
+        0,
+        ((event.completed ? event.last_time : Math.max(now, event.last_time)) -
+          event.first_time) *
+          1000,
+      ),
+    ),
+    spans: event.span_count ?? timelineRecords(event).length,
+  }));
+});
 
 const traceHeaders = computed(() => [
   { title: tm("columns.status"), key: "status", width: 120 },
@@ -526,6 +563,8 @@ function processNewTraces(newTraces) {
 }
 
 async function fetchTraceHistory(reset = true, reloadMetadata = false, animateNew = false) {
+  if (isUnmounted || sessionEnded) return;
+  const epoch = streamEpoch;
   const request = ++historyRequest;
   const knownTraceIds = new Set(eventIndex.keys());
   historyBusy.value = true;
@@ -533,14 +572,17 @@ async function fetchTraceHistory(reset = true, reloadMetadata = false, animateNe
   if (!metadataLoaded || reloadMetadata) {
     try {
       const response = await pluginApi.list();
+      if (isUnmounted || sessionEnded || epoch !== streamEpoch || request !== historyRequest) return;
       plugins.value = Object.fromEntries(
         (response.data?.data || []).filter((plugin) => plugin.name).map((plugin) => [plugin.name, plugin]),
       );
     } catch (error) {
       console.error("Failed to fetch trace plugin metadata:", error);
+      if (isUnmounted || sessionEnded || epoch !== streamEpoch || request !== historyRequest) return;
     }
     try {
       const response = await sessionApi.activeUmos();
+      if (isUnmounted || sessionEnded || epoch !== streamEpoch || request !== historyRequest) return;
       umoNames.value = Object.fromEntries(
         (response.data?.data?.umo_infos || []).map((info) => [
           info.umo, info.user_alias || info.auto_name || info.display_name || info.umo,
@@ -548,7 +590,9 @@ async function fetchTraceHistory(reset = true, reloadMetadata = false, animateNe
       );
     } catch (error) {
       console.error("Failed to fetch session aliases:", error);
+      if (isUnmounted || sessionEnded || epoch !== streamEpoch || request !== historyRequest) return;
     }
+    if (isUnmounted || sessionEnded || epoch !== streamEpoch || request !== historyRequest) return;
     metadataLoaded = true;
   }
   try {
@@ -559,7 +603,7 @@ async function fetchTraceHistory(reset = true, reloadMetadata = false, animateNe
       models: selectedFilters.value.includes("models"),
       plugins: selectedFilters.value.includes("plugins"),
     });
-    if (request !== historyRequest) return;
+    if (isUnmounted || epoch !== streamEpoch || request !== historyRequest) return;
     if (response.data?.status !== "ok") throw new Error("Trace history request failed");
     const data = response.data.data;
     const serverTraceIds = new Set((data.traces || []).map((trace) => trace.trace_id));
@@ -610,19 +654,21 @@ async function fetchTraceHistory(reset = true, reloadMetadata = false, animateNe
 }
 
 async function loadTraceDetail(traceId) {
+  if (isUnmounted || sessionEnded) return;
+  const epoch = streamEpoch;
   const request = ++detailRequest;
   detailBusy.value = true;
   detailError.value = "";
   try {
     const response = await traceApi.detail(traceId);
-    if (request !== detailRequest || selectedSpanId.value !== traceId) return;
+    if (isUnmounted || epoch !== streamEpoch || request !== detailRequest || selectedSpanId.value !== traceId) return;
     if (response.data?.status !== "ok") throw new Error("Trace detail request failed");
     processNewTraces([response.data.data]);
   } catch (error) {
-    if (request === detailRequest && selectedSpanId.value === traceId) detailError.value = tm("history.detailFailed");
+    if (!isUnmounted && epoch === streamEpoch && request === detailRequest && selectedSpanId.value === traceId) detailError.value = tm("history.detailFailed");
     console.error("Failed to fetch trace details:", error);
   } finally {
-    if (request === detailRequest) detailBusy.value = false;
+    if (epoch === streamEpoch && request === detailRequest) detailBusy.value = false;
   }
 }
 
@@ -632,64 +678,125 @@ watch([searchText, selectedFilters], () => {
   queryTimer = setTimeout(() => fetchTraceHistory(), 250);
 }, { deep: true });
 
+function resetTraceSessionState() {
+  streamEpoch += 1;
+  historyRequest += 1;
+  detailRequest += 1;
+  if (queryTimer) {
+    clearTimeout(queryTimer);
+    queryTimer = null;
+  }
+  if (durationTimer.value) {
+    clearInterval(durationTimer.value);
+    durationTimer.value = null;
+  }
+  if (eventSource.value) {
+    eventSource.value.close();
+    eventSource.value = null;
+  }
+  if (retryTimer.value) {
+    clearTimeout(retryTimer.value);
+    retryTimer.value = null;
+  }
+  for (const timer of traceEnterTimers.values()) clearTimeout(timer);
+  traceEnterTimers.clear();
+  pendingTraceEntryIds.clear();
+  if (traceEntryFrame !== null) {
+    cancelAnimationFrame(traceEntryFrame);
+    traceEntryFrame = null;
+  }
+  traceListAnimation?.cancel();
+  traceListAnimation = null;
+  traceListElement.value?.querySelector("tbody")?.style.removeProperty("transform");
+  connected.value = false;
+  hasOpenedStream = false;
+  retryAttempts.value = 0;
+  lastEventId.value = null;
+  events.value = [];
+  eventIndex.clear();
+  selectedSpanId.value = null;
+  totalRecords.value = 0;
+  historyPage.value = 1;
+  historyBusy.value = false;
+  detailBusy.value = false;
+  historyError.value = "";
+  detailError.value = "";
+  storageWarning.value = false;
+  umoNames.value = {};
+  plugins.value = {};
+  metadataLoaded = false;
+  expandedGroups.clear();
+  expandedAgents.clear();
+  expandedDetails.clear();
+  enteringTraceIds.clear();
+  for (const key of Object.keys(handlerDetails)) delete handlerDetails[key];
+}
+
 function connectSSE() {
-  if (eventSource.value) eventSource.value.close();
-  const token = localStorage.getItem("token");
-  const source = new EventSourcePolyfill(logApi.liveUrl(), {
-    headers: { Authorization: token ? `Bearer ${token}` : "" },
-    heartbeatTimeout: 300000,
-    withCredentials: true,
-  });
-  eventSource.value = source;
-  source.onopen = () => {
-    const shouldReconcile = hasOpenedStream
-      || retryAttempts.value > 0
-      || Boolean(historyError.value);
-    connected.value = true;
-    retryAttempts.value = 0;
-    hasOpenedStream = true;
-    if (shouldReconcile) fetchTraceHistory();
-  };
-  source.onmessage = (event) => {
-    if (event.lastEventId) lastEventId.value = event.lastEventId;
-    try {
-      const payload = JSON.parse(event.data);
-      if (payload?.type === "trace") {
-        const traceId = payload.trace?.trace_id || payload.span?.trace_id || payload.span_id;
-        const wasKnown = eventIndex.has(traceId);
-        const canInsertLive = historyPage.value === 1
-          && !normalizedSearch.value
-          && selectedFilters.value.length === 0;
-        if (wasKnown || canInsertLive) {
-          processNewTraces([payload]);
-          if (!wasKnown && eventIndex.has(traceId)) {
-            enteringTraceIds.add(traceId);
-            const timer = setTimeout(() => {
-              enteringTraceIds.delete(traceId);
-              traceEnterTimers.delete(traceId);
-            }, 300);
-            traceEnterTimers.set(traceId, timer);
-            totalRecords.value += 1;
-            animateTraceListInsertion([traceId]);
+  if (isUnmounted || sessionEnded) return;
+  if (eventSource.value) {
+    eventSource.value.close();
+    eventSource.value = null;
+  }
+  const epoch = streamEpoch;
+  let subscription = null;
+  const isCurrent = () =>
+    !isUnmounted &&
+    !sessionEnded &&
+    epoch === streamEpoch &&
+    subscription !== null &&
+    subscription === eventSource.value;
+  subscription = subscribeLiveLogStream(logApi.liveUrl(), {
+    onOpen(meta) {
+      if (!isCurrent()) return;
+      const shouldReconcile =
+        hasOpenedStream ||
+        Boolean(meta?.reconnected) ||
+        retryAttempts.value > 0 ||
+        Boolean(historyError.value);
+      connected.value = true;
+      retryAttempts.value = 0;
+      hasOpenedStream = true;
+      if (meta?.lastEventId) lastEventId.value = meta.lastEventId;
+      if (shouldReconcile) fetchTraceHistory();
+    },
+    onMessage(event) {
+      if (!isCurrent()) return;
+      if (event.lastEventId) lastEventId.value = event.lastEventId;
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload?.type === "trace") {
+          const traceId = payload.trace?.trace_id || payload.span?.trace_id || payload.span_id;
+          const wasKnown = eventIndex.has(traceId);
+          const canInsertLive = historyPage.value === 1
+            && !normalizedSearch.value
+            && selectedFilters.value.length === 0;
+          if (wasKnown || canInsertLive) {
+            processNewTraces([payload]);
+            if (!wasKnown && eventIndex.has(traceId)) {
+              enteringTraceIds.add(traceId);
+              const timer = setTimeout(() => {
+                enteringTraceIds.delete(traceId);
+                traceEnterTimers.delete(traceId);
+              }, 300);
+              traceEnterTimers.set(traceId, timer);
+              totalRecords.value += 1;
+              animateTraceListInsertion([traceId]);
+            }
           }
+          if (payload.storage_accepted === false) storageWarning.value = true;
         }
-        if (payload.storage_accepted === false) storageWarning.value = true;
+      } catch (error) {
+        console.error("Failed to parse trace payload:", error);
       }
-    } catch (error) {
-      console.error("Failed to parse trace payload:", error);
-    }
-  };
-  source.onerror = () => {
-    connected.value = false;
-    source.close();
-    if (retryAttempts.value >= maxRetryAttempts) return;
-    const delay = Math.min(baseRetryDelay * 2 ** retryAttempts.value, 30000);
-    if (retryTimer.value) clearTimeout(retryTimer.value);
-    retryTimer.value = setTimeout(() => {
-      retryAttempts.value += 1;
-      connectSSE();
-    }, delay);
-  };
+    },
+    onError() {
+      if (!isCurrent()) return;
+      connected.value = false;
+      retryAttempts.value = Math.min(maxRetryAttempts, retryAttempts.value + 1);
+    },
+  });
+  eventSource.value = subscription;
 }
 
 function selectEvent(spanId) {
@@ -762,10 +869,12 @@ function recordLabel(record, grouped = false) {
 async function loadHandlerDescription(record) {
   const plugin = record.fields.plugin;
   if (!plugin || ["loading", "ready"].includes(handlerDetails[plugin]?.status)) return;
+  const epoch = streamEpoch;
   const state = reactive({ status: "loading", descriptions: {} });
   handlerDetails[plugin] = state;
   try {
     const response = await pluginApi.get(plugin);
+    if (isUnmounted || epoch !== streamEpoch) return;
     if (response.data?.status !== "ok" || !response.data.data) {
       throw new Error("Plugin detail is unavailable");
     }
@@ -782,7 +891,7 @@ async function loadHandlerDescription(record) {
     }
     state.status = "ready";
   } catch (error) {
-    state.status = "error";
+    if (epoch === streamEpoch) state.status = "error";
     console.error("Failed to fetch trace handler descriptions:", error);
   }
 }
@@ -840,10 +949,13 @@ function formatFields(fields) {
  *   Nothing.
  */
 function animateTraceListInsertion(insertedIds) {
+  if (isUnmounted || sessionEnded) return;
+  const epoch = streamEpoch;
   for (const traceId of insertedIds) pendingTraceEntryIds.add(traceId);
   if (traceEntryFrame !== null) return;
   traceEntryFrame = requestAnimationFrame(async () => {
     traceEntryFrame = null;
+    if (isUnmounted || sessionEnded || epoch !== streamEpoch) return;
     const currentIds = [...pendingTraceEntryIds];
     pendingTraceEntryIds.clear();
     const tbody = traceListElement.value?.querySelector(".trace-list-table tbody");
@@ -857,14 +969,13 @@ function animateTraceListInsertion(insertedIds) {
       ? 0
       : new DOMMatrixReadOnly(currentTransform).m42;
     await nextTick();
+    if (isUnmounted || sessionEnded || epoch !== streamEpoch) return;
     const insertedHeight = currentIds.reduce((height, traceId) => {
       const row = traceListElement.value?.querySelector(`[data-trace-id="${traceId}"]`);
       return height + (row?.getBoundingClientRect().height || 0);
     }, 0);
     if (!insertedHeight) return;
     traceListAnimation?.cancel();
-    tbody.style.transform = `translateY(${currentY - insertedHeight}px)`;
-    void tbody.offsetHeight;
     const animation = tbody.animate(
       [
         { transform: `translateY(${currentY - insertedHeight}px)` },
@@ -873,39 +984,35 @@ function animateTraceListInsertion(insertedIds) {
       {
         duration: 240,
         easing: "cubic-bezier(0.2, 0, 0, 1)",
-        fill: "forwards",
       },
     );
     traceListAnimation = animation;
     animation.onfinish = () => {
       if (traceListAnimation !== animation) return;
-      tbody.style.removeProperty("transform");
-      animation.cancel();
       traceListAnimation = null;
     };
   });
 }
 
 onMounted(async () => {
-  durationTimer.value = setInterval(() => { clockNow.value = Date.now() / 1000; }, 1000);
+  sessionObserver = markRaw(observeSession((authenticated) => {
+    resetTraceSessionState();
+    sessionEnded = !authenticated;
+    if (authenticated && !isUnmounted) {
+      void fetchTraceHistory(true, true);
+      connectSSE();
+    }
+  }));
   const initialHistory = fetchTraceHistory();
   connectSSE();
   await initialHistory;
 });
 
 onBeforeUnmount(() => {
-  historyRequest++;
-  detailRequest++;
-  if (queryTimer) clearTimeout(queryTimer);
-  if (durationTimer.value) clearInterval(durationTimer.value);
-  eventSource.value?.close();
-  if (retryTimer.value) clearTimeout(retryTimer.value);
-  for (const timer of traceEnterTimers.values()) clearTimeout(timer);
-  traceEnterTimers.clear();
-  pendingTraceEntryIds.clear();
-  if (traceEntryFrame !== null) cancelAnimationFrame(traceEntryFrame);
-  traceListAnimation?.cancel();
-  traceListElement.value?.querySelector("tbody")?.style.removeProperty("transform");
+  isUnmounted = true;
+  sessionObserver?.dispose();
+  sessionObserver = null;
+  resetTraceSessionState();
 });
 </script>
 

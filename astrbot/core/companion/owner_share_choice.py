@@ -490,9 +490,7 @@ def resolve_share_response(
 
 async def place_artwork(context, store, impulse, art, choice, preflight) -> bool:
     """Persist desk intent first. A retry can only finish this same local operation."""
-    from data.plugins.astrbot_plugin_cat_companion.desk_mri_api import (
-        append_desk_artwork,
-    )
+    from .desk_mri_hooks import append_desk_artwork
 
     if not await asyncio.to_thread(
         store.choose_local_artwork, impulse, choice="desk", caption=choice.text

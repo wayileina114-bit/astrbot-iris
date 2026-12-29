@@ -9,6 +9,7 @@ import importlib.util
 import io
 import inspect
 import json
+import os
 import re
 import subprocess
 import sys
@@ -33,7 +34,15 @@ from data.plugins.astrbot_plugin_cat_companion.desk_mri_api import (
 )
 
 BRIDGE_PATH = Path(r"C:\Users\demo\AppData\Local\AstrBot-maintenance\ambient-bridge\ambient_bridge.py")
-VIEWS = Path(__file__).resolve().parents[1] / "data/plugins/astrbot_plugin_cat_companion/views/companion"
+_CORE_ROOT = Path(__file__).resolve().parents[1]
+_STAGE_ENV = os.environ.get("COMPANION_UI_STAGE_DIR", "").strip()
+VIEWS = (
+    (_CORE_ROOT / _STAGE_ENV / "companion").resolve()
+    if _STAGE_ENV
+    else _CORE_ROOT / "data/plugins/astrbot_plugin_cat_companion/views/companion"
+)
+UI = Path(__file__).resolve().parents[1] / "companion-ui/src"
+CONSOLE = UI / "console"
 BASE = "/astrbot_plugin_cat_companion/page"
 
 
@@ -707,27 +716,47 @@ async def test_additive_routes_are_registered(hub, monkeypatch):
     assert len(module.__file__) > 0
 
 
-@pytest.mark.parametrize("name", ["shared-desk.js", "subconscious-mri.js", "app.js"])
-def test_frontend_never_injects_untrusted_html(name):
-    source = (VIEWS / name).read_text(encoding="utf-8")
-    assert not re.search(r"\.innerHTML\b|insertAdjacentHTML\b|document\.write\b", source)
-    assert "document.createElement" in source
-    assert not re.search(r"from\s+['\"]https?://", source)
+@pytest.mark.parametrize("directory", ["console", "routing", "shared"])
+def test_frontend_never_injects_untrusted_html(directory):
+    sources = [
+        path
+        for path in (UI / directory).rglob("*")
+        if path.suffix in {".ts", ".vue", ".html", ".css", ".js"}
+    ]
+    assert sources
+    for path in sources:
+        source = path.read_text(encoding="utf-8")
+        assert not source.startswith("\ufeff"), path
+        assert not re.search(
+            r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|"
+            r"setHTMLUnsafe|parseHTMLUnsafe|v-html\b",
+            source,
+        ), path
+        assert not re.search(r"from\s+['\"]https?://", source), path
 
 
 def test_frontend_navigation_and_canvas_are_additive():
     html = (VIEWS / "index.html").read_text(encoding="utf-8")
-    app = (VIEWS / "app.js").read_text(encoding="utf-8")
-    assert 'data-screen="shared-desk"' in html and 'data-screen="subconscious-mri"' in html
-    assert 'id="desk-art-lightbox"' in html and 'href="./nextgen.css"' in html
-    assert "共享书桌" in html and "潜意识 MRI" in html
-    assert "initSharedDesk" in app and "initSubconsciousMri" in app
-    assert '"shared-desk"' in app and '"subconscious-mri"' in app
-    mri = (VIEWS / "subconscious-mri.js").read_text(encoding="utf-8")
-    desk = (VIEWS / "shared-desk.js").read_text(encoding="utf-8")
+    assert html.count('id="app"') == 1
+    for asset in re.findall(r'(?:href|src)="\./(assets/[^"]+)"', html):
+        assert (VIEWS / asset).is_file()
+    assert 'type="module"' in html and 'rel="stylesheet"' in html
+    app = (CONSOLE / "App.vue").read_text(encoding="utf-8")
+    for screen, label, view in [
+        ("desk", "共享书桌", "SharedDesk"),
+        ("mri", "潜意识 MRI", "Mri"),
+    ]:
+        assert f"id: '{screen}', label: '{label}'" in app
+        assert f"import('./views/{view}View.vue')" in app
+        assert app.count(f"<{view}View") == 1
+    mri = (CONSOLE / "views/MriView.vue").read_text(encoding="utf-8")
+    desk = (CONSOLE / "views/SharedDeskView.vue").read_text(encoding="utf-8")
     assert "devicePixelRatio" in mri and "requestAnimationFrame" in mri
+    assert "document.hidden || !mriInView || mriReducedMotion" in mri
     assert "clipboardData" in desk and "dataTransfer" in desk
-    assert "desk-art-lightbox" in desk
+    assert '@paste="takePhoto"' in desk and '@drop.prevent="takePhoto"' in desk
+    assert "data_base64: await readPhoto" in desk
+    assert ':src="lightboxUrl || mediaUrls' in desk
 
 
 @pytest.fixture(scope="module")
@@ -912,57 +941,95 @@ async def test_all_nine_handlers_use_real_dispatcher_without_positional_request(
     assert "TypeError" not in caplog.text
 
 
-def test_nextgen_sections_follow_hero_and_notice_before_overview():
-    source = (VIEWS / "index.html").read_text(encoding="utf-8")
-    assert source.index('class="hero-header"') < source.index('id="notice"') < source.index('id="shared-desk"')
-    assert source.index('id="notice"') < source.index('id="subconscious-mri"')
-    assert source.index('id="subconscious-mri"') < source.index('id="overview"')
-    assert source.count('id="life-art-lightbox"') == 1
-    assert source.count('data-screen="life"') == 1
+def test_console_navigation_precedes_stage_and_notices_are_shared():
+    app = (CONSOLE / "App.vue").read_text(encoding="utf-8")
+    assert app.index('class="nso-topbar"') < app.index('class="nso-stage"')
+    assert (
+        app.index("<SharedDeskView") < app.index("<MriView") < app.index("<CodexView")
+    )
+    assert app.count('class="nso-toast"') == 1
+    assert ":aria-live=" in app and app.index("</main>") < app.index(
+        'class="nso-toast"'
+    )
+    codex = (CONSOLE / "views/CodexView.vue").read_text(encoding="utf-8")
+    assert codex.count("<LifeView") == 1 and codex.count("<DiariesView") == 1
+    assert '@return-reading="returnToReading"' in app and "readingOrigin" in app
 
 
-@pytest.mark.parametrize("name,label", [
-    ("shared-desk.js", "留下便签"),
-    ("subconscious-mri.js", "运行只读模拟"),
-])
-def test_el_appends_bare_string_and_number_children(name, label):
-    source = (VIEWS / name).read_text(encoding="utf-8")
-    assert f'"{label}"' in source
-    helper = source.split("export function", 1)[0].replace("const el =", "export const el =", 1)
-    data_url = "data:text/javascript;base64," + base64.b64encode(helper.encode()).decode()
+@pytest.mark.parametrize(
+    "name,css_class,label",
+    [
+        ("SharedDesk", "dk-card-title", "放到书桌"),
+        ("Mri", "mri-star-title", "运行一次干跑推演"),
+    ],
+)
+def test_vue_renders_string_and_numeric_children_as_text(name, css_class, label):
+    source = (CONSOLE / f"views/{name}View.vue").read_text(encoding="utf-8")
+    assert label in source
+    heading = re.search(rf'<h[23] class="{css_class}">.*?</h[23]>', source)
+    assert heading
     script = """
-import assert from 'node:assert/strict';
-globalThis.Node = class { constructor(tag) { this.tag = tag; this.children = []; } append(...nodes) { this.children.push(...nodes); } };
-globalThis.document = { createElement: tag => new Node(tag), createTextNode: text => { const node = new Node('#text'); node.text = String(text); return node; } };
-const module = await import(%s);
-const node = module.el('div', {}, ['hello', 42, null, false]);
-assert.deepEqual(node.children.map(child => [child.tag, child.text]), [['#text', 'hello'], ['#text', '42']]);
-""" % json.dumps(data_url)
+const assert = require('node:assert/strict');
+const {createSSRApp} = require('vue');
+const {renderToString} = require('vue/server-renderer');
+const template = process.argv[1];
+(async () => {
+  for (const value of ['hello', 0, 42, '<b>unsafe</b>', null]) {
+    const app = createSSRApp({
+      template,
+      setup: () => ({
+        item: {}, getCardMeta: () => ({title: value}), selectedNode: {label: value},
+      }),
+    });
+    const html = await renderToString(app);
+    const expected = value === '<b>unsafe</b>' ? '&lt;b&gt;unsafe&lt;/b&gt;' : String(value ?? '');
+    assert.equal(html, template.replace(/{{.*?}}/, expected));
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
     completed = subprocess.run(
-        ["node", "--input-type=module", "-e", script],
-        capture_output=True, text=True, check=False,
+        ["node", "-e", script, heading.group()],
+        cwd=UI.parents[1] / "dashboard",
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert completed.returncode == 0, completed.stderr
 
 
-def test_nextgen_css_light_console_contrast_invariants():
-    css = (VIEWS / "nextgen.css").read_text(encoding="utf-8")
-    outer = re.search(r"\.nextgen-desk,\s*\.nextgen-mri\s*\{(.*?)\}", css, re.S)
-    assert outer
-    assert "--ink: #181d2c;" in outer.group(1)
-    assert "--muted: #64748b;" in outer.group(1)
-    assert "--panel: #ffffff;" in outer.group(1)
-    assert "--ink: #e8e6df" not in css
-    dock = re.search(r"\.drop-dock\s*\{([^}]*)\}", css, re.S).group(1)
-    note = re.search(r"\.desk-note-input\s*\{([^}]*)\}", css, re.S).group(1)
-    strong = re.search(r"\.drop-dock strong\s*\{([^}]*)\}", css, re.S).group(1)
-    assert "background: #fff;" in dock and "color: var(--ink);" in dock
-    assert "color: #181d2c;" in strong
-    assert "background: #fff;" in note and "color: #181d2c;" in note
-    assert "::placeholder" in css
-    assert "linear-gradient" in re.search(r"\.desk-stage\s*\{([^}]*)\}", css, re.S).group(1)
-    assert "background: #080d18;" in re.search(r"\.constellation-host\s*\{([^}]*)\}", css, re.S).group(1)
-    assert "sandbox-slider input" in css and "accent-color: #5b4df5" in css
+def test_companion_light_console_contrast_invariants():
+    css = (UI / "shared/tokens.css").read_text(encoding="utf-8")
+    light = css.split('[data-theme="light"] {', 1)[1].split("}", 1)[0]
+
+    def luminance(token):
+        match = re.search(rf"--{token}:\s*#([a-fA-F0-9]{{6}});", light)
+        assert match, token
+        channels = [component / 255 for component in bytes.fromhex(match[1])]
+        linear = [
+            v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+            for v in channels
+        ]
+        return sum(c * k for c, k in zip(linear, (0.2126, 0.7152, 0.0722), strict=True))
+
+    for bg in ("bg-input", "bg-surface"):
+        for ink in ("text-primary", "text-muted", "text-secondary"):
+            assert (luminance(bg) + 0.05) / (luminance(ink) + 0.05) >= 4.5
+    note = css.split(".od-textarea {", 1)[1].split("}", 1)[0]
+    assert (
+        "background: var(--bg-input)" in note and "color: var(--text-primary)" in note
+    )
+    assert (
+        ".od-textarea::placeholder" in css and "--desk-scrim: radial-gradient" in light
+    )
+    desk = (CONSOLE / "views/SharedDeskView.vue").read_text(encoding="utf-8")
+    assert ':is([data-theme="light"]) .dk-card.mat-note' in desk
+    assert "background: var(--desk-scrim)" in desk
+    mri = (CONSOLE / "views/MriView.vue").read_text(encoding="utf-8")
+    assert "background: #0B0E17" in mri.split(".mri-stage {", 1)[1].split("}", 1)[0]
+    assert (
+        "accent-color: var(--accent-indigo)"
+        in mri.split(".mri-slider-row input {", 1)[1]
+    )
 
 
 def test_no_forbidden_api_key_literals_in_owned_python_tests():

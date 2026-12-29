@@ -11,6 +11,7 @@ from collections import OrderedDict
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from astrbot.core.message.components import At, File, Image, Record, Reply, Vide
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.utils.media_utils import file_uri_to_path, is_file_uri
 from astrbot.core.utils.owned_media import (
+    SOURCE_INLINE_THRESHOLD,
     compact_inline_reference,
     legacy_owned_media_digest,
     resolve_legacy_owned_media,
@@ -43,6 +45,117 @@ _delivery_dependencies = ContextVar("host_delivery_dependencies", default=None)
 _ACTIVE_SOURCE_CALL_MEMO: ContextVar[tuple[int, dict] | None] = ContextVar(
     "_active_source_call_memo", default=None
 )
+
+
+@lru_cache(maxsize=512)
+def _parse_scope_or_domain_tuple(raw: str) -> tuple:
+    """Parse an immutable JSON list string (scope/domain) into a cached tuple."""
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        raise ValueError("Expected JSON list")
+    return tuple(parsed)
+
+
+_SESSION_RO_JSON_MEMO_MAX_ENTRIES = 512
+_TURN_EXTERNAL_CACHE_MAX_ENTRIES = 4096
+_REQUIRED_SOURCE_CAS_TRIGGERS = frozenset(
+    {
+        "tr_cas_source_heads_insert",
+        "tr_cas_source_heads_insert_scoped",
+        "tr_cas_source_heads_update",
+        "tr_cas_source_heads_delete",
+        "tr_cas_source_revisions_insert",
+        "tr_cas_source_revisions_insert_scoped",
+        "tr_cas_source_revisions_update",
+        "tr_cas_source_revisions_delete",
+        "tr_cas_external_source_heads_insert",
+        "tr_cas_external_source_heads_update",
+        "tr_cas_external_source_heads_delete",
+        "tr_cas_external_source_revisions_insert",
+        "tr_cas_external_source_revisions_update",
+        "tr_cas_external_source_revisions_delete",
+        "tr_cas_external_source_grants_insert",
+        "tr_cas_external_source_grants_update",
+        "tr_cas_external_source_grants_delete",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _GrantRow:
+    """Detached grant fields safe to share across read sessions in one turn."""
+
+    scope: str
+    namespace: str
+    source_id: str
+    persona_id: str
+    origin_id: str
+    origin_revision: str
+    granted_by: str
+    source_revision: str | None
+
+
+class _BoundedSessionMemo(dict):
+    """Transaction-scoped read-only decode memo that stops growing at max_entries."""
+
+    __slots__ = ("_max_entries",)
+
+    def __init__(self, max_entries: int = _SESSION_RO_JSON_MEMO_MAX_ENTRIES) -> None:
+        super().__init__()
+        self._max_entries = max_entries
+
+    def __setitem__(self, key, value) -> None:
+        if key not in self and len(self) >= self._max_entries:
+            return
+        super().__setitem__(key, value)
+
+
+def _session_ro_json_memo(session) -> dict | None:
+    """Return a bounded transaction-pinned read-only JSON decode memo on ``session.info``."""
+    info = getattr(session, "info", None)
+    sync_session = getattr(session, "sync_session", None)
+    if not isinstance(info, dict) or sync_session is None:
+        return None
+    tx = sync_session.get_transaction()
+    if tx is None:
+        return None
+    entry = info.get("_ro_json_memo")
+    if entry is not None and entry[0] is tx:
+        return entry[1]
+    memo: dict = _BoundedSessionMemo()
+    info["_ro_json_memo"] = (tx, memo)
+    return memo
+
+
+def _normalize_component_json_value(value, encoder):
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    if isinstance(value, Enum):
+        return _normalize_component_json_value(value.value, encoder)
+    if isinstance(value, dict):
+        return {
+            (k.value if isinstance(k, Enum) else str(k)): _normalize_component_json_value(
+                v, encoder
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_normalize_component_json_value(item, encoder) for item in value]
+    encoded = encoder(value)
+    if encoded is not value:
+        return _normalize_component_json_value(encoded, encoder)
+    return encoded
+
+
+def _component_to_json_dict(component):
+    """Serialize a message component to its exact JSON-decoded dict without round-tripping JSON."""
+    if hasattr(component, "model_dump"):
+        return component.model_dump(mode="json")
+    if hasattr(component, "dict") and hasattr(component, "__json_encoder__"):
+        return _normalize_component_json_value(
+            component.dict(), component.__json_encoder__
+        )
+    return json.loads(component.json())
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +256,7 @@ class SourceManager:
         self._revoked_keys: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._error_notice_claims: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._write_epoch: int = 0
+        self._source_trigger_schema: int | None = None
 
     def add_recall_listener(self, listener) -> None:
         if callable(listener):
@@ -839,7 +953,88 @@ class SourceManager:
                 return {"state": "unavailable"}
             return result
 
-    async def external_revision_access_in_session(self, session, event, references):
+    async def _acquire_turn_source_bundle(self, session, event, scope):
+        """Acquire a snapshot-pinned TurnSourceCacheBundle inside an active read tx.
+
+        Reads ``_companion_authority_stamp`` and ``_companion_scope_stamp`` on
+        ``session`` itself so there is no micro-window between ``BEGIN`` and
+        stamp capture. Replaces ``turn_ctx.source_cache_bundle`` with a fresh
+        instance on mismatch instead of mutating an existing bundle in place.
+        """
+        if not scope or not (
+            callable(getattr(session, "in_transaction", None))
+            and session.in_transaction()
+        ):
+            return None, None
+        from astrbot.core.companion.soul.service import (
+            TurnSourceCacheBundle,
+            get_companion_turn_context,
+        )
+
+        turn_ctx = get_companion_turn_context(event)
+        if turn_ctx is None or turn_ctx.invalidated:
+            return None, None
+        # Only callers that explicitly pin a read-only snapshot may share rows.
+        # An implicit SQLAlchemy transaction alone is not a read-only contract.
+        stamps = self.source_validation_rows(session, "turn_stamps")
+        if stamps is None:
+            return None, None
+        db_id = id(self.database)
+        key = (db_id, scope)
+        if key not in stamps:
+            try:
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT version, COALESCE((SELECT version FROM "
+                            "_companion_scope_stamp WHERE scope = :sc), 0), "
+                            "(SELECT schema_version FROM pragma_schema_version) "
+                            "FROM _companion_authority_stamp WHERE id = 1"
+                        ),
+                        {"sc": scope},
+                    )
+                ).one_or_none()
+                if row is None or any(type(value) is not int for value in row):
+                    return None, None
+                if self._source_trigger_schema != row[2]:
+                    present = await session.scalars(
+                        text(
+                            "SELECT name FROM sqlite_master "
+                            "WHERE type = 'trigger' AND name LIKE 'tr_cas_%'"
+                        )
+                    )
+                    if not _REQUIRED_SOURCE_CAS_TRIGGERS.issubset(present):
+                        stamps[key] = None
+                        return None, None
+                    self._source_trigger_schema = row[2]
+                stamps[key] = (db_id, self._write_epoch, *row, scope)
+            except Exception:
+                return None, None
+        stamp = stamps[key]
+        if stamp is None or stamp[1] != self._write_epoch:
+            return None, None
+        if turn_ctx.invalidated:
+            return None, None
+        bundle = turn_ctx.get_source_cache_bundle(key)
+        if (
+            bundle is None
+            or bundle.db_id != db_id
+            or bundle.scope != scope
+            or bundle.write_epoch != self._write_epoch
+            or bundle.stamp != stamp
+        ):
+            bundle = TurnSourceCacheBundle(
+                stamp=stamp,
+                write_epoch=self._write_epoch,
+                db_id=db_id,
+                scope=scope,
+            )
+            turn_ctx.set_source_cache_bundle(key, bundle)
+        return turn_ctx, bundle
+
+    async def external_revision_access_in_session(
+        self, session, event, references, *, delivery_tainted_out: set | None = None
+    ):
         """Check exact external history references in the caller's source snapshot."""
         scope = self._scope(event)
         persona = event.get_extra("_trace_persona_id")
@@ -855,6 +1050,7 @@ class SourceManager:
                 scope,
                 persona,
                 [(ref.namespace, ref.source_id, ref.revision) for ref in scoped],
+                event=event,
             )
         if len(scoped) >= 2:
             by_ns: dict[str, list] = {}
@@ -869,6 +1065,7 @@ class SourceManager:
         with self._bind_call_memo(session, None) as (call_memo, own_memo):
             for ref in scoped:
                 checks = _UniqueChecksList()
+                ref_used_delivery = [False]
                 result = await self._read_external_in_session(
                     session,
                     event,
@@ -876,7 +1073,10 @@ class SourceManager:
                     ref.source_id,
                     checks=checks,
                     _call_memo=call_memo,
+                    _used_delivery=ref_used_delivery,
                 )
+                if ref_used_delivery[0] and delivery_tainted_out is not None:
+                    delivery_tainted_out.add(ref)
                 if (
                     result.get("state") == "available"
                     and result["revision"] == ref.revision
@@ -894,11 +1094,27 @@ class SourceManager:
             for ref, checks in verified.items()
         }
 
-    async def _prefetch_external_rows(self, session, scope, persona, references):
+    async def _prefetch_external_rows(
+        self, session, scope, persona, references, *, event=None
+    ):
         """Recursively BFS-load raw rows and decoded deps in a caller-owned read tx."""
         rows = self.source_validation_rows(session, "external")
         if rows is None or not references or not scope or not persona:
             return
+        turn_ctx, turn_bundle = (
+            await self._acquire_turn_source_bundle(session, event, scope)
+            if event is not None
+            else (None, None)
+        )
+        turn_ext_rows = (
+            turn_bundle.external_rows if turn_bundle is not None else None
+        )
+        turn_ext_decoded = (
+            turn_bundle.external_decoded if turn_bundle is not None else None
+        )
+        turn_ext_grants = (
+            turn_bundle.external_grants if turn_bundle is not None else None
+        )
         prefetched = self.source_validation_rows(session, "prefetched_ext_roots")
         if prefetched is not None:
             unseen = [
@@ -917,6 +1133,8 @@ class SourceManager:
         pending_ext: dict[str, set[str]] = {}
         for namespace, source_id, _revision in references:
             key = scope, namespace, source_id
+            if key not in rows and turn_ext_rows is not None and key in turn_ext_rows:
+                rows[key] = turn_ext_rows[key]
             if key not in rows and callable(
                 self.external_source_policies.get(namespace)
             ):
@@ -927,6 +1145,10 @@ class SourceManager:
             if grant_cache is not None and grant_firsts is not None:
                 missing_grant = any(
                     (scope, ns, sid, persona, rev) not in grant_cache
+                    and (
+                        turn_ext_grants is None
+                        or (scope, ns, sid, persona, rev) not in turn_ext_grants
+                    )
                     and (scope, ns, sid, persona, rev) not in grant_firsts
                     and rows.get((scope, ns, sid)) is not None
                     and rows[(scope, ns, sid)][0] == rev
@@ -951,14 +1173,39 @@ class SourceManager:
                     found = await session.execute(
                         statement.where(ExternalSourceHead.source_id.in_(batch))
                     )
-                    rows.update(
-                        dict.fromkeys(
-                            (scope, namespace, identity) for identity in batch
-                        )
-                    )
+                    for identity in batch:
+                        rows[(scope, namespace, identity)] = None
                     for revision, payload, identity in found:
-                        rows[(scope, namespace, identity)] = (revision, payload)
+                        pair = (revision, payload)
+                        rows[(scope, namespace, identity)] = pair
+                        if (
+                            turn_ext_rows is not None
+                            and turn_ctx is not None
+                            and turn_bundle is not None
+                            and turn_ctx.is_current_source_bundle(
+                                (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                            )
+                            and len(turn_ext_rows) < _TURN_EXTERNAL_CACHE_MAX_ENTRIES
+                        ):
+                            turn_ext_rows[(scope, namespace, identity)] = pair
                         fetched_identities.append((namespace, identity))
+                    if (
+                        turn_ext_rows is not None
+                        and turn_ctx is not None
+                        and turn_bundle is not None
+                        and turn_ctx.is_current_source_bundle(
+                            (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                        )
+                    ):
+                        for identity in batch:
+                            ekey = (scope, namespace, identity)
+                            if (
+                                rows.get(ekey) is None
+                                and ekey not in turn_ext_rows
+                                and len(turn_ext_rows)
+                                < _TURN_EXTERNAL_CACHE_MAX_ENTRIES
+                            ):
+                                turn_ext_rows[ekey] = None
             for namespace, identity in fetched_identities:
                 entry = rows.get((scope, namespace, identity))
                 if not entry:
@@ -972,6 +1219,10 @@ class SourceManager:
                 seen_decoded.add(dkey)
                 if decoded_cache is not None and dkey in decoded_cache:
                     parsed = decoded_cache[dkey]
+                elif turn_ext_decoded is not None and dkey in turn_ext_decoded:
+                    parsed = turn_ext_decoded[dkey]
+                    if decoded_cache is not None:
+                        decoded_cache[dkey] = parsed
                 else:
                     if hashlib.sha256(encoded.encode()).hexdigest() != revision:
                         parsed = None
@@ -992,6 +1243,16 @@ class SourceManager:
                             parsed = None
                     if decoded_cache is not None:
                         decoded_cache[dkey] = parsed
+                    if (
+                        turn_ext_decoded is not None
+                        and turn_ctx is not None
+                        and turn_bundle is not None
+                        and turn_ctx.is_current_source_bundle(
+                            (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                        )
+                        and len(turn_ext_decoded) < _TURN_EXTERNAL_CACHE_MAX_ENTRIES
+                    ):
+                        turn_ext_decoded[dkey] = parsed
                 if parsed is None:
                     continue
                 all_ext_refs.append((namespace, identity, revision))
@@ -1006,6 +1267,12 @@ class SourceManager:
                         native_ids.add(dep_id)
                     else:
                         d_row_key = (scope, dep_ns, dep_id)
+                        if (
+                            d_row_key not in rows
+                            and turn_ext_rows is not None
+                            and d_row_key in turn_ext_rows
+                        ):
+                            rows[d_row_key] = turn_ext_rows[d_row_key]
                         if d_row_key not in rows and callable(
                             self.external_source_policies.get(dep_ns)
                         ):
@@ -1163,7 +1430,10 @@ class SourceManager:
             "ext_resolved": {},
             "verified_subgraphs": {},
             "verified_nodes": {},
+            "verified_vkeys": {},
             "deps_ok": {},
+            "deps_vkeys": {},
+            "native_ext_deps": set(),
             "stats": {
                 "nodes": set(),
                 "ref_occurrences": 0,
@@ -1200,6 +1470,16 @@ class SourceManager:
             yield memo, True
         finally:
             _ACTIVE_SOURCE_CALL_MEMO.reset(token)
+
+    @staticmethod
+    def _extract_visiting_keys(checks) -> frozenset:
+        if not checks:
+            return frozenset()
+        keys = set()
+        for c in checks:
+            keys.add((c[0], c[4].get("source_id"), c[4].get("revision")))
+            keys.add(("platform", c[5].get("origin_id"), c[5].get("origin_revision")))
+        return frozenset(keys)
 
     @staticmethod
     def _append_unique_checks(checks, items):
@@ -1246,6 +1526,8 @@ class SourceManager:
         checks=None,
         _cycle_flag=None,
         _call_memo=None,
+        _used_delivery=None,
+        _used_ext_dep=None,
     ):
         """Batch native inputs while checking each external policy in one snapshot.
 
@@ -1282,6 +1564,8 @@ class SourceManager:
                 _checks=checks,
                 _cycle_flag=_cycle_flag,
                 _call_memo=_call_memo,
+                _used_delivery=_used_delivery,
+                _used_ext_dep=_used_ext_dep,
             )
             if any(
                 actual[ref].get("state") != "available"
@@ -1290,12 +1574,15 @@ class SourceManager:
             ):
                 return False
         ext_deps = [row for row in references if row[0] != "platform"]
+        if ext_deps and _used_ext_dep is not None:
+            _used_ext_dep[0] = True
         if len(ext_deps) > 1:
             await self._prefetch_external_rows(
                 session,
                 self._scope(event),
                 event.get_extra("_trace_persona_id"),
                 ext_deps,
+                event=event,
             )
         for family, identity, expected in ext_deps:
             parent = await self._read_external_in_session(
@@ -1307,6 +1594,7 @@ class SourceManager:
                 checks=checks,
                 _cycle_flag=_cycle_flag,
                 _call_memo=_call_memo,
+                _used_delivery=_used_delivery,
             )
             if parent.get("state") != "available" or parent["revision"] != expected:
                 return False
@@ -1342,6 +1630,7 @@ class SourceManager:
         checks=None,
         _cycle_flag=None,
         _call_memo=None,
+        _used_delivery=None,
     ):
         """Resolve grants and transitive dependencies in the same read snapshot.
 
@@ -1376,9 +1665,26 @@ class SourceManager:
         ):
             return {"state": "unavailable"}
         rows = self.source_validation_rows(session, "external")
+        turn_ctx, turn_bundle = (
+            await self._acquire_turn_source_bundle(session, event, scope)
+            if rows is not None
+            else (None, None)
+        )
+        turn_ext_rows = (
+            turn_bundle.external_rows if turn_bundle is not None else None
+        )
+        turn_ext_decoded = (
+            turn_bundle.external_decoded if turn_bundle is not None else None
+        )
         identity = scope, namespace, source_id
         if rows is not None and identity in rows:
             current = rows[identity]
+            if _call_memo is not None:
+                _call_memo["stats"]["cache_hits"] += 1
+        elif turn_ext_rows is not None and identity in turn_ext_rows:
+            current = turn_ext_rows[identity]
+            if rows is not None:
+                rows[identity] = current
             if _call_memo is not None:
                 _call_memo["stats"]["cache_hits"] += 1
         else:
@@ -1393,6 +1699,16 @@ class SourceManager:
                 _call_memo["stats"]["raw_rows_read"] += 1
             if rows is not None:
                 rows[identity] = current
+            if (
+                turn_ext_rows is not None
+                and turn_ctx is not None
+                and turn_bundle is not None
+                and turn_ctx.is_current_source_bundle(
+                    (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                )
+                and len(turn_ext_rows) < _TURN_EXTERNAL_CACHE_MAX_ENTRIES
+            ):
+                turn_ext_rows[identity] = current
         if current is None:
             return {"state": "unavailable"}
         revision, encoded = current
@@ -1414,20 +1730,12 @@ class SourceManager:
             else None
         )
         local_ext_cache = _call_memo["ext_resolved"] if _call_memo is not None else None
-        # Live delivery withdrawals can change independently of this SQLite
-        # snapshot. An epoch change (or cached delivery hit) invalidates
-        # session-level memo admission for the entire active ancestor chain,
-        # while the call-local cache stays bounded to one read_many_in_session.
-        delivery_epoch = session.info.get("_delivery_check_epoch", 0)
-        delivery_hits_before = (
-            _call_memo["delivery_hits"] if _call_memo is not None else 0
-        )
+        # Track delivery-visibility dependency precisely along the actual ancestor
+        # chain instead of tainting unrelated siblings via a session-global counter.
+        local_used_delivery = [False]
 
         def delivery_tainted():
-            return session.info.get("_delivery_check_epoch", 0) != delivery_epoch or (
-                _call_memo is not None
-                and _call_memo["delivery_hits"] != delivery_hits_before
-            )
+            return local_used_delivery[0]
 
         def local_reusable():
             return (
@@ -1479,6 +1787,8 @@ class SourceManager:
                     _call_memo["stats"]["cache_hits"] += 1
                     if used_delivery:
                         _call_memo["delivery_hits"] += 1
+                if used_delivery and _used_delivery is not None:
+                    _used_delivery[0] = True
                 cached_result, cached_checks = memo_entry
                 if (
                     self.external_source_policies.get(namespace) is not policy
@@ -1501,6 +1811,12 @@ class SourceManager:
             parsed = decoded_cache[dkey]
             if _call_memo is not None:
                 _call_memo["stats"]["cache_hits"] += 1
+        elif turn_ext_decoded is not None and dkey in turn_ext_decoded:
+            parsed = turn_ext_decoded[dkey]
+            if decoded_cache is not None:
+                decoded_cache[dkey] = parsed
+            if _call_memo is not None:
+                _call_memo["stats"]["cache_hits"] += 1
         else:
             if hashlib.sha256(encoded.encode()).hexdigest() != revision:
                 parsed = None
@@ -1521,6 +1837,16 @@ class SourceManager:
                     parsed = None
             if decoded_cache is not None:
                 decoded_cache[dkey] = parsed
+            if (
+                turn_ext_decoded is not None
+                and turn_ctx is not None
+                and turn_bundle is not None
+                and turn_ctx.is_current_source_bundle(
+                    (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                )
+                and len(turn_ext_decoded) < _TURN_EXTERNAL_CACHE_MAX_ENTRIES
+            ):
+                turn_ext_decoded[dkey] = parsed
         if parsed is None:
             return {"state": "unavailable"}
         payload, dependencies = parsed
@@ -1535,7 +1861,10 @@ class SourceManager:
                 checks=local_checks,
                 _cycle_flag=child_cycle,
                 _call_memo=_call_memo,
+                _used_delivery=local_used_delivery,
             ):
+                if local_used_delivery[0] and _used_delivery is not None:
+                    _used_delivery[0] = True
                 if child_cycle[0] and _cycle_flag is not None:
                     _cycle_flag[0] = True
                 unavailable = {"state": "unavailable"}
@@ -1545,6 +1874,8 @@ class SourceManager:
                     resolved_cache[memo_key] = (unavailable, ())
                 return unavailable
         except (ValueError, TypeError, AttributeError):
+            if local_used_delivery[0] and _used_delivery is not None:
+                _used_delivery[0] = True
             return {"state": "unavailable"}
         result = {
             "state": "available",
@@ -1556,23 +1887,97 @@ class SourceManager:
         denied = False
         async with aclosing(
             self._iter_external_grants(
-                session, scope, namespace, source_id, persona, revision
+                session, event, scope, namespace, source_id, persona, revision
             )
         ) as grants:
             async for grant in grants:
                 pair = (grant.origin_id, grant.origin_revision)
-                source = (
-                    await self.read_many_in_session(
-                        session,
-                        event,
-                        [pair],
-                        _visiting=visiting,
-                        _checks=local_checks,
-                        _cycle_flag=child_cycle,
-                        _call_memo=_call_memo,
-                        states_only=True,
+                source = None
+                if (
+                    _call_memo is not None
+                    and pair[1] is not None
+                    and not any(v[0] == "platform" for v in visiting)
+                ):
+                    native_cache = self.source_validation_rows(session, "native")
+                    cached_row = (
+                        native_cache.get((scope, pair[0]))
+                        if native_cache is not None
+                        else None
                     )
-                )[pair]
+                    if cached_row is not None:
+                        head_obj, orig_obj = cached_row
+                        if (
+                            head_obj.allowed
+                            and not head_obj.conflicted
+                            and orig_obj is not None
+                            and head_obj.revision == pair[1]
+                        ):
+                            history_replay = bool(
+                                event.get_extra("_companion_history_replay")
+                            )
+                            group_replay = bool(
+                                event.get_extra("_companion_group_replay")
+                            )
+                            vkey = (
+                                scope,
+                                persona,
+                                history_replay,
+                                group_replay,
+                                pair[0],
+                                head_obj.revision,
+                            )
+                            verified_nodes = _call_memo.get("verified_nodes")
+                            entry = (
+                                verified_nodes.get(vkey)
+                                if verified_nodes is not None
+                                else None
+                            )
+                            if entry is not None:
+                                if len(entry) == 3:
+                                    sub_ok, sub_checks, sub_deliv = entry
+                                    sub_ext = False
+                                else:
+                                    sub_ok, sub_checks, sub_deliv, sub_ext = entry
+                                conflict = False
+                                if visiting and sub_checks:
+                                    verified_vkeys = _call_memo.setdefault(
+                                        "verified_vkeys", {}
+                                    )
+                                    vkeys = verified_vkeys.get(vkey)
+                                    if vkeys is None:
+                                        vkeys = self._extract_visiting_keys(sub_checks)
+                                        verified_vkeys[vkey] = vkeys
+                                    conflict = not vkeys.isdisjoint(visiting)
+                                if not conflict:
+                                    _call_memo["stats"]["cache_hits"] += 1
+                                    if sub_deliv:
+                                        _call_memo["delivery_hits"] += 1
+                                        local_used_delivery[0] = True
+                                    if sub_ext:
+                                        _call_memo.setdefault(
+                                            "native_ext_deps", set()
+                                        ).add((pair[0], head_obj.revision))
+                                    if sub_ok:
+                                        self._append_unique_checks(
+                                            local_checks, sub_checks
+                                        )
+                                        source = {"state": "available"}
+                                    else:
+                                        source = {"state": "unavailable"}
+                if source is None:
+                    source = (
+                        await self.read_many_in_session(
+                            session,
+                            event,
+                            [pair],
+                            _visiting=visiting,
+                            _checks=local_checks,
+                            _cycle_flag=child_cycle,
+                            _call_memo=_call_memo,
+                            states_only=True,
+                            _used_delivery=local_used_delivery,
+                        )
+                    )[pair]
                 if source.get("state") != "available":
                     continue
                 grant_view = {
@@ -1595,8 +2000,12 @@ class SourceManager:
                     or self._scope(event) != scope
                     or event.get_extra("_trace_persona_id") != persona
                 ):
+                    if local_used_delivery[0] and _used_delivery is not None:
+                        _used_delivery[0] = True
                     return {"state": "unavailable"}
                 if allowed:
+                    if local_used_delivery[0] and _used_delivery is not None:
+                        _used_delivery[0] = True
                     local_checks.append(
                         (namespace, policy, scope, persona, result, grant_view)
                     )
@@ -1614,6 +2023,8 @@ class SourceManager:
                 denied = True
                 if getattr(policy, "grant_independent", False) is True:
                     break
+        if local_used_delivery[0] and _used_delivery is not None:
+            _used_delivery[0] = True
         if child_cycle[0] and _cycle_flag is not None:
             _cycle_flag[0] = True
         final = {"state": "permission_denied" if denied else "unavailable"}
@@ -1624,12 +2035,27 @@ class SourceManager:
         return final
 
     async def _iter_external_grants(
-        self, session, scope, namespace, source_id, persona, revision
+        self, session, event, scope, namespace, source_id, persona, revision
     ):
         cache = self.source_validation_rows(session, "external_grants")
+        turn_ctx, turn_bundle = (
+            await self._acquire_turn_source_bundle(session, event, scope)
+            if cache is not None
+            else (None, None)
+        )
+        turn_grants = (
+            turn_bundle.external_grants if turn_bundle is not None else None
+        )
         key = scope, namespace, source_id, persona, revision
         if cache is not None and key in cache:
             for grant in cache[key]:
+                yield grant
+            return
+        if turn_grants is not None and key in turn_grants:
+            cached_batch = turn_grants[key]
+            if cache is not None:
+                cache[key] = cached_batch
+            for grant in cached_batch:
                 yield grant
             return
         prefixes = self.source_validation_rows(session, "grant_prefix")
@@ -1663,7 +2089,30 @@ class SourceManager:
             if is_first_batch and cache is not None and not has_more:
                 # Nested dependencies can visit the same grant set repeatedly.
                 # Only cache a complete small batch, keeping large sets paged.
-                cache[key] = ([first_row] if first_row is not None else []) + list(batch)
+                detached = tuple(
+                    _GrantRow(
+                        scope=scope,
+                        namespace=namespace,
+                        source_id=g.source_id,
+                        persona_id=persona,
+                        origin_id=g.origin_id,
+                        origin_revision=g.origin_revision,
+                        granted_by=g.granted_by,
+                        source_revision=g.source_revision,
+                    )
+                    for g in (([first_row] if first_row is not None else []) + list(batch))
+                )
+                cache[key] = detached
+                if (
+                    turn_grants is not None
+                    and turn_ctx is not None
+                    and turn_bundle is not None
+                    and turn_ctx.is_current_source_bundle(
+                        (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                    )
+                    and len(turn_grants) < _TURN_EXTERNAL_CACHE_MAX_ENTRIES
+                ):
+                    turn_grants[key] = detached
             is_first_batch = False
             if not batch:
                 return
@@ -1773,8 +2222,10 @@ class SourceManager:
             prepared = event.get_extra("_companion_prepared")
             persona = None
             if scope and getattr(prepared, "domain", None):
-                parts = json.loads(prepared.domain)
-                if len(parts) == 6 and parts[:3] + parts[4:] == json.loads(scope):
+                parts = _parse_scope_or_domain_tuple(prepared.domain)
+                if len(parts) == 6 and parts[:3] + parts[4:] == _parse_scope_or_domain_tuple(
+                    scope
+                ):
                     persona = parts[3]
             if not persona:
                 trace_persona = event.get_extra("_trace_persona_id")
@@ -2101,7 +2552,7 @@ class SourceManager:
         Returns:
             A bot-authored immutable source distinct from recipient visibility or truth.
         """
-        actor = json.loads(scope)[2]
+        actor = _parse_scope_or_domain_tuple(scope)[2]
         words, mentions, reply_to, assets = [], [], [], []
         media_kinds = {
             "image": "Image",
@@ -2368,7 +2819,8 @@ class SourceManager:
             payload["native_input"] = {
                 "version": 1,
                 "components": [
-                    json.loads(component.json()) for component in event.get_messages()
+                    _component_to_json_dict(component)
+                    for component in event.get_messages()
                 ],
                 "post_type": raw.get("post_type"),
             }
@@ -2451,7 +2903,9 @@ class SourceManager:
                 compacted_any = False
                 for asset in payload["assets"]:
                     reference = asset["reference"]
-                    compacted = compact_inline_reference(reference)
+                    compacted = compact_inline_reference(
+                        reference, threshold=SOURCE_INLINE_THRESHOLD
+                    )
                     if compacted != reference:
                         asset["owned_sha256"] = compacted.removeprefix("owned://")
                         del asset["reference"]
@@ -2711,13 +3165,12 @@ class SourceManager:
         """
         actual = self._scope(event)
         try:
-            origin = json.loads(scope)
-            current = json.loads(actual)
+            origin = _parse_scope_or_domain_tuple(scope)
+            current = _parse_scope_or_domain_tuple(actual)
         except (TypeError, ValueError) as error:
             raise ValueError("Retained provenance scope is invalid") from error
         if (
-            not isinstance(origin, list)
-            or len(origin) != 5
+            len(origin) != 5
             or not all(isinstance(item, str) and item for item in origin)
             or origin[:3] != current[:3]
         ):
@@ -2780,24 +3233,36 @@ class SourceManager:
                         pending.update(parent for parent, _ in parsed[1])
 
     async def _native_source_rows(
-        self, session, scope, identifiers, *, turn_cache=None
+        self,
+        session,
+        scope,
+        identifiers,
+        *,
+        turn_cache=None,
+        turn_ctx=None,
+        turn_bundle=None,
+        stats=None,
     ):
         cache = self.source_validation_rows(session, "native")
-        active_cache = cache if cache is not None else turn_cache
-        missing = (
-            identifiers
-            if active_cache is None
-            else [
-                identity
-                for identity in identifiers
-                if (scope, identity) not in active_cache
-            ]
-        )
+        missing = []
+        for identity in identifiers:
+            nkey = (scope, identity)
+            if cache is not None:
+                if nkey in cache:
+                    continue
+                if turn_cache is not None and nkey in turn_cache:
+                    cache[nkey] = turn_cache[nkey]
+                    continue
+            missing.append(identity)
+        if stats is not None:
+            stats["cache_hits"] += len(identifiers) - len(missing)
         if (metrics := session.info.get("rem_metrics")) is not None:
             metrics["native_hits"] = (
                 metrics.get("native_hits", 0) + len(identifiers) - len(missing)
             )
-            metrics["native_queries"] = metrics.get("native_queries", 0) + int(bool(missing))
+            metrics["native_queries"] = metrics.get("native_queries", 0) + int(
+                bool(missing)
+            )
         if missing:
             # Only a pinned, read-only transaction may skip ORM identity
             # resolution. Keep the original semantics for writable sessions.
@@ -2825,46 +3290,37 @@ class SourceManager:
                     )
                 )
             ).all()
-            if active_cache is None:
+            if stats is not None:
+                stats["raw_rows_read"] += len(rows)
+            if cache is None:
                 return rows
-            active_cache.update(
-                dict.fromkeys((scope, identity) for identity in missing)
-            )
-            if cache is not None:
-                for (
-                    row_scope,
-                    source_id,
-                    revision,
-                    allowed,
-                    conflicted,
-                    content,
-                ) in rows:
-                    cache[(row_scope, source_id)] = (
-                        _NativeHead(
-                            row_scope, source_id, revision, allowed, conflicted
-                        ),
-                        _NativeContent(content) if content is not None else None,
-                    )
-            else:
-                for head, original in rows:
-                    active_cache[(scope, head.source_id)] = (
-                        _NativeHead(
-                            head.scope,
-                            head.source_id,
-                            head.revision,
-                            head.allowed,
-                            head.conflicted,
-                        ),
-                        _NativeContent(original.content)
-                        if original is not None
-                        else None,
-                    )
-        if active_cache is None:
+            # The result for this transaction must not be truncated when the
+            # optional cross-session cache fills or is replaced during the read.
+            cache.update(dict.fromkeys((scope, identity) for identity in missing))
+            for row_scope, source_id, revision, allowed, conflicted, content in rows:
+                cache[(row_scope, source_id)] = (
+                    _NativeHead(row_scope, source_id, revision, allowed, conflicted),
+                    _NativeContent(content) if content is not None else None,
+                )
+            if (
+                turn_cache is not None
+                and turn_ctx is not None
+                and turn_bundle is not None
+                and turn_ctx.is_current_source_bundle(
+                    (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                )
+            ):
+                for identity in missing:
+                    if len(turn_cache) >= _TURN_EXTERNAL_CACHE_MAX_ENTRIES:
+                        break
+                    key = (scope, identity)
+                    turn_cache[key] = cache[key]
+        if cache is None:
             return []
         return [
             row
             for identity in identifiers
-            if (row := active_cache[(scope, identity)]) is not None
+            if (row := cache.get((scope, identity))) is not None
         ]
 
     @staticmethod
@@ -2962,6 +3418,8 @@ class SourceManager:
         _call_memo=None,
         states_only=False,
         _copy_payload=True,
+        _used_delivery=None,
+        _used_ext_dep=None,
     ):
         """Read exact current sources and shared recursive dependencies in batches.
 
@@ -2989,7 +3447,10 @@ class SourceManager:
             stats = _call_memo["stats"]
             delivery_ok = _call_memo["delivery_ok"]
             verified_nodes = _call_memo.setdefault("verified_nodes", {})
+            verified_vkeys = _call_memo.setdefault("verified_vkeys", {})
             deps_ok = _call_memo.setdefault("deps_ok", {})
+            deps_vkeys = _call_memo.setdefault("deps_vkeys", {})
+            native_ext_deps = _call_memo.setdefault("native_ext_deps", set())
             session.info.setdefault("external_source_read_snapshot", {})
             try:
                 references = list(references)
@@ -3015,25 +3476,32 @@ class SourceManager:
             group_replay = bool(event.get_extra("_companion_group_replay"))
             has_platform_visiting = any(v[0] == "platform" for v in _visiting)
 
+            def _unpack_verified(entry):
+                if len(entry) == 3:
+                    return entry[0], entry[1], entry[2], False
+                return entry[0], entry[1], entry[2], entry[3]
+
             def _can_reuse_verified(item_id: str, item_rev: str):
                 if has_platform_visiting:
                     return None
-                entry = verified_nodes.get(
-                    (scope, persona, history_replay, group_replay, item_id, item_rev)
+                vkey = (
+                    scope,
+                    persona,
+                    history_replay,
+                    group_replay,
+                    item_id,
+                    item_rev,
                 )
+                entry = verified_nodes.get(vkey)
                 if entry is None:
                     return None
-                if _visiting and any(
-                    (c[0], c[4].get("source_id"), c[4].get("revision")) in _visiting
-                    or (
-                        "platform",
-                        c[5].get("origin_id"),
-                        c[5].get("origin_revision"),
-                    )
-                    in _visiting
-                    for c in entry[1]
-                ):
-                    return None
+                if _visiting and entry[1]:
+                    vkeys = verified_vkeys.get(vkey)
+                    if vkeys is None:
+                        vkeys = self._extract_visiting_keys(entry[1])
+                        verified_vkeys[vkey] = vkeys
+                    if not vkeys.isdisjoint(_visiting):
+                        return None
                 return entry
 
             pending = {identity for identity, _revision in references}
@@ -3041,30 +3509,19 @@ class SourceManager:
             native_cache = self.source_validation_rows(session, "native")
             decoded = self.source_validation_rows(session, "native_decoded")
             turn_native_cache = None
-            if native_cache is None or decoded is None:
-                from astrbot.core.companion.soul.service import (
-                    get_companion_turn_context,
-                )
-
-                turn_ctx = get_companion_turn_context(event)
-                if turn_ctx is not None and not turn_ctx.invalidated:
-                    if turn_ctx.source_cache_epoch != self._write_epoch:
-                        turn_ctx.source_native_rows.clear()
-                        turn_ctx.source_native_decoded.clear()
-                        turn_ctx.source_cache_epoch = self._write_epoch
-                    if native_cache is None:
-                        turn_native_cache = turn_ctx.source_native_rows
-                    if decoded is None:
-                        decoded = turn_ctx.source_native_decoded
-            active_native_cache = (
-                native_cache if native_cache is not None else turn_native_cache
+            turn_native_decoded = None
+            turn_ctx, turn_bundle = await self._acquire_turn_source_bundle(
+                session, event, scope
             )
+            if turn_bundle is not None:
+                turn_native_cache = turn_bundle.native_rows
+                turn_native_decoded = turn_bundle.native_decoded
             # Fast path for repeated states_only checks inside the same call memo
             # (e.g. external grant origin checks) when every requested source is
             # already cached and verified in this snapshot.
             if (
                 states_only
-                and active_native_cache is not None
+                and native_cache is not None
                 and references
                 and not has_platform_visiting
             ):
@@ -3072,7 +3529,7 @@ class SourceManager:
                 all_fast = True
                 for ref in references:
                     identity, revision = ref
-                    cached_row = active_native_cache.get((scope, identity))
+                    cached_row = native_cache.get((scope, identity))
                     if cached_row is None:
                         all_fast = False
                         break
@@ -3089,13 +3546,25 @@ class SourceManager:
                     if verified is None:
                         all_fast = False
                         break
-                    fast_entries.append((ref, verified))
+                    fast_entries.append((ref, head.revision, verified))
                 if all_fast:
                     results = {}
-                    for ref, (ok, sub_checks, sub_used_delivery) in fast_entries:
+                    for ref, head_rev, entry in fast_entries:
+                        (
+                            ok,
+                            sub_checks,
+                            sub_used_delivery,
+                            sub_used_ext_dep,
+                        ) = _unpack_verified(entry)
                         stats["cache_hits"] += 1
                         if sub_used_delivery:
                             _call_memo["delivery_hits"] += 1
+                            if _used_delivery is not None:
+                                _used_delivery[0] = True
+                        if sub_used_ext_dep:
+                            native_ext_deps.add((ref[0], head_rev))
+                            if _used_ext_dep is not None:
+                                _used_ext_dep[0] = True
                         if ok:
                             self._append_unique_checks(_checks, sub_checks)
                             results[ref] = {"state": "available"}
@@ -3116,23 +3585,15 @@ class SourceManager:
                 for offset in range(0, len(identifiers), 300):
                     batch = identifiers[offset : offset + 300]
                     heads.update(dict.fromkeys(batch))
-                    if active_native_cache is None:
-                        missing_count = len(batch)
-                    else:
-                        missing_count = sum(
-                            1
-                            for ident in batch
-                            if (scope, ident) not in active_native_cache
-                        )
-                        stats["cache_hits"] += len(batch) - missing_count
                     rows = await self._native_source_rows(
                         session,
                         scope,
                         batch,
                         turn_cache=turn_native_cache,
+                        turn_ctx=turn_ctx,
+                        turn_bundle=turn_bundle,
+                        stats=stats,
                     )
-                    if missing_count:
-                        stats["raw_rows_read"] += len(rows)
                     for head, original in rows:
                         identity = head.source_id
                         heads[identity] = head
@@ -3142,18 +3603,53 @@ class SourceManager:
                         if decoded is not None and key in decoded:
                             parsed = decoded[key]
                             stats["cache_hits"] += 1
+                        elif (
+                            turn_native_decoded is not None
+                            and key in turn_native_decoded
+                        ):
+                            parsed = turn_native_decoded[key]
+                            if decoded is not None:
+                                decoded[key] = parsed
+                            stats["cache_hits"] += 1
                         else:
                             parsed = self._decode_native_source(
                                 original.content, head.revision
                             )
                             if decoded is not None:
                                 decoded[key] = parsed
+                            if (
+                                turn_native_decoded is not None
+                                and turn_ctx is not None
+                                and turn_bundle is not None
+                                and turn_ctx.is_current_source_bundle(
+                                    (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                                )
+                                and len(turn_native_decoded)
+                                < _TURN_EXTERNAL_CACHE_MAX_ENTRIES
+                            ):
+                                turn_native_decoded[key] = parsed
                         if (
                             decoded is not None
-                            and active_native_cache is not None
+                            and native_cache is not None
                             and original is not _DECODED_NATIVE_SENTINEL
                         ):
-                            active_native_cache[(scope, identity)] = (
+                            native_cache[(scope, identity)] = (
+                                head,
+                                _DECODED_NATIVE_SENTINEL,
+                            )
+                        if (
+                            turn_native_cache is not None
+                            and turn_native_decoded is not None
+                            and turn_ctx is not None
+                            and turn_bundle is not None
+                            and turn_ctx.is_current_source_bundle(
+                                (turn_bundle.db_id, turn_bundle.scope), turn_bundle
+                            )
+                            and key in turn_native_decoded
+                            and (scope, identity) in turn_native_cache
+                            and original is not _DECODED_NATIVE_SENTINEL
+                        ):
+                            turn_native_cache[(scope, identity)] = (
                                 head,
                                 _DECODED_NATIVE_SENTINEL,
                             )
@@ -3175,20 +3671,31 @@ class SourceManager:
             ) -> tuple[bool, bool]:
                 cached = _can_reuse_verified(root_id, root_rev)
                 if cached is not None:
-                    ok, sub_checks, sub_used_delivery = cached
+                    (
+                        ok,
+                        sub_checks,
+                        sub_used_delivery,
+                        sub_used_ext_dep,
+                    ) = _unpack_verified(cached)
                     stats["cache_hits"] += 1
                     if sub_used_delivery:
                         _call_memo["delivery_hits"] += 1
+                        if _used_delivery is not None:
+                            _used_delivery[0] = True
+                    if sub_used_ext_dep:
+                        native_ext_deps.add((root_id, root_rev))
+                        if _used_ext_dep is not None:
+                            _used_ext_dep[0] = True
                     self._append_unique_checks(_checks, sub_checks)
                     return ok, False
 
-                local_ok: dict[tuple[str, str], tuple[bool, tuple, bool]] = {}
+                local_ok: dict[tuple[str, str], tuple[bool, tuple, bool, bool]] = {}
                 active_native: set[tuple[str, str, str]] = set()
-                # Frame: [nid, nrev, stage, parent_idx, node_checks, used_delivery, child_cycle]
+                # Frame: [nid, nrev, stage, parent_idx, node_checks, used_delivery, child_cycle, used_ext_dep]
                 stack: list[list] = [
-                    [root_id, root_rev, 0, 0, _UniqueChecksList(), False, False]
+                    [root_id, root_rev, 0, 0, _UniqueChecksList(), False, False, False]
                 ]
-                last_result: tuple[bool, tuple, bool, bool] | None = None
+                last_result: tuple[bool, tuple, bool, bool, bool] | None = None
 
                 while stack:
                     frame = stack[-1]
@@ -3197,18 +3704,31 @@ class SourceManager:
 
                     if stage == 0:
                         if plat_key in _visiting or plat_key in active_native:
-                            last_result = (False, (), False, True)
+                            last_result = (False, (), False, True, False)
                             stack.pop()
                             continue
                         entry = _can_reuse_verified(nid, nrev)
                         if entry is None and has_platform_visiting:
                             entry = local_ok.get((nid, nrev))
                         if entry is not None:
-                            ok, sub_checks, sub_used_delivery = entry
+                            (
+                                ok,
+                                sub_checks,
+                                sub_used_delivery,
+                                sub_used_ext_dep,
+                            ) = _unpack_verified(entry)
                             stats["cache_hits"] += 1
                             if sub_used_delivery:
                                 _call_memo["delivery_hits"] += 1
-                            last_result = (ok, sub_checks, sub_used_delivery, False)
+                            if sub_used_ext_dep:
+                                native_ext_deps.add((nid, nrev))
+                            last_result = (
+                                ok,
+                                sub_checks,
+                                sub_used_delivery,
+                                False,
+                                sub_used_ext_dep,
+                            )
                             stack.pop()
                             continue
                         nhead = heads.get(nid)
@@ -3229,9 +3749,9 @@ class SourceManager:
                                         nid,
                                         nrev,
                                     )
-                                ] = (False, (), False)
-                            local_ok[(nid, nrev)] = (False, (), False)
-                            last_result = (False, (), False, False)
+                                ] = (False, (), False, False)
+                            local_ok[(nid, nrev)] = (False, (), False, False)
+                            last_result = (False, (), False, False, False)
                             stack.pop()
                             continue
                         stats["nodes"].add((scope, nid, nrev))
@@ -3267,9 +3787,9 @@ class SourceManager:
                                             nid,
                                             nrev,
                                         )
-                                    ] = (False, (), True)
-                                local_ok[(nid, nrev)] = (False, (), True)
-                                last_result = (False, (), True, False)
+                                    ] = (False, (), True, False)
+                                local_ok[(nid, nrev)] = (False, (), True, False)
+                                last_result = (False, (), True, False, False)
                                 stack.pop()
                                 continue
                         active_native.add(plat_key)
@@ -3279,14 +3799,24 @@ class SourceManager:
 
                     if stage == 1:
                         if last_result is not None:
-                            p_ok, p_checks, p_used_delivery, p_cycle = last_result
+                            (
+                                p_ok,
+                                p_checks,
+                                p_used_delivery,
+                                p_cycle,
+                                p_used_ext_dep,
+                            ) = last_result
                             last_result = None
                             if p_used_delivery:
                                 frame[5] = True
                             if p_cycle:
                                 frame[6] = True
+                            if p_used_ext_dep:
+                                frame[7] = True
                             if not p_ok:
                                 active_native.discard(plat_key)
+                                if frame[7]:
+                                    native_ext_deps.add((nid, nrev))
                                 if not frame[6]:
                                     if not has_platform_visiting:
                                         verified_nodes[
@@ -3298,9 +3828,20 @@ class SourceManager:
                                                 nid,
                                                 nrev,
                                             )
-                                        ] = (False, (), frame[5])
-                                    local_ok[(nid, nrev)] = (False, (), frame[5])
-                                last_result = (False, (), frame[5], frame[6])
+                                        ] = (False, (), frame[5], frame[7])
+                                    local_ok[(nid, nrev)] = (
+                                        False,
+                                        (),
+                                        frame[5],
+                                        frame[7],
+                                    )
+                                last_result = (
+                                    False,
+                                    (),
+                                    frame[5],
+                                    frame[6],
+                                    frame[7],
+                                )
                                 stack.pop()
                                 continue
                             self._append_unique_checks(frame[4], p_checks)
@@ -3316,6 +3857,7 @@ class SourceManager:
                                     0,
                                     0,
                                     _UniqueChecksList(),
+                                    False,
                                     False,
                                     False,
                                 ]
@@ -3338,31 +3880,33 @@ class SourceManager:
                         )
                         combined_visiting = _visiting | active_native
                         dep_entry = deps_ok.get(dep_key)
-                        if dep_entry is not None and not (
-                            combined_visiting
-                            and any(
-                                (c[0], c[4].get("source_id"), c[4].get("revision"))
-                                in combined_visiting
-                                or (
-                                    "platform",
-                                    c[5].get("origin_id"),
-                                    c[5].get("origin_revision"),
-                                )
-                                in combined_visiting
-                                for c in dep_entry[1]
-                            )
-                        ):
+                        dep_conflict = False
+                        if dep_entry is not None and combined_visiting and dep_entry[1]:
+                            dvkeys = deps_vkeys.get(dep_key)
+                            if dvkeys is None:
+                                dvkeys = self._extract_visiting_keys(dep_entry[1])
+                                deps_vkeys[dep_key] = dvkeys
+                            dep_conflict = not dvkeys.isdisjoint(combined_visiting)
+                        if dep_entry is not None and not dep_conflict:
                             stats["cache_hits"] += 1
-                            dep_ok_val, dep_checks_val, dep_used_delivery = dep_entry
+                            (
+                                dep_ok_val,
+                                dep_checks_val,
+                                dep_used_delivery,
+                                dep_used_ext_dep,
+                            ) = _unpack_verified(dep_entry)
                             if dep_used_delivery:
                                 _call_memo["delivery_hits"] += 1
                                 frame[5] = True
+                            if dep_used_ext_dep:
+                                frame[7] = True
                             self._append_unique_checks(frame[4], dep_checks_val)
                             ok = dep_ok_val
                         else:
                             item_cycle = [False]
                             dep_checks = _UniqueChecksList()
-                            d_before = (len(delivery_ok), _call_memo["delivery_hits"])
+                            dep_delivery_flag = [False]
+                            dep_ext_dep_flag = [False]
                             ok = await self._dependencies_available(
                                 session,
                                 event,
@@ -3371,24 +3915,36 @@ class SourceManager:
                                 checks=dep_checks,
                                 _cycle_flag=item_cycle,
                                 _call_memo=_call_memo,
+                                _used_delivery=dep_delivery_flag,
+                                _used_ext_dep=dep_ext_dep_flag,
                             )
-                            dep_used_delivery = (
-                                len(delivery_ok),
-                                _call_memo["delivery_hits"],
-                            ) != d_before
+                            dep_used_delivery = dep_delivery_flag[0]
+                            dep_used_ext_dep = dep_ext_dep_flag[0]
                             if dep_used_delivery:
                                 frame[5] = True
+                            if dep_used_ext_dep:
+                                frame[7] = True
                             self._append_unique_checks(frame[4], dep_checks)
                             if item_cycle[0]:
                                 frame[6] = True
                             else:
+                                dep_checks_tuple = tuple(dep_checks)
                                 deps_ok[dep_key] = (
                                     ok,
-                                    tuple(dep_checks),
+                                    dep_checks_tuple,
                                     dep_used_delivery,
+                                    dep_used_ext_dep,
                                 )
+                                if dep_checks_tuple:
+                                    deps_vkeys[dep_key] = self._extract_visiting_keys(
+                                        dep_checks_tuple
+                                    )
+                                else:
+                                    deps_vkeys.pop(dep_key, None)
                         if not ok:
                             active_native.discard(plat_key)
+                            if frame[7]:
+                                native_ext_deps.add((nid, nrev))
                             if not frame[6]:
                                 if not has_platform_visiting:
                                     verified_nodes[
@@ -3400,14 +3956,29 @@ class SourceManager:
                                             nid,
                                             nrev,
                                         )
-                                    ] = (False, (), frame[5])
-                                local_ok[(nid, nrev)] = (False, (), frame[5])
-                            last_result = (False, (), frame[5], frame[6])
+                                    ] = (False, (), frame[5], frame[7])
+                                local_ok[(nid, nrev)] = (
+                                    False,
+                                    (),
+                                    frame[5],
+                                    frame[7],
+                                )
+                            last_result = (
+                                False,
+                                (),
+                                frame[5],
+                                frame[6],
+                                frame[7],
+                            )
                             stack.pop()
                             continue
 
                     active_native.discard(plat_key)
                     checks_tuple = tuple(frame[4])
+                    if frame[5]:
+                        _call_memo.setdefault("native_delivery", set()).add((nid, nrev))
+                    if frame[7]:
+                        native_ext_deps.add((nid, nrev))
                     if not frame[6]:
                         if not has_platform_visiting:
                             verified_nodes[
@@ -3419,14 +3990,43 @@ class SourceManager:
                                     nid,
                                     nrev,
                                 )
-                            ] = (True, checks_tuple, frame[5])
-                        local_ok[(nid, nrev)] = (True, checks_tuple, frame[5])
-                    last_result = (True, checks_tuple, frame[5], frame[6])
+                            ] = (True, checks_tuple, frame[5], frame[7])
+                            vkey_ok = (
+                                scope,
+                                persona,
+                                history_replay,
+                                group_replay,
+                                nid,
+                                nrev,
+                            )
+                            if checks_tuple:
+                                verified_vkeys[vkey_ok] = self._extract_visiting_keys(
+                                    checks_tuple
+                                )
+                            else:
+                                verified_vkeys.pop(vkey_ok, None)
+                        local_ok[(nid, nrev)] = (
+                            True,
+                            checks_tuple,
+                            frame[5],
+                            frame[7],
+                        )
+                    last_result = (True, checks_tuple, frame[5], frame[6], frame[7])
                     stack.pop()
 
                 if last_result is None:
                     return False, False
-                root_ok, root_checks, _root_used_delivery, root_cycle = last_result
+                (
+                    root_ok,
+                    root_checks,
+                    root_used_delivery,
+                    root_cycle,
+                    root_used_ext_dep,
+                ) = last_result
+                if root_used_delivery and _used_delivery is not None:
+                    _used_delivery[0] = True
+                if root_used_ext_dep and _used_ext_dep is not None:
+                    _used_ext_dep[0] = True
                 if root_ok:
                     self._append_unique_checks(_checks, root_checks)
                 return root_ok, root_cycle
@@ -3698,7 +4298,15 @@ class SourceManager:
             row = await session.get(
                 SourceRevision, (self._scope(event), message_id, revision)
             )
-            assets = json.loads(row.content).get("assets", [])
+            ro_memo = _session_ro_json_memo(session)
+            memo_key = ("source_rev", self._scope(event), message_id, revision)
+            if ro_memo is not None and memo_key in ro_memo:
+                row_payload = ro_memo[memo_key]
+            else:
+                row_payload = json.loads(row.content)
+                if ro_memo is not None:
+                    ro_memo[memo_key] = row_payload
+            assets = row_payload.get("assets", [])
             matches = [
                 item
                 for item in assets
@@ -3765,7 +4373,14 @@ class SourceManager:
             )
             if row is None:
                 return ()
-            payload = json.loads(row.content)
+            ro_memo = _session_ro_json_memo(session)
+            memo_key = ("source_rev", self._scope(event), message_id, revision)
+            if ro_memo is not None and memo_key in ro_memo:
+                payload = ro_memo[memo_key]
+            else:
+                payload = json.loads(row.content)
+                if ro_memo is not None:
+                    ro_memo[memo_key] = payload
         native_input = payload.get("native_input")
         components = (
             native_input.get("components")

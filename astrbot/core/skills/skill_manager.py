@@ -8,7 +8,7 @@ import shutil
 import tempfile
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -34,6 +34,16 @@ WORKSPACE_SKILL_FRONTMATTER_MAX_CHARS = 64 * 1024
 _SANDBOX_SKILLS_CACHE_VERSION = 1
 
 _SKILL_NAME_RE = re.compile(r"^[\w.-]+$")
+_LIST_SKILLS_CACHE: dict[tuple, tuple[tuple, tuple[SkillInfo, ...]]] = {}
+_LIST_SKILLS_CACHE_MAX = 64
+
+
+def _stat_mtime_size(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
 
 
 def _normalize_skill_name(name: str | None) -> str:
@@ -543,6 +553,44 @@ class SkillManager:
             "updated_at": cache.get("updated_at"),
         }
 
+    def _list_skills_cache_signature(self) -> tuple | None:
+        """Build an mtime/size signature covering config, sandbox cache, and all SKILL.md files."""
+        config_sig = _stat_mtime_size(Path(self.config_path))
+        if config_sig is None:
+            return None
+        sandbox_sig = _stat_mtime_size(Path(self.sandbox_skills_cache_path))
+        local_sigs: list[tuple] = []
+        try:
+            local_entries = sorted(Path(self.skills_root).iterdir())
+        except OSError:
+            local_entries = []
+        for entry in local_entries:
+            try:
+                if not entry.is_dir():
+                    continue
+                canonical = entry / "SKILL.md"
+                sig = _stat_mtime_size(canonical)
+                if sig is not None:
+                    local_sigs.append((entry.name, "SKILL.md", sig))
+                elif (entry / "skill.md").exists():
+                    # Legacy lowercase filename requires normalization rename on uncached path.
+                    return None
+            except OSError:
+                continue
+        plugin_sigs: list[tuple] = []
+        for skill_name, plugin_name, skill_dir, preset in self._iter_plugin_skill_dirs():
+            try:
+                sig = _stat_mtime_size(skill_dir / "SKILL.md")
+                md_name = "SKILL.md"
+                if sig is None:
+                    sig = _stat_mtime_size(skill_dir / "skill.md")
+                    md_name = "skill.md"
+                if sig is not None:
+                    plugin_sigs.append((skill_name, plugin_name, preset, md_name, sig))
+            except OSError:
+                continue
+        return (config_sig, sandbox_sig, tuple(local_sigs), tuple(plugin_sigs))
+
     def list_skills(
         self,
         *,
@@ -556,6 +604,20 @@ class SkillManager:
             return the path as it would appear in the sandbox environment,
             otherwise return the local filesystem path.
         """
+        cache_key = (
+            str(self.skills_root),
+            str(self.config_path),
+            str(self.sandbox_skills_cache_path),
+            bool(active_only),
+            str(runtime),
+            bool(show_sandbox_path),
+        )
+        sig = self._list_skills_cache_signature()
+        if sig is not None:
+            cached = _LIST_SKILLS_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                return [replace(item) for item in cached[1]]
+
         config = self._load_config()
         skill_configs = config.get("skills", {})
         modified = False
@@ -726,7 +788,15 @@ class SkillManager:
             config["skills"] = skill_configs
             self._save_config(config)
 
-        return [skills_by_name[name] for name in sorted(skills_by_name)]
+        result = [skills_by_name[name] for name in sorted(skills_by_name)]
+        if not modified and sig is not None:
+            if len(_LIST_SKILLS_CACHE) >= _LIST_SKILLS_CACHE_MAX and cache_key not in _LIST_SKILLS_CACHE:
+                _LIST_SKILLS_CACHE.pop(next(iter(_LIST_SKILLS_CACHE)))
+            _LIST_SKILLS_CACHE[cache_key] = (
+                sig,
+                tuple(replace(item) for item in result),
+            )
+        return result
 
     def _local_skill_dir(self, name: str) -> Path:
         """Resolve a single local skill without following linked directories.

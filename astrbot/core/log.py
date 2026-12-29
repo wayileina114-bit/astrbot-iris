@@ -1,6 +1,7 @@
 """日志系统，统一将标准 logging 输出转发到 loguru。"""
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from asyncio import Queue
 from collections import deque
 from collections.abc import Iterator
@@ -245,12 +247,22 @@ class _LoguruInterceptHandler(logging.Handler):
 class LogBroker:
     """日志代理类，用于缓存和分发日志消息。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, epoch: str | None = None) -> None:
         self.log_cache = deque(maxlen=CACHED_SIZE)
         self.subscribers: list[Queue] = []
         self._subscriber_lock = threading.Lock()
         self._subscriber_loops: dict[Queue, asyncio.AbstractEventLoop | None] = {}
         self._pending_callbacks: dict[Queue, int] = {}
+        self._seq: int = 0
+        self.epoch: str = epoch if epoch else uuid.uuid4().hex[:12]
+
+    @staticmethod
+    def _enqueue_nowait(q: Queue, entry: dict) -> None:
+        if q.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                q.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            q.put_nowait(entry)
 
     def register(self) -> Queue:
         queue, _ = self._register(include_history=False)
@@ -258,6 +270,10 @@ class LogBroker:
 
     def register_with_history(self) -> tuple[Queue, tuple[dict, ...]]:
         return self._register(include_history=True)
+
+    def snapshot_cache(self) -> list[dict]:
+        with self._subscriber_lock:
+            return list(self.log_cache)
 
     def _register(self, *, include_history: bool) -> tuple[Queue, tuple[dict, ...]]:
         q = Queue(maxsize=CACHED_SIZE + 10)
@@ -274,30 +290,54 @@ class LogBroker:
 
     def unregister(self, q: Queue) -> None:
         with self._subscriber_lock:
-            self.subscribers.remove(q)
+            if q in self.subscribers:
+                self.subscribers.remove(q)
             self._subscriber_loops.pop(q, None)
             self._pending_callbacks.pop(q, None)
 
     def publish(self, log_entry: dict) -> None:
-        with self._subscriber_lock:
-            if log_entry.get("type") != "trace":
-                self.log_cache.append(log_entry)
-            subscribers = tuple(self.subscribers)
         try:
             current_loop = asyncio.get_running_loop()
         except RuntimeError:
             current_loop = None
-        for q in subscribers:
-            owner = self._subscriber_loops.get(q)
-            if owner is None or owner is current_loop:
-                try:
-                    q.put_nowait(log_entry)
-                except asyncio.QueueFull:
-                    pass
-                continue
-            # Reserve space before scheduling: queued callbacks must also be
-            # bounded when a background writer reports errors to a slow loop.
-            with self._subscriber_lock:
+
+        # Assign seq/epoch, append to cache, and schedule subscriber delivery
+        # under the same lock so cross-thread publishes enqueue strictly in
+        # monotonic seq FIFO order on every subscriber's event loop.
+        with self._subscriber_lock:
+            existing_seq = log_entry.get("seq")
+            existing_epoch = log_entry.get("epoch")
+            epoch_val = (
+                existing_epoch
+                if isinstance(existing_epoch, str) and existing_epoch
+                else self.epoch
+            )
+            if isinstance(existing_seq, int) and not isinstance(existing_seq, bool):
+                if existing_seq > self._seq:
+                    self._seq = existing_seq
+                entry = (
+                    log_entry
+                    if log_entry.get("epoch") == epoch_val
+                    else {**log_entry, "epoch": epoch_val}
+                )
+            else:
+                self._seq += 1
+                entry = {**log_entry, "epoch": epoch_val, "seq": self._seq}
+
+            if entry.get("type") != "trace":
+                self.log_cache.append(entry)
+            if not self.subscribers:
+                return
+
+            for q in self.subscribers:
+                owner = self._subscriber_loops.get(q)
+                if owner is None or (
+                    owner is current_loop and self._pending_callbacks.get(q, 0) == 0
+                ):
+                    self._enqueue_nowait(q, entry)
+                    continue
+                # Reserve space before scheduling: queued callbacks must also be
+                # bounded when a background writer reports errors to a slow loop.
                 if (
                     q not in self._pending_callbacks
                     or q.qsize() + self._pending_callbacks[q] >= q.maxsize
@@ -306,20 +346,19 @@ class LogBroker:
                     continue
                 self._pending_callbacks[q] += 1
 
-            def enqueue(queue=q, entry=log_entry):
-                with self._subscriber_lock:
-                    if queue not in self._pending_callbacks:
-                        return
-                    self._pending_callbacks[queue] -= 1
-                try:
-                    queue.put_nowait(entry)
-                except asyncio.QueueFull:
-                    pass
+                def enqueue(queue=q, queued_entry=entry):
+                    with self._subscriber_lock:
+                        if queue not in self._pending_callbacks:
+                            return
+                        self._pending_callbacks[queue] -= 1
+                    self._enqueue_nowait(queue, queued_entry)
 
-            try:
-                owner.call_soon_threadsafe(enqueue)
-            except RuntimeError:
-                with self._subscriber_lock:
+                try:
+                    if owner is current_loop:
+                        owner.call_soon(enqueue)
+                    else:
+                        owner.call_soon_threadsafe(enqueue)
+                except RuntimeError:
                     if q in self._pending_callbacks:
                         self._pending_callbacks[q] -= 1
 

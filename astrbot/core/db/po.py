@@ -68,6 +68,14 @@ class ProviderStat(TimestampMixin, SQLModel, table=True):
     end_time: float = Field(default=0.0, nullable=False)
     time_to_first_token: float = Field(default=0.0, nullable=False)
 
+    __table_args__ = (
+        Index(
+            "ix_provider_stats_agent_type_created_at",
+            "agent_type",
+            "created_at",
+        ),
+    )
+
 
 class ConversationV2(TimestampMixin, SQLModel, table=True):
     __tablename__: str = "conversations"

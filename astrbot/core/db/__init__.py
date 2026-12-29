@@ -385,6 +385,10 @@ class FairWriteCoordinator:
                     await asyncio.wait_for(self._wake.wait(), timeout=0.05)
                 except TimeoutError:
                     if not self._interactive and not self._bg:
+                        # A finished task retains its creator's context, including
+                        # the full turn. Keep the shutdown join handle if closing.
+                        if not self._closed and self._task is asyncio.current_task():
+                            self._task = None
                         break
                 continue
             pick_bg = False

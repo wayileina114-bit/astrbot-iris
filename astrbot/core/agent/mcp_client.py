@@ -414,6 +414,9 @@ def _normalize_mcp_input_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return _normalize(copy.deepcopy(schema))
 
 
+_MAX_SERVER_ERRLOGS = 500
+
+
 class MCPClient:
     def __init__(self) -> None:
         self.session: mcp.ClientSession | None = None
@@ -437,6 +440,11 @@ class MCPClient:
         self._server_name: str | None = None
         self._reconnect_lock = asyncio.Lock()  # Lock for thread-safe reconnection
         self._reconnecting: bool = False
+
+    def _append_server_errlog(self, log_msg: str) -> None:
+        self.server_errlogs.append(log_msg)
+        if len(self.server_errlogs) > _MAX_SERVER_ERRLOGS:
+            del self.server_errlogs[:-_MAX_SERVER_ERRLOGS]
 
     async def _run_connection(
         self,
@@ -554,7 +562,7 @@ class MCPClient:
             if isinstance(msg, mcp.types.LoggingMessageNotificationParams):
                 if msg.level in ("warning", "error", "critical", "alert", "emergency"):
                     log_msg = f"[{msg.level.upper()}] {str(msg.data)}"
-                    self.server_errlogs.append(log_msg)
+                    self._append_server_errlog(log_msg)
 
         if "url" in cfg:
             success, error_msg = await _quick_test_mcp_connection(cfg)
@@ -655,7 +663,7 @@ class MCPClient:
                         "emergency",
                     ):
                         log_msg = f"[{msg.level.upper()}] {str(msg.data)}"
-                        self.server_errlogs.append(log_msg)
+                        self._append_server_errlog(log_msg)
 
             stdio_transport = await self.exit_stack.enter_async_context(
                 mcp.stdio_client(

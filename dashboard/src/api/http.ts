@@ -1,4 +1,13 @@
-import { notifySessionChanged } from '../utils/sessionBoundary.js';
+import {
+  advanceAuthSession,
+  getAuthGeneration,
+  isCurrentAuthGeneration,
+} from '../utils/sessionBoundary.js';
+import {
+  clearChatDraftsForScope,
+  clearInMemoryChatDrafts,
+  resolveChatDraftScope,
+} from '../utils/chatDraftStorage.mjs';
 import axios, {
   type AxiosError,
   type AxiosInstance,
@@ -7,19 +16,148 @@ import axios, {
 
 const AUTH_HEADER = 'Authorization';
 const LOCALE_HEADER = 'Accept-Language';
+const HOME_REDIRECTED_KEY = 'astrbot:home_redirected';
+
+interface AuthTaggedAxiosConfig extends InternalAxiosRequestConfig {
+  __astrbotAuthGen?: number;
+  __astrbotSentToken?: string | null;
+}
+
+interface EphemeralAuthState {
+  token: string | null;
+  username: string | null;
+}
 
 let configured = false;
 let originalFetch: typeof window.fetch | null = null;
+const unauthorizedCleanupHandlers = new Set<() => void>();
+let ephemeralAuth: EphemeralAuthState = { token: null, username: null };
+let storageUnavailableFlag = false;
+
+export function registerUnauthorizedCleanup(handler: () => void): () => void {
+  unauthorizedCleanupHandlers.add(handler);
+  return () => {
+    unauthorizedCleanupHandlers.delete(handler);
+  };
+}
+
+export function isAuthStorageUnavailable(): boolean {
+  return storageUnavailableFlag;
+}
+
+export function setAuthSession(
+  token: string,
+  username: string,
+): { storageUnavailable: boolean } {
+  const normalizedToken = typeof token === 'string' ? token : '';
+  const normalizedUser = typeof username === 'string' ? username : '';
+  ephemeralAuth = {
+    token: normalizedToken || null,
+    username: normalizedUser || null,
+  };
+
+  let persisted = false;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('user', normalizedUser);
+      localStorage.setItem('token', normalizedToken);
+      persisted =
+        localStorage.getItem('token') === normalizedToken &&
+        localStorage.getItem('user') === normalizedUser;
+    }
+  } catch {
+    persisted = false;
+  }
+
+  storageUnavailableFlag = Boolean(normalizedToken) && !persisted;
+  return { storageUnavailable: storageUnavailableFlag };
+}
+
+export function clearAuthSessionStorage() {
+  ephemeralAuth = { token: null, username: null };
+  try {
+    clearChatDraftsForScope(resolveChatDraftScope());
+  } catch {
+    // Storage availability must not prevent session cleanup.
+  }
+  try {
+    clearInMemoryChatDrafts();
+  } catch {
+    // Ignore cleanup errors.
+  }
+  let storageCleared = true;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      [
+        'user',
+        'token',
+        'change_pwd_hint',
+        'md5_pwd_hint',
+        'password_upgrade_required',
+        'data_last_tab',
+      ].forEach((key) => localStorage.removeItem(key));
+      for (let index = localStorage.length - 1; index >= 0; index--) {
+        const key = localStorage.key(index);
+        if (key?.startsWith('chat.sessionProvider.')) {
+          localStorage.removeItem(key);
+        }
+      }
+      if (localStorage.getItem('token') || localStorage.getItem('user')) {
+        storageCleared = false;
+      }
+    }
+  } catch {
+    // Read-only or blocked storage must keep ephemeral mode active so stale
+    // undeletable tokens cannot resurrect after logout or trigger redirect loops.
+    storageCleared = false;
+  }
+  storageUnavailableFlag = !storageCleared;
+  try {
+    sessionStorage.removeItem(HOME_REDIRECTED_KEY);
+  } catch {
+    // Ignore sessionStorage restrictions.
+  }
+}
 
 export const httpClient = axios;
 export const apiV1Client = axios.create({ baseURL: '/api/v1' });
 
-function getToken(): string | null {
-  return localStorage.getItem('token');
+export function getToken(): string | null {
+  if (storageUnavailableFlag) {
+    return ephemeralAuth.token;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem('token');
+    }
+    return ephemeralAuth.token;
+  } catch {
+    storageUnavailableFlag = true;
+    return ephemeralAuth.token;
+  }
+}
+
+export function getStoredUsername(): string | null {
+  if (storageUnavailableFlag) {
+    return ephemeralAuth.username;
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem('user');
+    }
+    return ephemeralAuth.username;
+  } catch {
+    storageUnavailableFlag = true;
+    return ephemeralAuth.username;
+  }
 }
 
 function getLocale(): string | null {
-  return localStorage.getItem('astrbot-locale');
+  try {
+    return localStorage.getItem('astrbot-locale');
+  } catch {
+    return null;
+  }
 }
 
 function setAxiosHeader(
@@ -43,7 +181,11 @@ function attachAxiosHeaders(config: InternalAxiosRequestConfig) {
     return config;
   }
 
+  const tagged = config as AuthTaggedAxiosConfig;
+  tagged.__astrbotAuthGen = getAuthGeneration();
+
   const token = getToken();
+  tagged.__astrbotSentToken = token;
   if (token) {
     setAxiosHeader(config.headers, AUTH_HEADER, `Bearer ${token}`);
   }
@@ -92,18 +234,34 @@ function normalizeAxiosError(error: AxiosError) {
       );
 
     if (requestPath.startsWith('/api/') && !isAuthChallenge) {
-      // A late response must not sign a newer session out.
-      const sent = error.config?.headers?.[AUTH_HEADER];
+      const tagged = error.config as AuthTaggedAxiosConfig | undefined;
+      // A late 401 from a previous auth generation must not disturb a newer
+      // session or re-trigger cleanup after logout (even when current === null).
+      if (
+        typeof tagged?.__astrbotAuthGen === 'number' &&
+        !isCurrentAuthGeneration(tagged.__astrbotAuthGen)
+      ) {
+        return Promise.reject(error);
+      }
+      const headers = error.config?.headers;
+      const sent =
+        headers && typeof headers.get === 'function'
+          ? headers.get(AUTH_HEADER)
+          : headers?.[AUTH_HEADER] ?? headers?.[AUTH_HEADER.toLowerCase()];
       const current = getToken();
       if (current && sent !== `Bearer ${current}`) return Promise.reject(error);
-      [
-        'user',
-        'token',
-        'change_pwd_hint',
-        'md5_pwd_hint',
-        'password_upgrade_required',
-      ].forEach((key) => localStorage.removeItem(key));
-      notifySessionChanged();
+      if (!current && !tagged?.__astrbotSentToken && !sent) {
+        return Promise.reject(error);
+      }
+      clearAuthSessionStorage();
+      for (const cleanup of Array.from(unauthorizedCleanupHandlers)) {
+        try {
+          cleanup();
+        } catch {
+          // Ignore individual cleanup errors.
+        }
+      }
+      advanceAuthSession(false, 'http-401');
 
       if (!window.location.hash.startsWith('#/auth/login')) {
         window.location.hash = '/auth/login';

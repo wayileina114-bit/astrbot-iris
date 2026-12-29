@@ -47,6 +47,10 @@
   "github": "GitHub",
   "drag": "ドラッグ",
   "groups": {
+    "chat": "チャット",
+    "study": "書斎",
+    "settings": "設定",
+    "extensionsData": "拡張とデータ",
     "more": "その他の機能",
     "system": "システム",
     "extension": "拡張機能"
