@@ -8024,10 +8024,15 @@ async def _refresh_stale_life_state_on_silent(
                 },
             )
         current_day = max(day, state["day"])
+        count = state["daily_actions_count"] if state["day"] == current_day else 0
         updated_at = state["updated_at"]
         if (_timestamp(updated_at) or 0) <= now.timestamp():
             updated_at = stamp
-        state.update(day=current_day, updated_at=updated_at)
+        state.update(
+            day=current_day,
+            updated_at=updated_at,
+            daily_actions_count=count,
+        )
         state = _state(state, now=now)
         explicit_activity_confirm = bool(
             had_temp_chat and (new_activity or location_cleared_activity)
