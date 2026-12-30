@@ -33,6 +33,8 @@ from .request_retry import retry_provider_request
 _DEFAULT_TOTAL_TIMEOUT = 5.0
 _DEFAULT_MAX_CONCURRENCY = 4
 _RESPONSE_SUMMARY_CHARS = 500
+_PROBABILITY_ROUNDING_ERROR = 0.00005
+_MAX_PROBABILITY_SUM_ERROR = 0.0005
 
 
 def _summarize_response(value: Any) -> str:
@@ -40,6 +42,43 @@ def _summarize_response(value: Any) -> str:
     if len(summary) <= _RESPONSE_SUMMARY_CHARS:
         return summary
     return f"{summary[: _RESPONSE_SUMMARY_CHARS - 3]}..."
+
+
+def _normalized_probabilities(
+    answer: Mapping[str, Any], expected: Mapping[str, str]
+) -> dict[str, float] | None:
+    """Validate confidence and normalize a rounded System One distribution.
+
+    Args:
+        answer: Raw choice or score answer.
+        expected: Choice criteria or score legend keyed by the expected IDs.
+
+    Returns:
+        Normalized probabilities, or None if the answer fails validation.
+    """
+    probabilities = answer.get("probabilities")
+    if (
+        not isinstance(probabilities, Mapping)
+        or probabilities.keys() != expected.keys()
+    ):
+        return None
+    if not all(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 <= value <= 1
+        for value in (answer.get("confidence"), *probabilities.values())
+    ):
+        return None
+
+    # Each four-decimal probability can be off by half a unit in the last place.
+    # Cap the allowance for large choice sets and cover binary rounding at the edge.
+    total = math.fsum(probabilities.values())
+    tolerance = min(
+        len(expected) * _PROBABILITY_ROUNDING_ERROR, _MAX_PROBABILITY_SUM_ERROR
+    )
+    if abs(total - 1.0) > tolerance + math.ulp(1.0):
+        return None
+    return {key: value / total for key, value in probabilities.items()}
 
 
 @register_provider_adapter(
@@ -409,33 +448,21 @@ class SystemOneDecisionProvider(DecisionProvider):
 
                 if isinstance(question, DecisionScoreQuestion):
                     score = raw_answer.get("score")
-                    probabilities = raw_answer.get("probabilities")
-                    confidence = raw_answer.get("confidence")
                     legend = raw_answer.get("legend")
                     expected_legend = {
                         str(index): level
                         for index, level in enumerate(question.criteria)
                     }
-                    valid_score = (
-                        isinstance(score, (int, float))
-                        and not isinstance(score, bool)
-                        and math.isfinite(score)
-                        and 0 <= score <= len(question.criteria) - 1
-                    )
-                    valid_probabilities = isinstance(probabilities, Mapping) and all(
-                        isinstance(value, (int, float))
-                        and not isinstance(value, bool)
-                        and math.isfinite(value)
-                        and 0 <= value <= 1
-                        for value in [confidence, *probabilities.values()]
+                    probabilities = _normalized_probabilities(
+                        raw_answer, expected_legend
                     )
                     if not (
-                        valid_score
-                        and valid_probabilities
+                        isinstance(score, (int, float))
+                        and not isinstance(score, bool)
+                        and 0 <= score <= len(question.criteria) - 1
+                        and probabilities is not None
                         and isinstance(legend, Mapping)
                         and dict(legend) == expected_legend
-                        and set(probabilities) == set(expected_legend)
-                        and math.isclose(sum(probabilities.values()), 1.0)
                     ):
                         outcome_status = "contract_violation"
                         summary = _summarize_response(raw_answer)
@@ -452,11 +479,8 @@ class SystemOneDecisionProvider(DecisionProvider):
                         attempt_error = err
                         raise err
                     answers[head] = DecisionScoreAnswer(
-                        probabilities={
-                            level: float(probability)
-                            for level, probability in probabilities.items()
-                        },
-                        confidence=float(confidence),
+                        probabilities=probabilities,
+                        confidence=float(raw_answer["confidence"]),
                         score=float(score),
                         legend=dict(legend),
                     )
@@ -464,27 +488,13 @@ class SystemOneDecisionProvider(DecisionProvider):
 
                 if isinstance(question, DecisionChoiceQuestion):
                     choice = raw_answer.get("choice")
-                    probabilities = raw_answer.get("probabilities")
-                    confidence = raw_answer.get("confidence")
-                    valid_numbers = isinstance(
-                        confidence, (int, float)
-                    ) and not isinstance(confidence, bool)
-                    if isinstance(probabilities, Mapping) and valid_numbers:
-                        numbers = [*probabilities.values(), confidence]
-                        valid_numbers = all(
-                            isinstance(value, (int, float))
-                            and not isinstance(value, bool)
-                            and math.isfinite(value)
-                            and 0 <= value <= 1
-                            for value in numbers
-                        )
+                    probabilities = _normalized_probabilities(
+                        raw_answer, question.criteria
+                    )
                     if not (
                         isinstance(choice, str)
-                        and isinstance(probabilities, Mapping)
-                        and valid_numbers
-                        and set(probabilities) == set(question.criteria)
-                        and choice in question.criteria
-                        and math.isclose(sum(probabilities.values()), 1.0)
+                        and probabilities is not None
+                        and choice in probabilities
                         and math.isclose(
                             probabilities[choice], max(probabilities.values())
                         )
@@ -506,12 +516,9 @@ class SystemOneDecisionProvider(DecisionProvider):
                         raise err
                     answers[head] = DecisionChoiceAnswer(
                         choice=choice,
-                        probability=float(probabilities[choice]),
-                        probabilities={
-                            option_id: float(probability)
-                            for option_id, probability in probabilities.items()
-                        },
-                        confidence=float(confidence),
+                        probability=probabilities[choice],
+                        probabilities=probabilities,
+                        confidence=float(raw_answer["confidence"]),
                     )
                     continue
 

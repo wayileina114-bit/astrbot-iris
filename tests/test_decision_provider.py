@@ -14,6 +14,8 @@ from astrbot.core.provider.entities import (
     DecisionChoiceAnswer,
     DecisionChoiceQuestion,
     DecisionError,
+    DecisionScoreAnswer,
+    DecisionScoreQuestion,
     ProviderType,
 )
 from astrbot.core.provider.manager import ProviderManager
@@ -39,6 +41,16 @@ def _provider(handler, **overrides) -> SystemOneDecisionProvider:
         {},
         transport=httpx.MockTransport(handler),
     )
+
+
+async def _ask_with_answer(question, raw_answer):
+    # Raw content also exercises non-finite values rejected by httpx's JSON encoder.
+    body = json.dumps({"answers": {"answer": raw_answer}})
+    provider = _provider(lambda request: httpx.Response(200, content=body))
+    try:
+        return (await provider.ask({"answer": question}))["answer"]
+    finally:
+        await provider.terminate()
 
 
 @pytest.mark.asyncio
@@ -247,6 +259,138 @@ async def test_system_one_limits_concurrent_requests():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["choice", "score"])
+@pytest.mark.parametrize(
+    "weights",
+    [
+        (0, 1),
+        (0.1239, 0.8762),  # Kev-4B returned a total of 1.0001.
+        (0.1244, 0.8755),  # 0.9999 rounds down by one ULP in binary.
+        (0.3333, 0.3333, 0.3333),
+        (0.25, 0.25, 0.2501, 0.2501),
+        (0.0999,) * 5 + (0.1,) * 5,
+    ],
+)
+async def test_system_one_normalizes_rounded_probabilities(kind, weights):
+    levels = [f"Level {i}" for i in range(len(weights))]
+    if kind == "choice":
+        keys = [f"o{i + 1}" for i in range(len(weights))]
+        question = DecisionChoiceQuestion(
+            "Pick one", dict(zip(keys, levels, strict=True))
+        )
+        fields = {"choice": keys[-1]}
+    else:
+        keys = [str(i) for i in range(len(weights))]
+        question = DecisionScoreQuestion("Rate this", levels)
+        fields = {"score": 0.8762, "legend": dict(zip(keys, levels, strict=True))}
+    probabilities = dict(zip(keys, weights, strict=True))
+    raw = {
+        "type": kind,
+        **fields,
+        "confidence": 0.7523,
+        "probabilities": probabilities,
+    }
+    answer = await _ask_with_answer(question, raw)
+
+    assert answer.confidence == 0.7523
+    assert sum(answer.probabilities.values()) == pytest.approx(1.0, abs=1e-15)
+    total = sum(weights)
+    assert answer.probabilities == pytest.approx(
+        {key: value / total for key, value in probabilities.items()}, abs=1e-15
+    )
+    if kind == "choice":
+        assert isinstance(answer, DecisionChoiceAnswer)
+        assert answer.choice == keys[-1]
+        assert answer.probability == answer.probabilities[answer.choice]
+    else:
+        assert isinstance(answer, DecisionScoreAnswer)
+        assert answer.score == raw["score"]
+        assert answer.legend == raw["legend"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("question", "fields"),
+    [
+        (
+            DecisionChoiceQuestion("Pick one", {"0": "Low", "1": "High"}),
+            {"choice": "1"},
+        ),
+        (
+            DecisionScoreQuestion("Rate this", ["Low", "High"]),
+            {"score": 0.8, "legend": {"0": "Low", "1": "High"}},
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"probabilities": {"0": 0.20011, "1": 0.8}},
+        {"probabilities": {"0": 0.19989, "1": 0.8}},
+        {"probabilities": {"0": 0, "1": 0}},
+        {"probabilities": {"0": -0.0001, "1": 1.0}},
+        {"probabilities": {"0": 0, "1": 1.0001}},
+        {"probabilities": {"0": False, "1": 1}},
+        {"probabilities": {"0": "0.2", "1": 0.8}},
+        {"probabilities": {"0": float("nan"), "1": 0.8}},
+        {"probabilities": None},
+        {"probabilities": {"1": 1.0}},
+        {"probabilities": {"0": 0.2, "1": 0.8, "2": 0.0}},
+        {"confidence": True},
+        {"confidence": float("inf")},
+    ],
+)
+async def test_system_one_rejects_invalid_distribution(question, fields, invalid):
+    raw = {
+        **fields,
+        "confidence": 0.9,
+        "probabilities": {"0": 0.2, "1": 0.8},
+        **invalid,
+    }
+    with pytest.raises(DecisionError) as exc_info:
+        await _ask_with_answer(question, raw)
+
+    assert exc_info.value.category == "contract_violation"
+    assert exc_info.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_system_one_caps_rounding_error_for_large_choice_sets():
+    # Twelve rounded values sum to 1.0006, above the absolute cap of 0.0005.
+    criteria = {str(i): f"Option {i}" for i in range(12)}
+    raw = {
+        "choice": "0",
+        "confidence": 0.5,
+        "probabilities": {str(i): 0.0834 if i < 10 else 0.0833 for i in range(12)},
+    }
+    with pytest.raises(DecisionError, match="invalid choice"):
+        await _ask_with_answer(DecisionChoiceQuestion("Pick one", criteria), raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"score": True},
+        {"score": float("nan")},
+        {"score": -0.0001},
+        {"score": 1.0001},
+        {"legend": {"0": "High", "1": "Low"}},
+    ],
+)
+async def test_system_one_rejects_invalid_score_fields_despite_rounding(invalid):
+    raw = {
+        "legend": {"0": "Low", "1": "High"},
+        "score": 0.8,
+        "probabilities": {"0": 0.2001, "1": 0.8},
+        "confidence": 0.9,
+        **invalid,
+    }
+    with pytest.raises(DecisionError, match="invalid score"):
+        await _ask_with_answer(DecisionScoreQuestion("Rate this", ["Low", "High"]), raw)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "choice_answer",
     [
@@ -264,6 +408,11 @@ async def test_system_one_limits_concurrent_requests():
             "choice": "respond",
             "confidence": 0.9,
             "probabilities": {"respond": 0.2, "ignore": 0.8},
+        },
+        {
+            "choice": "respond",
+            "confidence": 0.9,
+            "probabilities": {"respond": 0.5, "ignore": 0.5001},
         },
     ],
 )
