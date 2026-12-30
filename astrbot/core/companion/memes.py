@@ -465,9 +465,10 @@ class HostMemes:
                 for category, description in sorted(snapshot.categories)
             ),
             str(prompt.get("tail") or ""),
-            "表情标记必须写在回复 JSON 的 reply 字符串内，例如正文末尾的 &&分类键&&。"
-            "不要写在 JSON 对象外或 private 中。标记会被移除并发送对应图片。"
-            "也可调用 search_memes 和 send_meme。分类只表示用途，不代表已看过具体图片。",
+            "选图优先调用 search_memes(query) 按具体情绪/画面挑出最贴切的一张，再用 send_meme(target=该候选id) 精准发送。"
+            "直接写 &&分类键&& 或 send_meme(分类键) 会触发分类内随机盲抽，仅在 search_memes 不可用时作兜底；"
+            "若仍使用标记，必须写在回复 JSON 的 reply 字符串内（不要写在 JSON 对象外或 private 中），标记会被移除并发送对应图片。"
+            "分类只表示用途，不代表已看过具体图片。",
         ]
         if prompt.get("quantity_guidance_enabled") is True:
             lines.append(str(prompt.get("quantity_guidance") or ""))
