@@ -14,6 +14,7 @@ from sqlalchemy import func, literal_column, select
 from astrbot import logger
 from astrbot.core.db.po import ExternalActionJob
 from astrbot.core.exceptions import NumericPreparationPermissionChanged
+from astrbot.core.platform.astr_message_event import current_message_event
 from astrbot.core.provider.entities import TokenUsage
 from astrbot.core.provider.provider import EmbeddingProvider, RerankProvider
 from astrbot.core.utils.active_event_registry import active_event_registry
@@ -300,6 +301,9 @@ class CompanionVectorReads:
                 operation = provider.rerank(query, list(documents), top_n=top_n)
             if embedding_window is not None and timeout:
                 embedding_window.deadline = time.monotonic() + timeout / 1000
+            # Pooled socket callbacks can outlive the numeric request. Keep job
+            # and timing context, but leave the chat history with the caller.
+            event_token = current_message_event.set(None)
             try:
                 result = (
                     await asyncio.wait_for(operation, timeout / 1000)
@@ -311,6 +315,7 @@ class CompanionVectorReads:
                     embedding_window.timed_out = True
                 raise
             finally:
+                current_message_event.reset(event_token)
                 if embedding_window is not None:
                     embedding_window.deadline = math.inf
             if kind == "embedding" and callable(with_usage):

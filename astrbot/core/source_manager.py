@@ -3666,6 +3666,33 @@ class SourceManager:
                             )
                 pending.difference_update(heads)
 
+            # Batch raw reads for receipts that each cite a single external
+            # source. The walk below still checks every edge, grant and policy.
+            if (
+                native_cache is not None
+                and not _visiting
+                and len(references) > 1
+                and len(payloads) > 1
+                and scope == actual_scope
+                and isinstance(persona, str)
+                and persona
+            ):
+                external = {}
+                for payload in payloads.values():
+                    deps = payload.get("external_dependencies")
+                    if not isinstance(deps, list) or len(deps) != 1:
+                        continue
+                    try:
+                        dep = self._dependency(deps[0])
+                    except (ValueError, TypeError):
+                        continue  # The authoritative check rejects malformed edges.
+                    if dep[0] != "platform":
+                        external[dep] = None
+                if len(external) > 1:
+                    await self._prefetch_external_rows(
+                        session, scope, persona, list(external), event=event
+                    )
+
             async def _verify_native_iterative(
                 root_id: str, root_rev: str
             ) -> tuple[bool, bool]:
@@ -3844,7 +3871,14 @@ class SourceManager:
                                 )
                                 stack.pop()
                                 continue
-                            self._append_unique_checks(frame[4], p_checks)
+                            # Overlapping parents often share the same prefix.
+                            # Skip only identical tuples already present here.
+                            # Other checks still use the full policy/grant key.
+                            node_checks = frame[4]
+                            count = len(node_checks)
+                            for pos, check in enumerate(p_checks):
+                                if pos >= count or node_checks[pos] is not check:
+                                    node_checks.append(check)
                         node_parents = parents[nid]
                         pidx = frame[3]
                         if pidx < len(node_parents):
