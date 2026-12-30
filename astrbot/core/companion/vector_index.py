@@ -11,6 +11,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import closing, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from pathlib import Path
@@ -26,6 +27,7 @@ from sqlalchemy.exc import DatabaseError, OperationalError, SQLAlchemyError
 
 from astrbot import logger
 from astrbot.core.db.po import CompanionHead, CompanionVectorJob
+from astrbot.core.platform.astr_message_event import current_message_event
 
 from .continuity import LOCAL_CONTINUITY_TYPES
 from .evidence import extends_preparation
@@ -598,11 +600,15 @@ class MemoryVectorIndex:
         self._last_backfill.move_to_end(key)
         while len(self._last_backfill) > 256:
             self._last_backfill.popitem(last=False)
-        task = asyncio.create_task(self._backfill(event, batch, route))
+        context = copy_context()
+        task = asyncio.create_task(self._backfill(event, batch, route), context=context)
         self._backfills[key] = task
         self._tasks.add(task)
 
         def finished(result):
+            # The event retains the task for deduplication. Only detach the
+            # reverse reference in this finished task's own context.
+            current_message_event.set(None)
             self._tasks.discard(result)
             if self._backfills.get(key) is result:
                 self._backfills.pop(key, None)
@@ -612,7 +618,7 @@ class MemoryVectorIndex:
                     type(result.exception()).__name__,
                 )
 
-        task.add_done_callback(finished)
+        task.add_done_callback(finished, context=context)
         return task
 
     async def _backfill(self, event, batch, route):

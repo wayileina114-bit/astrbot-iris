@@ -858,6 +858,54 @@ def classify_self_utterance_attribution(
     return "C", False, "uncorroborated_missing_persona"
 
 
+def _legacy_reply_index(
+    history: list[dict],
+) -> tuple[list[tuple[str, str, str]], dict[tuple[str, str], list[tuple[int, int]]]]:
+    """Index validated replies without expanding each binding's ancestors.
+
+    Args:
+        history: One conversation's persisted checkpoint messages.
+
+    Returns:
+        Reply evidence in depth-first order and disjoint half-open ranges of
+        replies per source revision. Every descendant inherits its base's refs,
+        so a whole subtree needs only one range per direct reference.
+    """
+    children: dict[int, list] = {}
+    for msg in bind_checkpoint_messages(history):
+        binding = msg._source_binding
+        if binding is not None:
+            children.setdefault(id(binding.base), []).append(msg)
+
+    replies = []
+    ranges: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    # Visit incomplete and non-assistant nodes too: their children can inherit
+    # evidence from them. Use an explicit stack for deep checkpoint chains.
+    stack = [(msg, None) for msg in children.get(id(None), ())]
+    while stack:
+        msg, start = stack.pop()
+        binding = msg._source_binding
+        if start is None:
+            stack.append((msg, len(replies)))
+            stack.extend((child, None) for child in children.get(id(binding), ()))
+            if msg.role == "assistant" and binding.complete:
+                body = msg.content
+                if isinstance(body, list):
+                    body = "".join(getattr(part, "text", "") or "" for part in body)
+                text_norm = body.strip() if isinstance(body, str) else ""
+                replies.append((binding.scope, binding.persona_id.strip(), text_norm))
+        elif start < len(replies):
+            # Subtrees finish in nondecreasing end order. Coalesce repeated
+            # direct references, including those already seen in descendants.
+            for key in binding._refs:
+                spans = ranges.setdefault(key, [])
+                left = start
+                while spans and spans[-1][1] >= left:
+                    left = min(left, spans.pop()[0])
+                spans.append((left, len(replies)))
+    return replies, ranges
+
+
 def _legacy_corroboration(rows, targets):
     """Compare the same window, authorship and exact text in live and offline reads."""
     found = {}
@@ -2800,6 +2848,8 @@ class MemoryService:
             return {}
         missing_cids: list[str] = []
         meta_by_cid: dict[str, tuple[object, str]] = {}
+        # Eviction must not remove conflicting evidence from the current read.
+        current = {}
         for cid, updated_at, conv_persona in meta_rows:
             cid_str = str(cid or "")
             conv_p = str(conv_persona).strip() if isinstance(conv_persona, str) else ""
@@ -2807,6 +2857,8 @@ class MemoryService:
             cached = self._legacy_corroboration_cache.get((umo, cid_str))
             if cached is None or cached[0] != updated_at or cached[1] != conv_p:
                 missing_cids.append(cid_str)
+            else:
+                current[cid_str] = cached[2]
         if missing_cids:
             try:
                 content_rows = (
@@ -2830,35 +2882,17 @@ class MemoryService:
             for cid, raw in content_rows:
                 cid_str = str(cid or "")
                 updated_at, conv_p = meta_by_cid.get(cid_str, (None, ""))
-                index: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
                 try:
                     parsed = json.loads(raw) if isinstance(raw, str) else raw
-                    if isinstance(parsed, list):
-                        for msg in bind_checkpoint_messages(parsed):
-                            binding = getattr(msg, "_source_binding", None)
-                            if (
-                                msg.role != "assistant"
-                                or not binding
-                                or not binding.complete
-                            ):
-                                continue
-                            persona = str(binding.persona_id or "").strip()
-                            msg_text = msg.content
-                            if isinstance(msg_text, list):
-                                msg_text = "".join(
-                                    getattr(part, "text", "") or ""
-                                    for part in msg_text
-                                )
-                            text_norm = (
-                                msg_text.strip() if isinstance(msg_text, str) else ""
-                            )
-                            b_scope = str(binding.scope or "")
-                            for sid, rev in binding.source_refs:
-                                index.setdefault((sid, rev), []).append(
-                                    (b_scope, persona, text_norm)
-                                )
+                    index = (
+                        _legacy_reply_index(parsed)
+                        if isinstance(parsed, list)
+                        else ([], {})
+                    )
                 except (ValueError, TypeError, AttributeError):
-                    index = {}
+                    index = ([], {})
+                current[cid_str] = index
+                self._legacy_corroboration_cache.pop((umo, cid_str), None)
                 if len(self._legacy_corroboration_cache) >= 16:
                     self._legacy_corroboration_cache.pop(
                         next(iter(self._legacy_corroboration_cache))
@@ -2869,30 +2903,27 @@ class MemoryService:
                     index,
                 )
         found: dict[tuple[str, str], set[str]] = {}
-        for cid_str, (_, conv_p) in meta_by_cid.items():
-            cached = self._legacy_corroboration_cache.get((umo, cid_str))
-            if cached is None:
-                continue
-            by_ref = cached[2]
+        for cid_str, (replies, by_ref) in current.items():
+            _, conv_p = meta_by_cid[cid_str]
             for (sid, rev), source_text in target_keys.items():
-                entries = by_ref.get((sid, rev))
-                if not entries:
+                spans = by_ref.get((sid, rev))
+                if not spans:
                     continue
-                src_norm = (
-                    source_text.strip() if isinstance(source_text, str) else ""
-                )
+                src_norm = source_text.strip() if isinstance(source_text, str) else ""
                 people = found.setdefault((sid, rev), set())
-                for b_scope, persona, text_norm in entries:
-                    matches = bool(text_norm and src_norm and text_norm == src_norm)
-                    if not (
-                        matches
-                        and persona
-                        and b_scope == scope
-                        and (not conv_p or conv_p == persona)
-                    ):
-                        people.update(("<conflict>", "<invalid>"))
-                    else:
-                        people.add(persona)
+                for start, stop in spans:
+                    for pos in range(start, stop):
+                        b_scope, persona, text_norm = replies[pos]
+                        if (
+                            src_norm
+                            and text_norm == src_norm
+                            and persona
+                            and b_scope == scope
+                            and (not conv_p or conv_p == persona)
+                        ):
+                            people.add(persona)
+                        else:
+                            people.update(("<conflict>", "<invalid>"))
         return found
 
     async def _self_utterance_records(

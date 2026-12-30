@@ -5,6 +5,7 @@ import json
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager, ExitStack
+from contextvars import Context
 from dataclasses import dataclass, field, replace
 from typing import TypedDict
 
@@ -746,9 +747,13 @@ class OwnerLivingSnapshotCache(SourceRevocations):
         state = self._states.setdefault(scope, _ScopeState())
         state.pending = loader_coro_factory
         if state.task is None:
-            state.task = asyncio.get_running_loop().create_task(self._refresh(scope, state))
+            # A refresh serves the explicit owner scope across multiple turns.
+            # Its child reads and timeout tracebacks must not inherit a reply.
+            state.task = asyncio.get_running_loop().create_task(
+                self._refresh(scope, state), context=Context()
+            )
             self._tasks.add(state.task)
-            state.task.add_done_callback(self._tasks.discard)
+            state.task.add_done_callback(self._tasks.discard, context=Context())
 
     async def _refresh(self, scope: OwnerScope, state: _ScopeState) -> None:
         task = asyncio.current_task()

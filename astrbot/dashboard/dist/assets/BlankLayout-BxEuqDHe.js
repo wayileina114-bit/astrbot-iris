@@ -1,0 +1,1 @@
+import{l as e,ab as a,w as t,e as o,s as r,cc as s,J as n}from"./index-DNc8qM3V.js";import{V as c}from"./VApp-JD12p31L.js";const m=e({__name:"BlankLayout",setup(p){return(u,_)=>(n(),a(c,null,{default:t(()=>[o(r(s))]),_:1}))}});export{m as default};

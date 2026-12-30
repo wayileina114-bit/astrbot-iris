@@ -74,6 +74,40 @@ if TYPE_CHECKING:
     from astrbot.core.cron.manager import CronJobManager
     from astrbot.core.utils.t2i.renderer import HtmlRenderer
 
+def _extract_token_usage(usage: Any) -> dict[str, int]:
+    """Normalize provider token usage to non-negative ProviderStat counts."""
+    if usage is None:
+        return {"input_other": 0, "input_cached": 0, "output": 0}
+    result: dict[str, int] = {}
+    for key in ("input_other", "input_cached", "output"):
+        raw = usage.get(key, 0) if isinstance(usage, dict) else getattr(usage, key, 0)
+        try:
+            value = int(raw or 0)
+        except (TypeError, ValueError):
+            value = 0
+        result[key] = value if value > 0 else 0
+    return result
+
+
+def _resolve_provider_stat_identity(
+    prov: Provider, chat_provider_id: str, model_override: Any
+) -> tuple[str, str | None]:
+    """Resolve provider_id and model label matching internal agent stats."""
+    provider_cfg = getattr(prov, "provider_config", None)
+    provider_id = provider_cfg.get("id", "") if isinstance(provider_cfg, dict) else ""
+    if not provider_id:
+        meta_fn = getattr(prov, "meta", None)
+        meta = meta_fn() if callable(meta_fn) else None
+        provider_id = getattr(meta, "id", "") or ""
+    if not provider_id:
+        provider_id = chat_provider_id
+    provider_model = model_override or None
+    if not provider_model:
+        get_model = getattr(prov, "get_model", None)
+        provider_model = get_model() if callable(get_model) else None
+    return str(provider_id), provider_model
+
+
 WebApiHandler = Callable[..., Awaitable[Any]]
 RegisteredWebApi = tuple[str, WebApiHandler, list[str], str]
 _PLUGIN_MODULE_FLAGS = {"builtin_stars", "plugins"}
@@ -318,7 +352,10 @@ class Context:
                 kwargs["conversation_id"] = f"astrbot-planner-v1:{worker}:{uuid4().hex}"
 
         _started_at = time.time()
+        _first_chunk_at: float | None = None
+        _status = "error"
         usage = None
+        llm_resp = None
         cooldown_provider_id = str(
             (getattr(prov, "provider_config", None) or {}).get("id")
             or chat_provider_id
@@ -335,9 +372,10 @@ class Context:
                 **kwargs,
             )
             if stream:
-                llm_resp = None
                 async with aclosing(generation):
                     async for response in generation:
+                        if _first_chunk_at is None and response.is_chunk:
+                            _first_chunk_at = time.time()
                         if response.usage is not None:
                             usage = response.usage
                         if not response.is_chunk:
@@ -350,13 +388,70 @@ class Context:
                     llm_resp.usage = usage
             else:
                 llm_resp = await generation
-            if llm_resp is not None and llm_resp.role != "err":
+                if llm_resp is not None and llm_resp.usage is not None:
+                    usage = llm_resp.usage
+            _status = (
+                "error" if llm_resp is None or llm_resp.role == "err" else "completed"
+            )
+            if _status == "completed":
                 clear_provider_rate_limit(cooldown_provider_id)
             return llm_resp
-        except BaseException as exc:
-            if not isinstance(exc, asyncio.CancelledError) and is_rate_limit_error(exc):
-                mark_provider_rate_limited(cooldown_provider_id, exc)
+        except asyncio.CancelledError as exc:
+            _status = "aborted"
+            exc_usage = getattr(exc, "usage", None)
+            if exc_usage is not None:
+                usage = exc_usage
             raise
+        except BaseException as exc:
+            _status = "error"
+            if is_rate_limit_error(exc):
+                mark_provider_rate_limited(cooldown_provider_id, exc)
+            exc_usage = getattr(exc, "usage", None)
+            if exc_usage is not None:
+                usage = exc_usage
+            raise
+        finally:
+            try:
+                db = getattr(self, "_db", None)
+                if db is not None:
+                    resolved_provider_id, provider_model = (
+                        _resolve_provider_stat_identity(
+                            prov, chat_provider_id, kwargs.get("model")
+                        )
+                    )
+                    stat_payload = {
+                        "umo": target_umo,
+                        "conversation_id": None,
+                        "provider_id": resolved_provider_id,
+                        "provider_model": provider_model,
+                        "status": _status,
+                        "agent_type": "plugin",
+                        "stats": {
+                            "token_usage": _extract_token_usage(usage),
+                            "start_time": _started_at,
+                            "end_time": time.time(),
+                            "time_to_first_token": (
+                                max(0.0, _first_chunk_at - _started_at)
+                                if _first_chunk_at is not None
+                                else 0.0
+                            ),
+                        },
+                    }
+                    enqueue_stat = getattr(db, "enqueue_provider_stat", None)
+                    insert_stat = getattr(db, "insert_provider_stat", None)
+                    if callable(enqueue_stat):
+                        enqueued = enqueue_stat(**stat_payload)
+                        if not enqueued:
+                            logger.warning(
+                                "LLM generate provider stats queue full; row dropped"
+                            )
+                    elif _status != "aborted" and callable(insert_stat):
+                        await insert_stat(**stat_payload)
+            except Exception as stat_exc:
+                logger.warning(
+                    "Persist llm_generate provider stats failed (%s)",
+                    type(stat_exc).__name__,
+                )
 
     async def tool_loop_agent(
         self,

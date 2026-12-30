@@ -1,0 +1,2 @@
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/yaml-CAOkff2j.js","assets/editor.api-BcoA8AER.js","assets/index-DNc8qM3V.js","assets/index-DEbNe7K7.css","assets/editor-DyX1CsEw.css"])))=>i.map(i=>d[i]);
+import{P as a}from"./index-DNc8qM3V.js";import{r as m}from"./_.contribution-Cqodya7H.js";import"./editor.api-BcoA8AER.js";m({id:"yaml",extensions:[".yaml",".yml"],aliases:["YAML","yaml","YML","yml"],mimetypes:["application/x-yaml","text/x-yaml"],loader:()=>a(()=>import("./yaml-CAOkff2j.js"),__vite__mapDeps([0,1,2,3,4]))});

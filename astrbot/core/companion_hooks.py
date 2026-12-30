@@ -129,6 +129,9 @@ from astrbot.core.utils.astrbot_path import get_astrbot_root
 
 CHAT_MEMORY_RECALL_TIMEOUT = 12.0
 OWNER_LIVING_BRIEF_TIMEOUT = 0.3
+# The asynchronous snapshot has a one-second outer deadline. Give its parallel
+# activity and dream previews room for a busy database without extending chat.
+OWNER_BACKGROUND_PREVIEW_TIMEOUT = 0.7
 
 _VOICE_REPLY_GUIDANCE = (
     'For delivery:"voice", only include words intended to be spoken. The provider may read markup aloud.\n'
@@ -972,7 +975,7 @@ class CompanionHooks:
             life_state = turn_ctx.life_state
 
         async def _load_card():
-            async with asyncio.timeout(OWNER_LIVING_BRIEF_TIMEOUT):
+            async with asyncio.timeout(OWNER_BACKGROUND_PREVIEW_TIMEOUT):
                 if (
                     life_state is not None
                     and getattr(read_owner_activity_card, "__module__", "")
@@ -1001,14 +1004,14 @@ class CompanionHooks:
         )
 
         async def _load_brief():
-            async with asyncio.timeout(OWNER_LIVING_BRIEF_TIMEOUT):
+            async with asyncio.timeout(OWNER_BACKGROUND_PREVIEW_TIMEOUT):
                 return await soul.owner_private_living_brief(persona_id)
 
         async def _load_synergy():
             synergy_fn = getattr(soul, "owner_private_synergy_brief", None)
             if not callable(synergy_fn):
                 return None
-            async with asyncio.timeout(OWNER_LIVING_BRIEF_TIMEOUT):
+            async with asyncio.timeout(OWNER_BACKGROUND_PREVIEW_TIMEOUT):
                 return await synergy_fn(persona_id, now_ts=now.timestamp())
 
         async def _load_digest():

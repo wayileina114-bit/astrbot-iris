@@ -20,6 +20,7 @@ _INLINE_THRESHOLD = 256 * 1024
 _CHUNK_CHARS = 4 * 1024 * 1024
 HISTORY_IMAGE_PREFIX = "owned-history-image://"
 HISTORY_INLINE_THRESHOLD = 64 * 1024
+SOURCE_INLINE_THRESHOLD = 8 * 1024
 _HISTORY_IMAGE = re.compile(r"owned-history-image://(png|jpeg|gif|webp)/([0-9a-f]{64})")
 _HISTORY_IMAGE_MAX_BYTES = 64 * 1024 * 1024
 _LEGACY_MEDIA_NAME = re.compile(r"([0-9a-f]{64})\.media", re.IGNORECASE)

@@ -3,6 +3,8 @@
 import re
 import weakref
 from contextvars import ContextVar
+from inspect import markcoroutinefunction
+from types import MethodType
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
@@ -191,22 +193,50 @@ class AnswerCardDelivery:
             )
         if getattr(event, "_answer_card_hooks", None):
             return
-        original_send = event.send
-        original_stream = event.send_streaming
+        event_ref = weakref.ref(event)
+
+        def live_event():
+            owner = event_ref()
+            if owner is None:
+                raise RuntimeError("Answer card sender outlived its event")
+            return owner
+
+        def sender_for(method):
+            # Keep the original implementation, not a bound method pointing
+            # back at the event. Preserve custom senders owned by other layers.
+            if isinstance(method, MethodType) and method.__self__ is event:
+                return method.__func__.__get__
+            return lambda _owner: method
+
+        original_send = sender_for(event.send)
+        original_stream = sender_for(event.send_streaming)
+        overrides = vars(event).keys() & {"send", "send_streaming"}
         streaming = ContextVar("answer_card_streaming", default=False)
 
-        async def send(message):
-            if streaming.get() or event.get_extra("answer_card_skip", False):
-                return await original_send(message)
-            return await original_send(await self.transform_chain(message))
+        # Pin the event when a send is requested, even if its coroutine will
+        # not be awaited until the caller has released the event.
+        @markcoroutinefunction
+        def send(message):
+            return deliver(live_event(), message)
 
-        async def send_streaming(generator, use_fallback=False):
-            if not self.enabled() or event.get_extra("answer_card_skip", False):
-                return await original_stream(generator, use_fallback)
+        async def deliver(owner, message):
+            sender = original_send(owner)
+            if streaming.get() or owner.get_extra("answer_card_skip", False):
+                return await sender(message)
+            return await sender(await self.transform_chain(message))
+
+        @markcoroutinefunction
+        def send_streaming(generator, use_fallback=False):
+            return deliver_stream(live_event(), generator, use_fallback)
+
+        async def deliver_stream(owner, generator, use_fallback):
+            sender = original_stream(owner)
+            if not self.enabled() or owner.get_extra("answer_card_skip", False):
+                return await sender(generator, use_fallback)
             token = streaming.set(True)
             transformed = self.transform_stream(generator)
             try:
-                return await original_stream(transformed, use_fallback)
+                return await sender(transformed, use_fallback)
             finally:
                 try:
                     await transformed.aclose()
@@ -217,10 +247,9 @@ class AnswerCardDelivery:
         event.send_streaming = send_streaming
         event._answer_card_hooks = (
             self,
-            original_send,
-            original_stream,
-            send,
-            send_streaming,
+            overrides,
+            ("send", original_send, send),
+            ("send_streaming", original_stream, send_streaming),
         )
         self._events.add(event)
 
@@ -230,11 +259,14 @@ class AnswerCardDelivery:
         for event in list(self._events):
             hooks = getattr(event, "_answer_card_hooks", None)
             if hooks and hooks[0] is self:
-                _, original_send, original_stream, send, send_streaming = hooks
-                if event.send is send:
-                    event.send = original_send
-                if event.send_streaming is send_streaming:
-                    event.send_streaming = original_stream
+                _, overrides, *senders = hooks
+                for name, original, wrapper in senders:
+                    if getattr(event, name) is not wrapper:
+                        continue
+                    if name in overrides:
+                        setattr(event, name, original(event))
+                    else:
+                        delattr(event, name)
                 del event._answer_card_hooks
         self._events.clear()
         await self.renderer.close()

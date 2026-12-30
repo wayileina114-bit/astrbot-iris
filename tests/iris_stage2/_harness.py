@@ -12,7 +12,7 @@ from typing import Any
 CORE_ROOT = pathlib.Path(__file__).resolve().parents[2]
 PROD_DATA_DIR = (CORE_ROOT / "data").resolve()
 
-# Verified full 64-char SHA-256 and exact byte lengths captured at Stage 2 R0 baseline (HEAD 930c0d4).
+# Stage 2 R0 (930c0d4) byte lengths and SHA-256 values, except where noted.
 FROZEN_PROTECTED_MANIFEST: dict[str, tuple[int, str]] = {
     "data/plugins/astrbot_plugin_gemini_reborn/__init__.py": (
         203,
@@ -30,9 +30,10 @@ FROZEN_PROTECTED_MANIFEST: dict[str, tuple[int, str]] = {
         12080,
         "59ec69995ef2db8360e78d636c7fea539ab7eeeb755a0616f0415a7c0e2e82c2",
     ),
+    # Updated only for the approved weak event reference in the response factory.
     "data/plugins/astrbot_plugin_gemini_reborn/main.py": (
-        20757,
-        "4937109b99124bd0234fbf0504eddf52d6891c30e5ccbccd5306427a93d5439b",
+        20946,
+        "6010adcb2bf76b279ef188f93710394ee14063ca40adf741b0a4eb1e07b4d042",
     ),
     "data/plugins/astrbot_plugin_gemini_reborn/metadata.yaml": (
         366,
